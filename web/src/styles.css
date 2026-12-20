@@ -4941,8 +4941,12 @@ input[type='number']::-webkit-inner-spin-button {
   /* 单列后网格里最后一格的下边距被 .field:last-child 抹成 0，紧跟其后的下一格会直接
      贴上（下拉框底边和下一个标签零间距）。补回桌面的 15px；只作用于弹窗内的网格，
      设置页那几处 grid-2 的节奏不受影响。 */
-  .modal-body .grid-2 + .field {
+  .grid-2 + .field,
+  .grid-2 + .grid-2 {
     margin-top: 15px;
+  }
+  .grid-2 + .hint {
+    margin-top: 8px;
   }
   /* minmax(0, 1fr) 而不是 1fr：1fr 的下限是 min-content，卡片里只要有一句
      不能断行的长内容（长组名的归属胶囊、超长实例 ID），整列会被顶到比屏幕还宽，

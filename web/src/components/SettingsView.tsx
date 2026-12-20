@@ -1088,7 +1088,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     />
                   </div>
                 </div>
-                <div className="hint" style={{ marginTop: -6 }}>
+                <div className="hint account-hint">
                   改用户名或密码后，其它已登录的浏览器会立即退出，需要重新登录。
                 </div>
               </>
