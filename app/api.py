@@ -208,11 +208,14 @@ SETTING_LABELS = {
     "admin_password": "登录密码",
 }
 
-# 内部状态键不算「本次改动」，别让它们出现在事件摘要里
+# 内部状态键不算「本次改动」，别让它们出现在事件摘要里。
+# 主题 / 皮肤只是个人外观偏好，来回切换会刷出一大堆「配置已更新」事件，同样不记。
 SETTING_LABELS_SKIP = {
     "session_epoch",
     "initialized",
     "privacy_mask",
+    "theme",
+    "skin",
     "totp_enabled",
     "totp_secret",
     "totp_recovery_codes",
