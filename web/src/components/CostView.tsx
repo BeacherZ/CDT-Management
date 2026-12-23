@@ -252,11 +252,17 @@ function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapsh
       </div>
       <div className="cost-cell-num cost-cell-proj" data-label="预测本月" title={`${planTitle}${targetTitle}`}>
         <b className="tabular">{amount(item.projected_month, item.currency)}</b>
-        <em className={`tabular${targetKnown ? (over ? ' is-over' : ' is-ok') : ''}`}>
-          已出 {amount(item.month_to_date, item.currency)}
-          {targetState ? ` · ${targetState}` : ''}
-          {waived ? ' · 免单' : ''}
-        </em>
+        <div className="cost-proj-foot">
+          <em className={`tabular${targetKnown ? (over ? ' is-over' : ' is-ok') : ''}`}>
+            已出 {amount(item.month_to_date, item.currency)}
+            {targetState ? ` · ${targetState}` : ''}
+          </em>
+          {waived && (
+            <span className="cost-tag is-ok" title={`整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)}，预计实付 $0.00`}>
+              可免单
+            </span>
+          )}
+        </div>
       </div>
     </div>
   )

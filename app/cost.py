@@ -1489,7 +1489,9 @@ def _account_summary(
     items = _unique_member_items(member_items)
     daily_total: dict[str, float] = defaultdict(float)
     daily_orphan: dict[str, float] = defaultdict(float)
-    member_ids = {str(server.get("instance_id") or "") for server in servers if server.get("instance_id")}
+    # 有计算项（云服务器）的 instance_id：据此把 EIP/带宽包/快照等「非云服务器资源」识别为组外残留，
+    # 换 IP 后残留的已释放 EIP 保有费这类历史账单不再计入「已出」和预测；未监控的云服务器实例照常计入。
+    compute_inst_ids = {str(r.get("instance_id") or "") for r in rows if is_compute(r)}
     # 单独设了实例目标上限的实例：它的费用由实例目标单独管，不计入跟随全局目标的账号预算池
     targeted_ids = {
         str(item.get("instance_id") or "")
@@ -1501,11 +1503,12 @@ def _account_summary(
     for row in rows:
         day = str(row["billing_date"])
         pay = _f(row.get("pretax_amount"))
-        daily_total[day] += pay
         inst = str(row.get("instance_id") or "")
-        if inst not in member_ids:
-            # 组外实例 + 账号级（InstanceID 为空）的费用都算账号其他费用，预测要外推
+        if inst and inst not in compute_inst_ids:
+            # 非云服务器资源（换 IP 残留的已释放 EIP、带宽包、快照等）只记 orphan 不进入已出
             daily_orphan[day] += pay
+            continue
+        daily_total[day] += pay
         if day.startswith(cycle):
             mtd += pay
             if inst not in targeted_ids:
@@ -1979,6 +1982,10 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         inst_ids = {
             str(server.get("instance_id") or "") for server in unique_servers if server.get("instance_id")
         }
+        # 有计算项（云服务器）的 instance_id 集合：换 IP 残留的已释放 EIP / 带宽包 / 快照等
+        # 「非云服务器资源」没有计算项，据此把它们的固定项（如 EIP 保有费）挡在已出与地板之外；
+        # 未监控的云服务器实例（有计算项）仍照常计入账号预算。
+        compute_inst_ids = {str(r.get("instance_id") or "") for r in rows if is_compute(r)}
         non_compute_daily = 0.0
         other_compute_daily = 0.0
         if recent:
@@ -1986,10 +1993,13 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                 if str(row["billing_date"]) not in recent_set:
                     continue
                 pay = _f(row.get("pretax_amount"))
+                iid = str(row.get("instance_id") or "")
                 if is_compute(row):
-                    if str(row.get("instance_id") or "") not in inst_ids:
+                    if iid not in inst_ids:
                         other_compute_daily += pay
-                else:
+                elif not iid or iid in compute_inst_ids:
+                    # 固定项只算云服务器实例（含未监控）与账号级空 ID 的；
+                    # EIP 保有费这类无计算项的组外残留不计入，避免污染地板与建议
                     non_compute_daily += pay
             non_compute_daily /= len(recent)
             other_compute_daily /= len(recent)
@@ -2034,7 +2044,9 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         month_mtd = sum(
             _f(row.get("pretax_amount"))
             for row in rows
-            if str(row["billing_date"]).startswith(cycle) and str(row["billing_date"]) <= today_iso
+            if str(row["billing_date"]).startswith(cycle)
+            and str(row["billing_date"]) <= today_iso
+            and (not str(row.get("instance_id") or "") or str(row.get("instance_id") or "") in compute_inst_ids)
         )
 
         # 混合目标：实例目标成员的费用由它自己的目标管，账号里它们的固定项不再计入全局预算池地板

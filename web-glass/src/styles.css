@@ -6488,6 +6488,21 @@ body:has(.overlay) .main-area {
   font-weight: 600;
 }
 
+/* 已出金额与「可免单」胶囊并排，胶囊不换行 */
+.cost-proj-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cost-proj-foot em {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cost-param-form {
   display: flex;
   flex-direction: column;
