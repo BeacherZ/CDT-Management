@@ -74,6 +74,9 @@ _SECRET_KEYS = (
     "notify_bark_basic_password",
     "ddns_cf_token",
     "ddns_cf_key",
+    "ddns_ali_access_key_secret",
+    "ddns_dnspod_secret_key",
+    "ddns_webhook_headers",
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 

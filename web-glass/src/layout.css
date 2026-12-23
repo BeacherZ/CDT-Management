@@ -610,3 +610,15 @@
     display: none;
   }
 }
+
+/* 手机端空间有限：各页标题下的长说明整段收起，只保留总览的时间行（.page-time）。
+   实例/DDNS/费用/事件报告的说明在 390px 下要占三四行，只把卡片往下推 */
+@media (max-width: 700px) {
+  .page-head p:not(.page-time) {
+    display: none;
+  }
+  /* 设置项下的补充说明手机端也收起：390 宽下字段 + 三行 hint 把表单撑得很长 */
+  .settings-body .hint {
+    display: none;
+  }
+}

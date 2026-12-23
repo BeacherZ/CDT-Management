@@ -30,6 +30,14 @@ export type Billing = {
   stale: boolean
   updated_at: number
   error: string
+  /** 费用分析按当前托管配置预测的本月费用；没有账单样本时缺省 */
+  projected_cost?: number | null
+  /** 预测值币种（缺省沿用 billing.currency） */
+  projected_currency?: string
+  /** 预计实付（国际站账号整月预测 < $0.50 免单时为 0；其余等于 projected_cost） */
+  projected_payable?: number | null
+  /** 免单门槛（国际站 0.5，国内 null） */
+  waiver_threshold?: number | null
 }
 
 /** DNS 绑定的目标：一台服务器（含单机保活）、一个换班组或一个均衡组 */
@@ -44,9 +52,34 @@ export type DnsTarget = {
   duty?: string
 }
 
+/** DNS 服务商标识：与后端 app/ddns.py 的 PROVIDERS 一致 */
+export type DnsProviderId = 'cloudflare' | 'aliyun' | 'dnspod' | 'webhook'
+
+/** 设置接口回显的单家服务商配置（密钥类只回显是否已配置） */
+export type DnsProviderConfig = {
+  configured: boolean
+  ttl?: string
+  auth_mode?: string
+  token_configured?: boolean
+  email?: string
+  key_configured?: boolean
+  zone_id?: string
+  proxied?: boolean
+  access_key_id?: string
+  secret_configured?: boolean
+  secret_id?: string
+  secret_key_configured?: boolean
+  url?: string
+  method?: string
+  headers_configured?: boolean
+  body?: string
+}
+
 /** 一条域名记录 + 它绑给了谁 + 上次同步结果 */
 export type DnsRecord = {
   record: string
+  /** 这条记录使用的服务商（后端已把空值回落为默认服务商） */
+  provider: string
   target: DnsTarget | null
   last_ip: string
   last_status: string
@@ -54,12 +87,22 @@ export type DnsRecord = {
   /** 目标现在在跑的话，应该解析到的 IP；没跑就是空串 */
   desired_ip: string
   state: 'unbound' | 'idle' | 'pending' | 'synced' | 'error'
+  /** 账本：记录来源（手动添加 / 面板自动新建 / 云端已有） */
+  source: 'manual' | 'auto' | 'existing'
+  created_at: number
+  /** 云端 Zone / 记录 ID（面板自动新建或云端已有后回填） */
+  zone_id: string
+  cloud_record_id: string
+  /** 最近一次同步的结果说明（失败原因等） */
+  last_detail: string
 }
 
 export type DnsState = {
   enabled: boolean
   provider: string
   configured: boolean
+  /** 已配置密钥的服务商列表 */
+  configured_providers?: string[]
   ttl: string
   proxied: boolean
   records: DnsRecord[]
@@ -359,6 +402,7 @@ export type Settings = {
   ddns: {
     enabled: boolean
     provider: string
+    providers?: Partial<Record<DnsProviderId, DnsProviderConfig>>
     cf_auth_mode: string
     cf_token_configured: boolean
     cf_email: string
@@ -408,6 +452,120 @@ export type Settings = {
   repo?: string
   version?: string
   channel?: string
+}
+
+export type CostItem = {
+  server_id: number
+  /** 所属账号指纹（目标上限按账号保存） */
+  account_key: string
+  label: string
+  instance_id: string
+  region_id: string
+  site: SiteType
+  currency: string
+  secret_configured: boolean
+  /** 本月已出账（折后应付，不含抹零行） */
+  month_to_date: number | null
+  /** 预测月账单 = 已出账 + 剩余开机小时 × 开机单价 + 剩余停机小时 × 停机单价（按当前托管配置现算） */
+  projected_month: number | null
+  compute_month_to_date: number | null
+  fixed_month_to_date: number | null
+  /** 正常开机小时费：只取开机日（计算小时 > 0）的计算项实付 ÷ 计费小时，近 N 天加权均值 */
+  open_hourly: number | null
+  /** 开机日每日单价 P90（仅在计算建议内部留余量，界面不展示） */
+  open_hourly_p90: number | null
+  /** 停机小时费：只取停机日（计算小时 = 0）的实际总费用 ÷ 24；无停机样本时按非计算项推算 */
+  idle_hourly: number | null
+  idle_hourly_p90: number | null
+  avg_daily_hours: number | null
+  /** 每天固定扣费项（近 N 天账单里实际出现的非计算项日均，如 系统盘） */
+  fixed_items: { name: string; daily: number }[]
+  days_observed: number
+  /** 参考窗口天数（近 N 天里实际有账单的天数，新账号可能少于 N 天） */
+  price_days_used: number
+  /** 近 N 天缺少开机日或停机日样本、回退到完整已拉取账单时置 true */
+  price_fallback: boolean
+  /** 近 N 天里参与开机单价 / 停机单价计算的真实开机日、停机日天数 */
+  open_days_used: number
+  idle_days_used: number
+  last_day: string
+  source: 'measured' | 'none'
+  /** 到月底的剩余小时：按当前托管配置推算（显示口径：开机 / 停机） */
+  remaining_open_hours: number | null
+  remaining_idle_hours: number | null
+  /** 当天账本截至时刻（小时，0–24；今日账单未出时为当前时刻） */
+  ledger_cutoff_hours: number | null
+  /** 今日账单是否已出（false = 今日尚无账本，剩余从当前时刻起算） */
+  today_billed: boolean
+  remaining_days: number
+  /** 当前托管方式：单机保活 / 联合换班组 / 均衡组 / 未托管（24h） */
+  hosting_mode: 'shift' | 'balance' | 'keepalive' | 'none'
+  hosting_window_hours: number
+  /** 实例设置里的停机模式 */
+  stop_mode: 'StopCharging' | 'Stop'
+  /** 阿里云上次返回的实际停机模式 */
+  stopped_mode: string
+  /** 设置节省停机但实际退化为普通停机 */
+  stop_degraded: boolean
+  /** 生效目标上限：实例目标优先，其次站点级全局参数；都为空 = 不限制（null） */
+  target_line: number | null
+  /** 生效目标来源：instance = 实例目标；global = 跟随站点全局（账号级预算）；none = 未设 */
+  target_source: 'instance' | 'global' | 'none'
+  /** 实例级目标上限（费用分析表格里单独设置的，未设为 null = 跟随全局） */
+  instance_target: number | null
+  /** 站点级全局参数目标上限（未设为 null） */
+  global_target: number | null
+  /** 跟随全局目标时用于对比的账号合计预测（跟随全局的成员 + 账号其他费用）；否则为 null */
+  global_pool_projected: number | null
+  /** 是否超目标上限：实例目标按本实例预测对比，全局目标按账号合计预测对比；无数据/未设 = null */
+  over_target: boolean | null
+  /** 所属账号的预测月账单 */
+  account_projected_month: number | null
+  /** 预计实付（所属国际站账号整月预测 < $0.50 免单时为 0；其余等于 projected_month） */
+  projected_payable: number | null
+  /** 所属账号的免单门槛（国际站 0.5，国内 null） */
+  waiver_threshold: number | null
+}
+
+export type CostAccount = {
+  key: string
+  site: SiteType
+  currency: string
+  /** 账号级月费目标线：站点级自定义值，留空为 null（不限制） */
+  target_line: number | null
+  instance_count: number
+  month_to_date: number | null
+  projected_month: number | null
+  /** 跟随全局目标的成员 + 账号其他费用 的合计预测（全局目标按账号级判定） */
+  global_pool_projected: number | null
+  days_observed: number
+  last_day: string
+  updated_at: number
+  error: string
+  error_at: number
+}
+
+export type CostSnapshot = {
+  now_ts: number
+  today: string
+  cycle: string
+  month_days: number
+  target_line: number | null
+  /** 最近一次成功拉取账单的时间（所有账号里最新的 fetched_at；0 = 从未分析） */
+  last_refresh_at: number
+  billing_enabled: boolean
+  /** 全局参数：目标上限（null = 留空不限制）、每日重新分析时刻、单价参考天数 */
+  params: {
+    target_intl: number | null
+    target_cn: number | null
+    refresh_time: string
+    price_days: number
+  }
+  targets: Record<string, number>
+  items: CostItem[]
+  accounts: CostAccount[]
+  has_data: boolean
+  refresh?: { accounts: number; fetched_days: number; errors: string[] }
 }
 
 export type InitStatus = {

@@ -1,0 +1,2296 @@
+"""费用分析：BSS 日账单缓存 → 实例小时成本画像 → 换班组免单时长推荐。
+
+口径（用真实 AK 实测过，改之前先看这里）：
+
+- 日账单走 `DescribeInstanceBill(Granularity=DAILY, IsBillingItem=true, BillingDate=…)`，
+  返回的是**账号级**明细：一次取回账号下全部实例 + 云盘/EIP/快照等计费项；
+- 必须带 `IsBillingItem=true`，否则 `ServicePeriod` 恒为 86400，只剩日汇总，
+  拿不到真实开机秒数；
+- 剔除 `Item=WipeZero` 的抹零行；`PretaxAmount` 是折后应付，`PretaxGrossAmount` 是目录价；
+- 计算项按 `BillingItem=云服务器配置` 识别，它的 `ServicePeriod` 才是真实开机秒数；
+- 正常开机小时费 = 计算项折后应付 ÷ 计费小时 + 当天的非计算项日均 ÷ 24；
+  节省停机小时费 = 当天的非计算项日费 ÷ 24（只算账单里实际出现的项：系统盘、快照等；
+  按流量计费的 EIP 绑定实例后无保有费，不会计入）；
+- 目标上限分两级：实例级（费用分析表格「目标上限」列，`cost_instance_targets`）优先于
+  站点级全局参数（「全局参数设置」，两站默认都不设）；任一为空 = 不限制（target_line 为 None）。
+  站点级全局目标是**账号级预算**：按「跟随全局的成员 + 账号其他费用」的合计预测判定是否超限
+  （实例目标成员的固定项/算力不计入全局池）；实例目标按该实例自己的预测判定。
+  费用分析与组队建议共用同一套生效规则；
+- 账号归并：账单日明细带 OwnerID，同一阿里云账号用多个 AK（不同 RAM 用户）接入或站点标错时
+  按（站点 + OwnerID）归并成一个账号；同一实例被重复添加时汇总/建议只算一次。
+- 预测口径（含当天部分日，B 方案）：BSS 日账单除了近 30 天完整账单，还会拉当天已出账的
+  部分日（固定项 ServicePeriod 是账本截至时刻，如 20h；计算项是当天已开机秒数）。
+  预测本月 = 已出账 MTD（含当天已出账部分）+ 从账本截至时刻到月底的剩余小时费用：
+  剩余计算小时 = 当天运行窗口在截至时刻之后的部分 + 到月末明天的运行窗口；
+  剩余固定小时 = 当天账本剩余小时（24 - 截至时刻）+ 到月末每天 24h。
+  因此今天不管几点重新分析（或跨过 0 点还没刷新），拆成「已出 + 剩余」后合计不变，
+  不会把当天已出账部分重复计一次；当天/昨天还没出全的部分日也不会漏算。
+- 单价只用完整日（固定项 ServicePeriod 满 24h 的历史日）算，当天部分日不参与单价样本；
+  开机单价 = 开机日计算项实付 ÷ 计费小时（按小时加权），固定项小时费 = 非计算项日费 ÷ 24；
+  近 N 天缺少某状态样本时回退到完整已拉取账单里同状态的日子；仍没有停机样本时停机单价
+  按非计算项日均 ÷ 24 推算（普通停机再叠加开机单价）；
+- 剩余小时按当前托管配置现算（每次 snapshot() 重算，托管改了立即反映）：
+  单机保活按运行窗口；联合换班组按排班表（一天一轮按班次窗口，一月一轮按起止日 × 组级窗口）；
+  均衡组与未托管按 24h/天；
+- 停机小时费按实例设置的停机模式算：节省停机 = 非计算项日费 ÷ 24（只收盘等实际固定项）；
+  普通停机（stop_mode=Stop）= 正常开机小时费 + 非计算项日费 ÷ 24（停机照收规格费）；
+- 抢占式实例每日单价会浮动，所以画像同时存均值和 P90（P90 只在建议内部留余量，
+  界面不出现这个词）；
+- 自动重新分析按「全局参数设置」里的每日时刻跑一次（默认 06:00）；余额 / 本月账单
+  仍按设置里的 billing_interval 刷新。手动「重新分析」立即拉全套账单并写事件留痕。
+"""
+
+from __future__ import annotations
+
+import calendar
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import threading
+import time
+from collections import defaultdict
+from typing import Any
+
+from . import aliyun, billing, db, repo
+
+log = logging.getLogger("cdt-management.cost")
+
+WINDOW_DAYS = 30
+# 单价参考窗口：默认近 7 天（可在全局参数设置里选 3/7/14/30 天）
+DEFAULT_PRICE_DAYS = 7
+PRICE_DAY_OPTIONS = (3, 7, 14, 30)
+DEFAULT_REFRESH_TTL = 10 * 60
+DEFAULT_REFRESH_TIME = "06:00"
+TARGETS_KEY = "cost_targets"
+INSTANCE_TARGETS_KEY = "cost_instance_targets"
+# 计算项在 BSS 日明细里的 BillingItem 名称：国内站与国际站实测都是「云服务器配置」
+_COMPUTE_ITEMS = ("云服务器配置", "实例")
+# 这些字段在不同站点/接口版本出现过不同拼写，带上兜底
+_ITEM_NAME_KEYS = ("Item", "ItemName")
+
+PCT_KEYS = ("percent",)
+
+
+def _f(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _percentile(values: list[float], q: float) -> float:
+    """最近秩法取分位：P90 = 至少 90% 的样本不高于它（与实测脚本同口径）。"""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(q * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _tz(name: str) -> dt.tzinfo:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:
+        return dt.timezone(dt.timedelta(hours=8))
+
+
+def _today(config: dict[str, str]) -> dt.date:
+    return dt.datetime.now(_tz(config.get("timezone") or "Asia/Shanghai")).date()
+
+
+def _window_days(today: dt.date, count: int = WINDOW_DAYS) -> list[str]:
+    """滚动窗口：截止昨天的 count 天完整账单（BSS 日账单 T+1）。"""
+    return sorted(
+        (today - dt.timedelta(days=offset)).isoformat() for offset in range(1, count + 1)
+    )
+
+
+def _fetch_days(today: dt.date, count: int = WINDOW_DAYS) -> list[str]:
+    """实际拉取窗口：近 count 天完整账单 + 当天（BSS 当天已出账的部分日）。"""
+    return [*_window_days(today, count), today.isoformat()]
+
+
+def _refresh_ttl(config: dict[str, str]) -> int:
+    """和 billing 的账单/余额刷新共用一个间隔（设置里的 billing_interval，默认 600 秒）。"""
+    try:
+        return max(60, int(config.get("billing_interval") or DEFAULT_REFRESH_TTL))
+    except (TypeError, ValueError):
+        return DEFAULT_REFRESH_TTL
+
+
+def load_targets() -> dict[str, float]:
+    """读取按账号设置的目标上限（account_key -> 正数）。"""
+    raw = repo.get_setting(TARGETS_KEY, "") or ""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    out: dict[str, float] = {}
+    if isinstance(data, dict):
+        for key, value in data.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number) and number > 0:
+                out[str(key)] = round(number, 4)
+    return out
+
+
+def save_targets(updates: dict[str, Any]) -> dict[str, float]:
+    """更新按账号的目标上限：正数保存，空值清空；未知账号忽略。返回保存后的完整映射。"""
+    current = load_targets()
+    valid_keys = {account_key(s) for s in repo.list_servers() if s.get("secret_configured")}
+    for raw_key, raw_value in (updates or {}).items():
+        key = str(raw_key or "").strip()
+        if not key or key not in valid_keys:
+            continue
+        if raw_value is None or raw_value == "":
+            current.pop(key, None)
+            continue
+        try:
+            number = float(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError("目标上限必须是大于 0 的数字")
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError("目标上限必须是大于 0 的数字")
+        current[key] = round(number, 4)
+    repo.set_settings({TARGETS_KEY: json.dumps(current, ensure_ascii=False, sort_keys=True)})
+    return current
+
+
+def load_instance_targets() -> dict[int, float]:
+    """读取按实例设置的目标上限（server_id -> 正数）；未设置 = 跟随站点级全局参数。"""
+    raw = repo.get_setting(INSTANCE_TARGETS_KEY, "") or ""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    out: dict[int, float] = {}
+    if isinstance(data, dict):
+        for key, value in data.items():
+            try:
+                sid = int(str(key).strip())
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if sid > 0 and math.isfinite(number) and number > 0:
+                out[sid] = round(number, 4)
+    return out
+
+
+def save_instance_targets(updates: dict[str, Any]) -> dict[int, float]:
+    """更新按实例的目标上限：正数保存，空值清空（回到跟随全局参数）；未知实例忽略。"""
+    current = load_instance_targets()
+    valid_ids = {int(s["id"]) for s in repo.list_servers()}
+    for raw_key, raw_value in (updates or {}).items():
+        try:
+            sid = int(str(raw_key).strip())
+        except (TypeError, ValueError):
+            continue
+        if sid not in valid_ids:
+            continue
+        text = "" if raw_value is None else str(raw_value).strip()
+        if not text:
+            current.pop(sid, None)
+            continue
+        try:
+            number = float(text)
+        except (TypeError, ValueError):
+            raise ValueError("目标上限必须是大于 0 的数字") from None
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError("目标上限必须是大于 0 的数字")
+        current[sid] = round(number, 4)
+    repo.set_settings(
+        {
+            INSTANCE_TARGETS_KEY: json.dumps(
+                {str(k): v for k, v in sorted(current.items())}, ensure_ascii=False
+            )
+        }
+    )
+    return current
+
+
+def _parse_positive(raw: Any) -> float | None:
+    """把设置里的数字文本转成正数；空 / 非法 / 非正数返回 None。"""
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return round(number, 4)
+
+
+def _refresh_time(config: dict[str, str]) -> str:
+    """每日自动重新分析时刻（HH:MM），非法值回退默认 06:00。"""
+    raw = str(config.get("cost_refresh_time") or "").strip()
+    if not repo.is_hhmm(raw):
+        return DEFAULT_REFRESH_TIME
+    hour, minute = (int(part) for part in raw.split(":"))
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _price_days(config: dict[str, str]) -> int:
+    """单价参考天数（3/7/14/30），非法值回退默认 7 天。"""
+    raw = str(config.get("cost_price_days") or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PRICE_DAYS
+    return value if value in PRICE_DAY_OPTIONS else DEFAULT_PRICE_DAYS
+
+
+def global_params(config: dict[str, str] | None = None) -> dict[str, Any]:
+    """费用分析全局参数：国际站 / 国内站目标上限、每日重新分析时刻、单价参考天数。
+
+    目标上限留空 = 不限制（返回 None）；两站默认均为空，不设目标。
+    """
+    config = config if config is not None else repo.get_settings()
+    return {
+        "target_intl": _parse_positive(config.get("cost_target_intl")),
+        "target_cn": _parse_positive(config.get("cost_target_cn")),
+        "refresh_time": _refresh_time(config),
+        "price_days": _price_days(config),
+    }
+
+
+def save_params(payload: dict[str, Any]) -> dict[str, Any]:
+    """保存费用分析全局参数（费用分析页「全局参数设置」）。"""
+    updates: dict[str, str] = {}
+    if "target_intl" in payload:
+        raw = payload.get("target_intl")
+        text = "" if raw is None else str(raw).strip()
+        if text:
+            number = _parse_positive(text)
+            if number is None:
+                raise ValueError("国际站目标上限必须是大于 0 的数字")
+            updates["cost_target_intl"] = str(number)
+        else:
+            # 留空 = 不限制
+            updates["cost_target_intl"] = ""
+    if "target_cn" in payload:
+        raw = payload.get("target_cn")
+        text = "" if raw is None else str(raw).strip()
+        if text:
+            number = _parse_positive(text)
+            if number is None:
+                raise ValueError("国内站目标上限必须是大于 0 的数字")
+            updates["cost_target_cn"] = str(number)
+        else:
+            updates["cost_target_cn"] = ""
+    if "refresh_time" in payload:
+        text = str(payload.get("refresh_time") or "").strip()
+        if not repo.is_hhmm(text):
+            raise ValueError("重新分析时间格式应为 HH:MM（00:00–23:59）")
+        hour, minute = (int(part) for part in text.split(":"))
+        updates["cost_refresh_time"] = f"{hour:02d}:{minute:02d}"
+    if "price_days" in payload:
+        raw = payload.get("price_days")
+        text = "" if raw is None else str(raw).strip()
+        try:
+            value = int(text)
+        except (TypeError, ValueError):
+            value = 0
+        if value not in PRICE_DAY_OPTIONS:
+            raise ValueError("单价参考天数只能是 3 / 7 / 14 / 30 天")
+        updates["cost_price_days"] = str(value)
+    if updates:
+        repo.set_settings(updates)
+    return global_params()
+
+
+def target_line_for(key: str, site: str, currency: str, targets: dict[str, float] | None = None) -> float | None:  # noqa: ARG001
+    """账号目标上限：按站点取全局参数（留空 = 不限制，返回 None）。"""
+    params = global_params()
+    if site == "international":
+        return params["target_intl"]
+    return params["target_cn"]
+
+
+def account_key(server: dict[str, Any]) -> str:
+    """账号指纹：sha256(AK ID + 站点) 前 16 位。不把 AK 明文当键、也不落进账单表。"""
+    raw = f"{server.get('access_key_id') or ''}|{repo.normalize_site(server.get('site'))}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _accounts_by_key(servers: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    for server in servers:
+        if not server.get("secret_configured"):
+            continue
+        out.setdefault(account_key(server), []).append(server)
+    return out
+
+
+def _account_identity(key: str, state: dict[str, Any] | None) -> str:
+    """账号归并键：同一阿里云账号（OwnerID 相同且站点相同）用不同 AK 接入时归为一个账号。
+
+    账单日明细是账号级的，两份 AK 各自拉到的其实是同一份账单；不归并会把同一账号的账单
+    在账号汇总 / 目标上限预算里重复计算。拿不到 OwnerID（老库还没重新分析）时退回账号指纹独立。
+    """
+    info = state or {}
+    owner = str(info.get("owner_id") or "").strip()
+    if not owner:
+        return f"key:{key}"
+    site = repo.normalize_site(info.get("site"))
+    return f"owner:{site}:{owner}"
+
+
+def _merge_rows(row_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """合并同一阿里云账号多份账单副本：按账单主键去重，同一条保留最新拉取的一份。"""
+    best: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for rows in row_lists:
+        for row in rows or []:
+            pk = (
+                str(row.get("billing_date") or ""),
+                str(row.get("instance_id") or ""),
+                str(row.get("billing_item") or ""),
+                str(row.get("item_name") or ""),
+            )
+            prev = best.get(pk)
+            if prev is None or int(row.get("fetched_at") or 0) >= int(prev.get("fetched_at") or 0):
+                best[pk] = row
+    return sorted(best.values(), key=lambda r: (
+        str(r.get("billing_date") or ""),
+        str(r.get("instance_id") or ""),
+        str(r.get("billing_item") or ""),
+        str(r.get("item_name") or ""),
+    ))
+
+
+def _unique_member_items(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """同一实例被重复添加（多个 server 行指向同一 instance_id）时只保留第一条参与汇总。"""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in items or []:
+        iid = str(item.get("instance_id") or "")
+        dedupe_key = iid if iid else f"sid:{item.get('server_id')}"
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        out.append(item)
+    return out
+
+
+def is_compute(row: dict[str, Any]) -> bool:
+    name = str(row.get("billing_item") or "").strip()
+    if not name:
+        name = str(row.get("BillingItem") or row.get("BillingItemName") or "").strip()
+    return name in _COMPUTE_ITEMS or "云服务器配置" in name
+
+
+# --------------------------------------------------------------------------
+# 日账单拉取与缓存
+# --------------------------------------------------------------------------
+
+def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把 BSS 原始条目按 (实例, 计费项, 条目名) 聚合；抹零行直接丢弃。"""
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in raw_rows or []:
+        if not isinstance(item, dict):
+            continue
+        item_name = ""
+        for key in _ITEM_NAME_KEYS:
+            item_name = str(item.get(key) or "").strip()
+            if item_name:
+                break
+        if item_name.lower() == "wipezero":
+            continue
+        instance_id = str(item.get("InstanceID") or item.get("InstanceId") or "").strip()
+        billing_item = str(item.get("BillingItem") or item.get("BillingItemName") or "").strip()
+        slot = merged.setdefault(
+            (instance_id, billing_item, item_name),
+            {
+                "instance_id": instance_id,
+                "billing_item": billing_item,
+                "item_name": item_name,
+                "service_seconds": 0.0,
+                "usage": 0.0,
+                "usage_unit": "",
+                "pretax_amount": 0.0,
+                "pretax_gross_amount": 0.0,
+                "currency": "",
+                "subscription_type": "",
+            },
+        )
+        slot["service_seconds"] += _f(item.get("ServicePeriod"))
+        slot["usage"] += _f(item.get("Usage"))
+        slot["usage_unit"] = slot["usage_unit"] or str(item.get("UsageUnit") or "")
+        slot["pretax_amount"] += _f(item.get("PretaxAmount"))
+        slot["pretax_gross_amount"] += _f(item.get("PretaxGrossAmount"))
+        slot["currency"] = slot["currency"] or str(item.get("Currency") or "")
+        slot["subscription_type"] = slot["subscription_type"] or str(item.get("SubscriptionType") or "")
+    return list(merged.values())
+
+
+def _store_day(key: str, day: str, rows: list[dict[str, Any]], now: int) -> None:
+    conn = db.connect()
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "DELETE FROM bill_daily WHERE account_key=? AND billing_date=?",
+            (key, day),
+        )
+        for row in rows:
+            conn.execute(
+                "INSERT INTO bill_daily(account_key, billing_date, instance_id, billing_item, "
+                "item_name, service_seconds, usage, usage_unit, pretax_amount, "
+                "pretax_gross_amount, currency, subscription_type, fetched_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    key,
+                    day,
+                    row["instance_id"],
+                    row["billing_item"],
+                    row["item_name"],
+                    row["service_seconds"],
+                    row["usage"],
+                    row["usage_unit"],
+                    row["pretax_amount"],
+                    row["pretax_gross_amount"],
+                    row["currency"],
+                    row["subscription_type"],
+                    now,
+                ),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _save_state(
+    key: str,
+    *,
+    site: str,
+    currency: str,
+    fetched_at: int,
+    last_day: str,
+    error: str,
+    error_at: int,
+    owner_id: str = "",
+) -> None:
+    db.execute(
+        "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id) "
+        "VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(account_key) DO UPDATE SET "
+        "site=excluded.site, currency=excluded.currency, fetched_at=excluded.fetched_at, "
+        "last_day=excluded.last_day, error=excluded.error, error_at=excluded.error_at, "
+        "owner_id=CASE WHEN excluded.owner_id<>'' THEN excluded.owner_id ELSE cost_accounts.owner_id END",
+        (key, site, currency, fetched_at, last_day, error, error_at, owner_id),
+    )
+
+
+def _extract_owner(raw_rows: list[dict[str, Any]]) -> str:
+    """从 BSS 日账单原始条目里取 OwnerID（阿里云账号 UID）；没有就返回空串。"""
+    for item in raw_rows or []:
+        if isinstance(item, dict):
+            value = str(item.get("OwnerID") or item.get("OwnerId") or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _currency_of(key: str, rows_country: str = "") -> str:
+    row = db.query_one(
+        "SELECT currency FROM bill_daily WHERE account_key=? AND currency<>'' ORDER BY billing_date DESC LIMIT 1",
+        (key,),
+    )
+    if row and row["currency"]:
+        return str(row["currency"])
+    return rows_country
+
+
+def refresh_account(
+    key: str,
+    servers: list[dict[str, Any]],
+    *,
+    force: bool = False,
+    now_ts: float | None = None,
+    max_days: int | None = None,
+) -> dict[str, Any]:
+    """拉一个账号近 30 天 + 当天的日账单。
+
+    - 缺的日期补齐；昨天每次重拉吃掉 T+1 修正，今天每次重拉拿最新已出账部分；
+    - 单日失败不中断（继续拉后面的日期），失败日不写 cost_days，下次刷新会自动补；
+    - 接口偶发返回空但本地已有缓存时保留已有缓存，避免一次抖动把整天账单清空。
+    """
+    config = repo.get_settings()
+    if not billing.enabled(config):
+        return {"account": key, "fetched": 0, "skipped": "billing_disabled"}
+    if not servers:
+        return {"account": key, "fetched": 0, "skipped": "no_server"}
+
+    now = int(now_ts or time.time())
+    state = db.query_one("SELECT * FROM cost_accounts WHERE account_key=?", (key,))
+    state_dict = dict(state) if state else {}
+    if not force and state_dict and now - int(state_dict.get("fetched_at") or 0) < _refresh_ttl(config):
+        return {"account": key, "fetched": 0, "skipped": "ttl"}
+
+    try:
+        account = repo.get_server(int(servers[0]["id"]), decrypt_secret=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("费用分析读取实例凭据失败 account=%s: %s", key, exc)
+        _save_state(key, site=str(state_dict.get("site") or ""), currency=str(state_dict.get("currency") or ""),
+                    fetched_at=now, last_day=str(state_dict.get("last_day") or ""), error=str(exc), error_at=now,
+                    owner_id=str(state_dict.get("owner_id") or ""))
+        return {"account": key, "fetched": 0, "error": str(exc)}
+    if not account or not account.get("secret_configured"):
+        return {"account": key, "fetched": 0, "skipped": "no_secret"}
+
+    today = _today(config)
+    today_s = today.isoformat()
+    yesterday_s = (today - dt.timedelta(days=1)).isoformat()
+    days = _fetch_days(today)
+    have = {
+        str(r["day"])
+        for r in db.query("SELECT day FROM cost_days WHERE account_key=? AND day>=?", (key, days[0]))
+    }
+    # 昨天与今天每次都重拉：昨天吃 T+1 修正，今天拿最新的部分日账本
+    pending = [day for day in days if day not in have or day in (yesterday_s, today_s)]
+    if max_days is not None and len(pending) > max_days:
+        pending = pending[-max_days:]
+
+    site = str(state_dict.get("site") or repo.normalize_site(account.get("site")))
+    currency = str(state_dict.get("currency") or "")
+    last_day = str(state_dict.get("last_day") or "")
+    owner_id = str(state_dict.get("owner_id") or "")
+    fetched = 0
+    errors: list[str] = []
+    for day in pending:
+        cached = db.query_one(
+            "SELECT COUNT(*) AS n FROM bill_daily WHERE account_key=? AND billing_date=?",
+            (key, day),
+        )
+        has_cached = bool(cached and int(cached["n"] or 0) > 0)
+        try:
+            raw_rows, detected_site = aliyun.get_account_bill_daily(account, day)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+            log.warning("费用分析拉取日账单失败 account=%s day=%s: %s", key, day, exc)
+            continue
+        if not raw_rows and has_cached:
+            # 已有完整缓存时，空响应按瞬时抖动处理，不清空整天数据
+            log.warning("费用分析日账单返回空，保留已有缓存 account=%s day=%s", key, day)
+            continue
+        if detected_site:
+            site = detected_site
+        detected_owner = _extract_owner(raw_rows)
+        if detected_owner:
+            owner_id = detected_owner
+        rows = _normalize_rows(raw_rows)
+        _store_day(key, day, rows, now)
+        for row in rows:
+            if row["currency"]:
+                currency = row["currency"]
+                break
+        if not currency:
+            currency = "USD" if site == "international" else "CNY"
+        db.execute(
+            "INSERT INTO cost_days(account_key, day, fetched_at) VALUES(?,?,?) "
+            "ON CONFLICT(account_key, day) DO UPDATE SET fetched_at=excluded.fetched_at",
+            (key, day, now),
+        )
+        last_day = day
+        fetched += 1
+
+    error = errors[0] if errors else ""
+    if not currency:
+        currency = _currency_of(key) or ("USD" if site == "international" else "CNY")
+    _save_state(
+        key,
+        site=site,
+        currency=currency,
+        fetched_at=now,
+        last_day=last_day,
+        error=error,
+        error_at=now if error else 0,
+        owner_id=owner_id,
+    )
+    return {"account": key, "fetched": fetched, "error": error} if error else {"account": key, "fetched": fetched}
+
+
+def refresh_due(now_ts: float | None = None) -> int:
+    """调度线程调用：每天到「全局参数设置」里的时刻自动拉一次全套账单重新分析。
+
+    每天只跑一次（内部用 cost_last_auto_day 记本地日期）；关闭费用查询时直接跳过。
+    """
+    config = repo.get_settings()
+    if not billing.enabled(config):
+        return 0
+    now = float(now_ts or time.time())
+    tz = _tz(config.get("timezone") or "Asia/Shanghai")
+    local = dt.datetime.fromtimestamp(now, tz)
+    hour, minute = (int(part) for part in _refresh_time(config).split(":"))
+    if (local.hour, local.minute) < (hour, minute):
+        return 0
+    today = local.date().isoformat()
+    if (repo.get_setting("cost_last_auto_day", "") or "") == today:
+        return 0
+    result = refresh_all(force=True, now_ts=now, source="auto")
+    repo.set_settings({"cost_last_auto_day": today})
+    return int(result.get("accounts") or 0)
+
+
+_refresh_lock = threading.Lock()
+# 重新分析的内存进度：只在费用页「重新分析」弹窗里轮询展示给用户看，
+# 不写入事件列表 —— 手动点「重新分析」与每日定时都不在总览事件里留痕。
+_refresh_state: dict[str, Any] = {
+    "pending": False,
+    "steps": [],
+    "done": False,
+    "error": False,
+    "detail": "",
+}
+
+
+def _progress(text: str) -> None:
+    """往重新分析的内存步骤追加一条，失败不影响分析本身。"""
+    try:
+        with _refresh_lock:
+            _refresh_state["steps"].append({"ts": time.time(), "text": text})
+    except Exception:  # noqa: BLE001
+        log.exception("费用重新分析进度记录失败")
+
+
+def start_refresh(*, source: str = "manual") -> dict[str, Any]:
+    """在后台线程启动重新分析（费用页流程弹窗轮询进度用）；已在跑时复用当前状态。"""
+    with _refresh_lock:
+        if _refresh_state.get("pending"):
+            return {"pending": True, "event_id": 0, "already": True}
+        _refresh_state.update(
+            {"pending": True, "steps": [], "done": False, "error": False, "detail": ""}
+        )
+
+    def _run() -> None:
+        try:
+            refresh_all(force=True, source=source)
+        except Exception:  # noqa: BLE001
+            log.exception("费用重新分析后台任务异常")
+            with _refresh_lock:
+                _refresh_state.update(
+                    {
+                        "pending": False,
+                        "done": True,
+                        "error": True,
+                        "detail": "重新分析异常，请查看日志",
+                    }
+                )
+
+    threading.Thread(target=_run, name="cost-refresh", daemon=True).start()
+    return {"pending": True, "event_id": 0, "already": False}
+
+
+def refresh_status() -> dict[str, Any]:
+    """轮询重新分析进度：用内存状态拼出和事件同形的对象供弹窗渲染（不落库、不进事件列表）。"""
+    with _refresh_lock:
+        pending = bool(_refresh_state.get("pending"))
+        steps = list(_refresh_state.get("steps") or [])
+        done = bool(_refresh_state.get("done"))
+        error = bool(_refresh_state.get("error"))
+        detail = str(_refresh_state.get("detail") or "")
+    if not pending and not done and not steps:
+        return {"pending": False, "event": None}
+    event = {
+        "id": 0,
+        "kind": "cost",
+        "title": "",
+        "detail": detail,
+        "status": "running" if pending else ("error" if error else "done"),
+        "level": "error" if error else "info",
+        "progress": steps,
+    }
+    return {"pending": pending, "event": event}
+
+
+def refresh_all(
+    *,
+    force: bool = True,
+    now_ts: float | None = None,
+    max_days: int | None = None,
+    source: str = "manual",
+) -> dict[str, Any]:
+    """重新分析入口：强制立即补拉所有有凭据账号的缺失日期。
+
+    不写事件列表：手动「重新分析」只弹进度弹窗（步骤记在内存 _refresh_state），
+    每日定时（source="auto"）静默执行，不弹窗也不进事件。
+    source: manual = 费用分析页点「重新分析」；auto = 每日定时自动跑。
+    """
+    track = source == "manual"
+
+    def _step(text: str) -> None:
+        if track:
+            _progress(text)
+
+    accounts = _accounts_by_key(repo.list_servers())
+    fetched_days = 0
+    errors: list[str] = []
+    ok_accounts = 0
+    price_days = _price_days(repo.get_settings())
+    result: dict[str, Any] = {"accounts": len(accounts), "fetched_days": 0, "errors": []}
+    try:
+        if accounts:
+            _step(
+                f"开始拉取 {len(accounts)} 个账号近 {WINDOW_DAYS} 天账单"
+                f"（分析截取最近 {price_days} 天）"
+            )
+        else:
+            _step("还没有已配置凭据的实例")
+        for key, servers in accounts.items():
+            try:
+                item = refresh_account(key, servers, force=force, now_ts=now_ts, max_days=max_days)
+                fetched_days += int(item.get("fetched") or 0)
+                if item.get("error"):
+                    errors.append(str(item["error"]))
+                else:
+                    ok_accounts += 1
+            except Exception as exc:  # noqa: BLE001
+                log.exception("费用分析重新分析失败 account=%s", key)
+                errors.append(str(exc))
+        result = {"accounts": len(accounts), "fetched_days": fetched_days, "errors": errors[:3]}
+        if accounts:
+            if errors:
+                _step(
+                    f"拉取完成：{ok_accounts}/{len(accounts)} 个账号成功 · "
+                    f"近 {WINDOW_DAYS} 天账单，截取最近 {price_days} 天分析"
+                )
+            else:
+                _step(
+                    f"拉取成功：{len(accounts)} 个账号 · "
+                    f"近 {WINDOW_DAYS} 天账单，截取最近 {price_days} 天分析"
+                )
+        _step("分析中…")
+        try:
+            snapshot()
+        except Exception:  # noqa: BLE001
+            log.exception("费用画像分析失败")
+            errors.append("画像分析失败")
+            result = {"accounts": len(accounts), "fetched_days": fetched_days, "errors": errors[:3]}
+        _step("分析完毕")
+        if errors:
+            _step(f"失败 {len(errors)} 个账号：{errors[0]}")
+        else:
+            _step("「费用分析」模块实例费用预测已刷新")
+        lines = [
+            f"账号 {len(accounts)} 个 · 近 {WINDOW_DAYS} 天账单，截取最近 {price_days} 天分析"
+        ]
+        if errors:
+            lines.append(f"失败 {len(errors)} 个账号：{errors[0]}")
+        elif not accounts:
+            lines.append("还没有已配置凭据的实例")
+        else:
+            lines.append("全部账号拉取成功")
+        if track:
+            with _refresh_lock:
+                _refresh_state.update({"detail": "\n".join(lines), "done": True})
+    except Exception:  # noqa: BLE001 - 进度/分析失败不能影响接口返回
+        log.exception("费用重新分析异常")
+        if track:
+            with _refresh_lock:
+                _refresh_state.update(
+                    {"detail": "重新分析异常，请查看日志", "error": True, "done": True}
+                )
+    finally:
+        if track:
+            with _refresh_lock:
+                _refresh_state["pending"] = False
+    result["event_id"] = 0
+    return result
+
+
+# --------------------------------------------------------------------------
+# 画像
+# --------------------------------------------------------------------------
+
+def _window_rows(keys: set[str], days: list[str]) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    if not days:
+        return {key: [] for key in keys}
+    for key in keys:
+        rows = db.query(
+            "SELECT * FROM bill_daily WHERE account_key=? AND billing_date>=? AND billing_date<=? "
+            "ORDER BY billing_date",
+            (key, days[0], days[-1]),
+        )
+        out[key] = [dict(row) for row in rows]
+    return out
+
+
+def _currency_from_rows(rows: list[dict[str, Any]]) -> str:
+    for row in reversed(rows):
+        if row.get("currency"):
+            return str(row["currency"])
+    return ""
+
+
+def _site_currency(key: str, state: dict[str, Any] | None, rows: list[dict[str, Any]], fallback_site: str) -> tuple[str, str]:
+    site = str((state or {}).get("site") or fallback_site or "china")
+    currency = str((state or {}).get("currency") or _currency_from_rows(rows) or "")
+    if not currency:
+        currency = "USD" if site == "international" else "CNY"
+    return site, currency
+
+
+def _empty_profile() -> dict[str, Any]:
+    return {
+        "month_to_date": None,
+        "projected_month": None,
+        "compute_month_to_date": None,
+        "fixed_month_to_date": None,
+        "open_hourly": None,
+        "open_hourly_p90": None,
+        "idle_hourly": None,
+        "idle_hourly_p90": None,
+        "fixed_hourly": 0.0,
+        "fixed_items": [],
+        "avg_daily_hours": None,
+        "days_observed": 0,
+        "price_days_used": 0,
+        "price_fallback": False,
+        "open_days_used": 0,
+        "idle_days_used": 0,
+        "last_day": "",
+        "source": "none",
+        "remaining_open_hours": None,
+        "remaining_idle_hours": None,
+        "ledger_cutoff_hours": None,
+        "today_billed": False,
+        "remaining_days": 0,
+        "hosting_mode": "none",
+        "hosting_window_hours": 24.0,
+    }
+
+
+def _hhmm_minutes(value: Any) -> int:
+    text = str(value or "").strip()
+    if not repo.is_hhmm(text):
+        return -1
+    hour, minute = text.split(":")
+    return int(hour) * 60 + int(minute)
+
+
+def _keepalive_window_hours(item: dict[str, Any]) -> float:
+    """单机保活每日运行时长：不填 / 起止相同 = 全天 24h；跨午夜按循环算。"""
+    start = _hhmm_minutes(item.get("start_time"))
+    end = _hhmm_minutes(item.get("end_time"))
+    if start < 0 or end < 0 or start == end:
+        return 24.0
+    span = end - start if end > start else 1440 - start + end
+    return span / 60.0
+
+
+def _group_window_hours(group: dict[str, Any]) -> float:
+    """换班组组级运行窗口每日时长（一月一轮用）：00:00/00:00 = 全天，终点 00:00 = 到 24:00。"""
+    start = _hhmm_minutes(group.get("window_start") or "00:00")
+    end = _hhmm_minutes(group.get("window_end") or "00:00")
+    if start < 0:
+        start = 0
+    if end < 0:
+        end = 0
+    if start == 0 and end == 0:
+        return 24.0
+    if end == 0:
+        end = 1440
+    span = end - start if end >= start else 1440 - start + end
+    return max(0.0, span / 60.0)
+
+
+def _member_day_hours(member: dict[str, Any]) -> float:
+    """一天一轮成员的每日当班时长：优先按起止时刻算，老数据回退 hours。"""
+    start = _hhmm_minutes(member.get("start_time"))
+    end = _hhmm_minutes(member.get("end_time"))
+    if start >= 0 and end >= 0:
+        span = end - start if end > start else 1440 - start + end
+        return span / 60.0
+    try:
+        return max(0.0, float(member.get("hours") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _seg_hours(segs: list[tuple[float, float]]) -> float:
+    return sum(max(0.0, float(b) - float(a)) for a, b in segs)
+
+
+def _window_parts(
+    start: int, end: int, *, group: bool = False
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """把一个每日运行窗口拆成 (当天时段, 溢出到下一天 0 点的时段)，小时单位、[0,24]。
+
+    group=True 走一月一轮组级窗口口径：00:00/00:00 = 全天，终点 00:00 = 到 24:00，
+    起止相同（非 0 点）= 0 小时；否则走单机保活/一天一轮口径：起止相同/非法 = 全天。
+    """
+    if group:
+        if start < 0:
+            start = 0
+        if end < 0:
+            end = 0
+        if start == 0 and end == 0:
+            return [(0.0, 24.0)], []
+        if end == 0:
+            end = 1440
+        if start == end:
+            return [], []
+    else:
+        if start < 0 or end < 0 or start == end:
+            return [(0.0, 24.0)], []
+        if end == 0 and start > 0:
+            end = 1440
+    if start < end:
+        return [(start / 60.0, end / 60.0)], []
+    same: list[tuple[float, float]] = [(start / 60.0, 24.0)] if start < 1440 else []
+    spill: list[tuple[float, float]] = [(0.0, end / 60.0)] if end > 0 else []
+    return same, spill
+
+
+def _keepalive_parts(item: dict[str, Any]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    return _window_parts(_hhmm_minutes(item.get("start_time")), _hhmm_minutes(item.get("end_time")))
+
+
+def _member_parts(member: dict[str, Any]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    start = _hhmm_minutes(member.get("start_time"))
+    end = _hhmm_minutes(member.get("end_time"))
+    if start < 0 or end < 0:
+        # 老数据只有 hours、没有钟点：从 0 点起近似放置（不再跨午夜）
+        hours = max(0.0, min(24.0, _member_day_hours(member)))
+        return ([(0.0, hours)] if hours > 0 else []), []
+    return _window_parts(start, end)
+
+
+def _group_parts(group: dict[str, Any]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    return _window_parts(
+        _hhmm_minutes(group.get("window_start") or "00:00"),
+        _hhmm_minutes(group.get("window_end") or "00:00"),
+        group=True,
+    )
+
+
+def _calendar_segments(
+    *,
+    active,
+    same: list[tuple[float, float]],
+    spill: list[tuple[float, float]],
+    month_days: int,
+    prev_month_last: int,
+) -> dict[int, list[tuple[float, float]]]:
+    """把「排班日 D 的窗口」铺到自然日上，跨午夜窗口的次日凌晨归 D 日那段。
+
+    active(day, days_in_that_month) 判断某个排班日是否开机。这样一月一轮的起止日
+    边界 + 跨午夜窗口不会把边界日的凌晨错算给新成员/漏给旧成员。
+    """
+    out: dict[int, list[tuple[float, float]]] = {day: [] for day in range(1, month_days + 1)}
+
+    def _add(day: int, segs: list[tuple[float, float]]) -> None:
+        if 1 <= day <= month_days and segs:
+            out[day].extend(segs)
+
+    # 上个月最后一天的跨午夜溢出会落在本月 1 号凌晨
+    if spill and active(prev_month_last, prev_month_last):
+        _add(1, spill)
+    for day in range(1, month_days + 1):
+        if not active(day, month_days):
+            continue
+        _add(day, same)
+        if spill:
+            _add(day + 1, spill)
+    for day in out:
+        out[day] = sorted(out[day])
+    return out
+
+
+def _hosting_plan(
+    servers: list[dict[str, Any]], today: dt.date, month_days: int
+) -> dict[int, dict[str, Any]]:
+    """按当前托管配置生成到月底的每天运行时段。
+
+    返回每台实例：
+    - segments_by_day: 当月 1..month_days 每个自然日的当班时段 [(起,止), ...]（小时，[0,24]）；
+    - today_open_hours: 今天整天的当班时长（跨午夜也能准确算今天剩多少）；
+    - future_open_hours: 明天到月末的当班总时长；
+    - open_hours / open_days / window_hours: 兼容旧字段（今天+未来）。
+    优先级：启用的换班组 > 启用的均衡组 > 启用的单机保活 > 未托管（按 24h/天）。
+    """
+    days_left = list(range(today.day, month_days + 1))
+    future_days = max(0, month_days - today.day)
+    day_count = len(days_left)
+    out: dict[int, dict[str, Any]] = {}
+    assigned: set[int] = set()
+    full_day: list[tuple[float, float]] = [(0.0, 24.0)]
+    prev_month_last = (dt.date(today.year, today.month, 1) - dt.timedelta(days=1)).day
+
+    def _put(
+        sid: int,
+        *,
+        mode: str,
+        cycle: str,
+        segments_by_day: dict[int, list[tuple[float, float]]],
+        window_hours: float,
+    ) -> None:
+        today_open = _seg_hours(segments_by_day.get(today.day) or [])
+        future_open = sum(
+            _seg_hours(segments_by_day.get(day) or [])
+            for day in range(today.day + 1, month_days + 1)
+        )
+        open_hours = sum(_seg_hours(segments_by_day.get(day) or []) for day in days_left)
+        open_days = sum(
+            1 for day in days_left if _seg_hours(segments_by_day.get(day) or []) > 1e-9
+        )
+        out[sid] = {
+            "mode": mode,
+            "cycle": cycle,
+            "open_hours": round(open_hours, 2),
+            "open_days": open_days,
+            "days_left": day_count,
+            "window_hours": window_hours,
+            "today_open_hours": round(today_open, 4),
+            "future_open_hours": round(future_open, 4),
+            "future_days": future_days,
+            "segments_by_day": segments_by_day,
+        }
+        assigned.add(sid)
+
+    for group in repo.list_groups():
+        if not int(group.get("enabled") or 0):
+            continue
+        members = [
+            member
+            for member in (group.get("members") or [])
+            if int(member.get("enabled") or 0) and int(member.get("server_id") or 0)
+        ]
+        if not members:
+            continue
+        if str(group.get("cycle") or "day") == "month":
+            window_hours = _group_window_hours(group)
+            same, spill = _group_parts(group)
+            for member in members:
+                sid = int(member["server_id"])
+                if sid in assigned:
+                    continue
+                try:
+                    start_day = int(member.get("start_day") or 0)
+                    end_day = int(member.get("end_day") or 0)
+                except (TypeError, ValueError):
+                    start_day = end_day = 0
+                dated = 1 <= start_day <= end_day
+
+                def _active(day: int, total_days: int, _s=start_day, _e=end_day, _dated=dated) -> bool:
+                    return (not _dated) or (_s <= day <= min(_e, total_days))
+
+                segments_by_day = _calendar_segments(
+                    active=_active,
+                    same=same,
+                    spill=spill,
+                    month_days=month_days,
+                    prev_month_last=prev_month_last,
+                )
+                _put(
+                    sid,
+                    mode="shift",
+                    cycle="month",
+                    segments_by_day=segments_by_day,
+                    window_hours=window_hours,
+                )
+        else:
+            for member in members:
+                sid = int(member["server_id"])
+                if sid in assigned:
+                    continue
+                hours = _member_day_hours(member)
+                same, spill = _member_parts(member)
+                segments_by_day = _calendar_segments(
+                    active=lambda _day, _total: True,
+                    same=same,
+                    spill=spill,
+                    month_days=month_days,
+                    prev_month_last=prev_month_last,
+                )
+                _put(
+                    sid,
+                    mode="shift",
+                    cycle="day",
+                    segments_by_day=segments_by_day,
+                    window_hours=hours,
+                )
+
+    for group in repo.list_balance_groups():
+        if not int(group.get("enabled") or 0):
+            continue
+        for member in group.get("members") or []:
+            if not int(member.get("enabled") or 0):
+                continue
+            sid = int(member.get("server_id") or 0)
+            if not sid or sid in assigned:
+                continue
+            _put(
+                sid,
+                mode="balance",
+                cycle="",
+                segments_by_day={
+                    day: list(full_day) for day in range(1, month_days + 1)
+                },
+                window_hours=24.0,
+            )
+
+    for sid, schedule in repo.keepalive_schedules().items():
+        if sid in assigned or not int(schedule.get("enabled") or 0):
+            continue
+        window_hours = _keepalive_window_hours(schedule)
+        same, spill = _keepalive_parts(schedule)
+        try:
+            start_day = int(schedule.get("start_day") or 0)
+            end_day = int(schedule.get("end_day") or 0)
+        except (TypeError, ValueError):
+            start_day = end_day = 0
+        dated = 1 <= start_day <= end_day <= 31
+
+        def _active_keep(day: int, total_days: int, _s=start_day, _e=end_day, _dated=dated) -> bool:
+            return (not _dated) or (_s <= day <= min(_e, total_days))
+
+        segments_by_day = _calendar_segments(
+            active=_active_keep,
+            same=same,
+            spill=spill,
+            month_days=month_days,
+            prev_month_last=prev_month_last,
+        )
+        _put(
+            sid,
+            mode="keepalive",
+            cycle="",
+            segments_by_day=segments_by_day,
+            window_hours=window_hours,
+        )
+
+    for server in servers:
+        sid = int(server["id"])
+        if sid in assigned:
+            continue
+        _put(
+            sid,
+            mode="none",
+            cycle="",
+            segments_by_day={
+                day: list(full_day) for day in range(1, month_days + 1)
+            },
+            window_hours=24.0,
+        )
+    return out
+
+
+def _fixed_seconds_by_day(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """每个账单日非计算项已计费秒数（近似账本截至时刻）。部分日有满 24h 项和按小时累计项时取未满 24h 的最大值。"""
+    vals: dict[str, list[float]] = defaultdict(list)
+    for row in rows:
+        if is_compute(row):
+            continue
+        seconds = _f(row.get("service_seconds"))
+        if seconds > 0:
+            day = str(row.get("billing_date") or "")
+            if day:
+                vals[day].append(seconds)
+    out: dict[str, float] = {}
+    for day, values in vals.items():
+        partial = [value for value in values if value < 86340.0]
+        out[day] = max(partial) if partial else max(values)
+    return out
+
+
+def _profile(
+    server: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    today: dt.date,
+    cycle: str,
+    month_days: int,
+    price_days: int = DEFAULT_PRICE_DAYS,
+    hosting: dict[str, Any] | None = None,
+    now_hours: float | None = None,
+) -> dict[str, Any]:
+    """实例费用画像：单价只用完整日算，预测按当天已出账账本 + 剩余时段算。
+
+    - 完整日 = 早于今天且非计算项 ServicePeriod 满 24h（当天部分日不参与单价样本）；
+    - 已出账 MTD 含当天部分日已出金额（BSS 当日账本截至时刻前的费用）；
+    - 剩余计算小时 = 各未出全日期运行时段在账本截至时刻之后的部分 + 明天到月末的运行时段；
+    - 剩余固定小时 = 各未出全日期 24h - 账本截至时刻 + 明天到月末每天 24h；
+    - 普通停机照收规格费：剩余计算小时 = 全部剩余时间；节省停机：只算运行时段。
+    BSS 账本截至时刻从当天非计算项 ServicePeriod 反推（如 20h），所以今天任意时刻
+    （或跨 0 点还没刷新）重新分析，已出 + 剩余 合计不变，不会重复或漏算当天。
+    """
+    inst_id = str(server.get("instance_id") or "")
+    inst_rows = [row for row in rows if str(row.get("instance_id") or "") == inst_id]
+    today_s = today.isoformat()
+    remaining_days = max(0, month_days - today.day + 1)
+    remaining_total = remaining_days * 24.0
+    hosting = hosting or {
+        "mode": "none",
+        "open_hours": remaining_total,
+        "window_hours": 24.0,
+    }
+    hosting_open = min(remaining_total, max(0.0, float(hosting.get("open_hours") or 0.0)))
+    hosting_idle = max(0.0, remaining_total - hosting_open)
+    if not inst_rows:
+        empty = _empty_profile()
+        empty.update(
+            {
+                "remaining_open_hours": round(hosting_open, 2),
+                "remaining_idle_hours": round(hosting_idle, 2),
+                "remaining_days": remaining_days,
+                "hosting_mode": str(hosting.get("mode") or "none"),
+                "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
+            }
+        )
+        return empty
+
+    fixed_seconds = _fixed_seconds_by_day(inst_rows)
+    has_fixed_history = bool(fixed_seconds)
+
+    daily: dict[str, dict[str, float]] = {}
+    for row in inst_rows:
+        day = str(row["billing_date"])
+        slot = daily.setdefault(
+            day,
+            {"hours": 0.0, "compute_pay": 0.0, "other_pay": 0.0, "total_pay": 0.0, "fixed_seconds": 0.0},
+        )
+        pay = _f(row.get("pretax_amount"))
+        slot["total_pay"] += pay
+        if is_compute(row):
+            slot["hours"] += _f(row.get("service_seconds")) / 3600.0
+            slot["compute_pay"] += pay
+        else:
+            slot["other_pay"] += pay
+    for day, slot in daily.items():
+        slot["fixed_seconds"] = fixed_seconds.get(day, 0.0)
+
+    def _is_complete_day(day: str) -> bool:
+        if day >= today_s:
+            return False  # 当天始终按部分日处理（满 24h 时剩余会自然归零）
+        if not has_fixed_history:
+            return True
+        return daily.get(day, {}).get("fixed_seconds", 0.0) >= 86340.0
+
+    def _elapsed_hours(day: str) -> float:
+        info = daily.get(day) or {}
+        sp = float(info.get("fixed_seconds") or 0.0)
+        if sp > 0:
+            return max(1e-6, min(24.0, sp / 3600.0))
+        if day == today_s:
+            return max(1e-6, min(24.0, float(now_hours if now_hours is not None else 24.0)))
+        return 24.0
+
+    observed_days = sorted(daily)
+    complete_days = [d for d in observed_days if _is_complete_day(d)]
+    # 单价样本优先只用完整日；只有当天部分日（新实例第一天）时才退而用部分日估单价
+    rate_days = complete_days if complete_days else observed_days
+    recent = rate_days[-max(1, price_days):]
+    used_n = len(recent)
+    fallback = False
+
+    # ---- 固定项小时费：按各天账本截至小时折算，完整日/部分日都能得到真实的小时摊销 ----
+    fixed_hourly = 0.0
+    fixed_item_daily: dict[str, float] = {}
+    if used_n:
+        day_elapsed: dict[str, float] = {}
+        hourly_values: list[float] = []
+        for day in recent:
+            elapsed = _elapsed_hours(day)
+            day_elapsed[day] = elapsed
+            hourly_values.append(daily[day]["other_pay"] / elapsed)
+        fixed_hourly = sum(hourly_values) / len(hourly_values)
+        recent_set = set(recent)
+        for row in inst_rows:
+            day = str(row["billing_date"])
+            if day in recent_set and not is_compute(row):
+                label = str(row.get("billing_item") or row.get("item_name") or "").strip() or "其他费用"
+                scale = 24.0 / day_elapsed[day]
+                fixed_item_daily[label] = fixed_item_daily.get(label, 0.0) + _f(row.get("pretax_amount")) * scale
+    fixed_items = [
+        {"name": name, "daily": round(total / used_n, 6)}
+        for name, total in sorted(fixed_item_daily.items(), key=lambda kv: -kv[1])
+        if used_n and abs(total) > 1e-9
+    ]
+
+    # ---- 开机计算项小时费：只用完整日的开机时段（按小时加权） ----
+    running_days = [d for d in rate_days if daily[d]["hours"] > 0.01]
+    running_set = set(running_days)
+    open_days = [d for d in recent if d in running_set]
+    if not open_days and running_days:
+        open_days = running_days
+        fallback = True
+    open_hours = sum(daily[d]["hours"] for d in open_days)
+    open_pay = sum(daily[d]["compute_pay"] for d in open_days)
+    compute_mean = open_pay / open_hours if open_hours > 0 else None
+    mean = (compute_mean + fixed_hourly) if compute_mean is not None else None
+    compute_units = [
+        daily[d]["compute_pay"] / daily[d]["hours"]
+        for d in open_days
+        if daily[d]["hours"] > 0
+    ]
+    p90_compute = _percentile(compute_units, 0.9) if compute_units else None
+    p90 = (p90_compute + fixed_hourly) if p90_compute is not None else None
+
+    stop_segment_days = [d for d in recent if daily[d]["hours"] < 23.99]
+    full_stopped = [d for d in recent if daily[d]["hours"] <= 0.01]
+    normal_stop = repo.normalize_stop_mode(server.get("stop_mode")) != "StopCharging"
+    if normal_stop:
+        if full_stopped:
+            idle_values = [daily[d]["total_pay"] / 24.0 for d in full_stopped]
+            idle_mean = sum(idle_values) / len(idle_values)
+            idle_p90 = _percentile(idle_values, 0.9)
+        else:
+            idle_mean = fixed_hourly + (compute_mean or 0.0)
+            idle_p90 = fixed_hourly + (p90_compute or 0.0)
+    else:
+        idle_mean = fixed_hourly
+        idle_p90 = fixed_hourly
+
+    avg_hours = sum(daily[d]["hours"] for d in recent) / used_n if used_n else 0.0
+    observed_days_count = len(observed_days)
+    mtd_rows = [
+        row
+        for row in inst_rows
+        if str(row["billing_date"]).startswith(cycle) and str(row["billing_date"]) <= today_s
+    ]
+    mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows)
+    compute_mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows if is_compute(row))
+    fixed_mtd = mtd - compute_mtd
+
+    # ---- 剩余小时（从账本截至时刻起算，天然兼容任意刷新时刻/跨 0 点未刷新） ----
+    segments_by_day = hosting.get("segments_by_day") or {}
+    if not segments_by_day:
+        wh = max(0.0, min(24.0, float(hosting.get("window_hours") or 24.0)))
+        seg = [(0.0, wh)] if wh > 0 else []
+        segments_by_day = {day: list(seg) for day in range(1, month_days + 1)}
+
+    def _segs_for(day_num: int) -> list[tuple[float, float]]:
+        return segments_by_day.get(int(day_num)) or []
+
+    def _remaining_in_segments(segs: list[tuple[float, float]], cutoff: float) -> float:
+        return sum(max(0.0, float(b) - max(float(a), cutoff)) for a, b in segs)
+
+    remaining_open = 0.0
+    remaining_fixed = 0.0
+    for day_key in sorted(daily):
+        if not day_key.startswith(cycle) or day_key > today_s:
+            continue
+        if day_key < today_s and _is_complete_day(day_key):
+            continue
+        info = daily[day_key]
+        if day_key < today_s and has_fixed_history and float(info.get("fixed_seconds") or 0.0) <= 0:
+            cutoff = 0.0
+        else:
+            cutoff = max(0.0, min(24.0, _elapsed_hours(day_key)))
+        remaining_open += _remaining_in_segments(_segs_for(int(day_key[8:10])), cutoff)
+        remaining_fixed += max(0.0, 24.0 - cutoff)
+    if today_s not in daily:
+        remaining_open += _seg_hours(_segs_for(today.day))
+        remaining_fixed += 24.0
+    for day_num in range(today.day + 1, month_days + 1):
+        remaining_open += _seg_hours(_segs_for(day_num))
+        remaining_fixed += 24.0
+
+    remaining_total_hours = remaining_fixed
+    display_open = min(remaining_open, remaining_total_hours)
+    display_idle = max(0.0, remaining_total_hours - display_open)
+    # 当天费用边界：今日账单已出到几点（由固定项 ServicePeriod 反推）；今日尚无账本则按当前时刻
+    today_billed = False
+    today_rows_info = daily.get(today_s) or {}
+    today_sp = float(today_rows_info.get("fixed_seconds") or 0.0)
+    if today_s in daily and today_sp > 0:
+        today_billed = True
+        ledger_cutoff = max(0.0, min(24.0, today_sp / 3600.0))
+    else:
+        ledger_cutoff = max(0.0, min(24.0, float(now_hours if now_hours is not None else 24.0)))
+    # 预测与费用页两列单价一一对应：
+    # 已出 + 剩余「开机」小时 × 正常开机单价(open_hourly) + 剩余「停机」小时 × 停机单价(idle_hourly)。
+    # open_hourly 已含固定项摊销、idle_hourly 为停机小时费，因此两种停机模式同一公式。
+    if mean is not None:
+        projected = mtd + display_open * mean + display_idle * idle_mean
+    else:
+        projected = mtd + remaining_total_hours * idle_mean
+
+    return {
+        "month_to_date": round(mtd, 6),
+        "projected_month": round(projected, 6),
+        "compute_month_to_date": round(compute_mtd, 6),
+        "fixed_month_to_date": round(fixed_mtd, 6),
+        "fixed_hourly": round(fixed_hourly, 6),
+        "fixed_items": fixed_items,
+        "open_hourly": round(mean, 6) if mean is not None else None,
+        "open_hourly_p90": round(p90, 6) if p90 is not None else None,
+        "idle_hourly": round(idle_mean, 6),
+        "idle_hourly_p90": round(idle_p90, 6),
+        "avg_daily_hours": round(avg_hours, 2),
+        "days_observed": observed_days_count,
+        "price_days_used": used_n,
+        "price_fallback": fallback,
+        "open_days_used": len(open_days),
+        "idle_days_used": len(stop_segment_days),
+        "last_day": max(daily) if daily else "",
+        "source": "measured",
+        "remaining_open_hours": round(display_open, 2),
+        "remaining_idle_hours": round(display_idle, 2),
+        "ledger_cutoff_hours": round(ledger_cutoff, 4),
+        "today_billed": today_billed,
+        "remaining_days": remaining_days,
+        "hosting_mode": str(hosting.get("mode") or "none"),
+        "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
+    }
+
+
+def stop_degraded(server: dict[str, Any]) -> bool:
+    """设置的是节省停机，但阿里云上次实际是普通停机（规格不支持时会自动退化）。"""
+    mode = repo.normalize_stop_mode(server.get("stop_mode"))
+    real = str(server.get("stopped_mode") or "")
+    return mode == "StopCharging" and real in ("Stop", "KeepCharging")
+
+
+def _account_summary(
+    key: str,
+    servers: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    state: dict[str, Any] | None,
+    *,
+    today: dt.date,
+    cycle: str,
+    month_days: int,
+    price_days: int = DEFAULT_PRICE_DAYS,
+    targets: dict[str, float] | None = None,
+    member_items: list[dict[str, Any]] | None = None,
+    now_hours: float | None = None,
+) -> dict[str, Any]:
+    site, currency = _site_currency(key, state, rows, repo.normalize_site(servers[0].get("site")) if servers else "")
+    items = _unique_member_items(member_items)
+    daily_total: dict[str, float] = defaultdict(float)
+    daily_orphan: dict[str, float] = defaultdict(float)
+    member_ids = {str(server.get("instance_id") or "") for server in servers if server.get("instance_id")}
+    # 单独设了实例目标上限的实例：它的费用由实例目标单独管，不计入跟随全局目标的账号预算池
+    targeted_ids = {
+        str(item.get("instance_id") or "")
+        for item in items
+        if item.get("target_source") == "instance" and item.get("instance_id")
+    }
+    mtd = 0.0
+    pool_mtd = 0.0
+    for row in rows:
+        day = str(row["billing_date"])
+        pay = _f(row.get("pretax_amount"))
+        daily_total[day] += pay
+        inst = str(row.get("instance_id") or "")
+        if inst not in member_ids:
+            # 组外实例 + 账号级（InstanceID 为空）的费用都算账号其他费用，预测要外推
+            daily_orphan[day] += pay
+        if day.startswith(cycle):
+            mtd += pay
+            if inst not in targeted_ids:
+                pool_mtd += pay
+    observed = len(daily_total)
+    remaining_days = max(0, month_days - today.day + 1)
+    member_remaining = 0.0
+    pool_member_remaining = 0.0
+    for item in items:
+        projected = item.get("projected_month")
+        if projected is None:
+            continue
+        remain = float(projected) - float(item.get("month_to_date") or 0.0)
+        member_remaining += remain
+        if str(item.get("instance_id") or "") not in targeted_ids:
+            pool_member_remaining += remain
+    today_s = today.isoformat()
+    fixed_seconds = _fixed_seconds_by_day(rows)
+    has_fixed = bool(fixed_seconds)
+    all_days = sorted(daily_total)
+    complete_days = [
+        d
+        for d in all_days
+        if d < today_s and (not has_fixed or fixed_seconds.get(d, 0.0) >= 86340.0)
+    ]
+    rate_source = complete_days if complete_days else all_days
+    recent_days = rate_source[-max(1, price_days):]
+    orphan_avg = sum(daily_orphan[d] for d in recent_days) / len(recent_days) if recent_days else 0.0
+    future_days = max(0, month_days - today.day)
+    if today_s in daily_total:
+        sp = float(fixed_seconds.get(today_s) or 0.0)
+        cutoff = sp / 3600.0 if sp > 0 else float(now_hours if now_hours is not None else 24.0)
+        cutoff = max(0.0, min(24.0, cutoff))
+        today_units = (24.0 - cutoff) / 24.0
+    else:
+        today_units = 1.0
+    remaining_day_units = future_days + today_units
+    projected = mtd + member_remaining + orphan_avg * remaining_day_units if observed else None
+    pool_projected = pool_mtd + pool_member_remaining + orphan_avg * remaining_day_units if observed else None
+    target_line = target_line_for(key, site, currency, targets)
+    info = state or {}
+    unique_instances = {
+        (str(server.get("instance_id") or "") or f"sid:{server.get('id')}") for server in servers
+    }
+    waiver_threshold = 0.5 if site == "international" else None
+    projected_payable = (
+        (0.0 if projected is not None and projected < 0.5 else projected)
+        if waiver_threshold is not None
+        else projected
+    )
+    return {
+        "key": key,
+        "site": site,
+        "currency": currency,
+        "target_line": target_line,
+        "instance_count": len(unique_instances),
+        "month_to_date": round(mtd, 6) if observed else None,
+        "projected_month": round(projected, 6) if projected is not None else None,
+        # 国际站单月消费低于 $0.50 豁免：给出折前预测与预计实付（账号级）
+        "waiver_threshold": waiver_threshold,
+        "projected_payable": round(projected_payable, 6) if projected_payable is not None else None,
+        # 跟随全局目标（未单独设实例目标）的成员 + 账号其他费用 的合计预测：
+        # 全局目标是账号级预算，费用表/组队建议都按它判定是否超限
+        "global_pool_projected": round(pool_projected, 6) if pool_projected is not None else None,
+        "days_observed": observed,
+        "last_day": max(daily_total) if observed else "",
+        "updated_at": int(info.get("fetched_at") or 0),
+        "error": str(info.get("error") or ""),
+        "error_at": int(info.get("error_at") or 0),
+    }
+
+
+def projections_map() -> dict[int, dict[str, Any]]:
+    """实例抽屉的费用快照用：按实例 ID 取预测本月值（读本地缓存，不出网）。"""
+    snap = snapshot()
+    out: dict[int, dict[str, Any]] = {}
+    for item in snap.get("items") or []:
+        sid = int(item.get("server_id") or 0)
+        if not sid:
+            continue
+        out[sid] = {
+            "projected_month": item.get("projected_month"),
+            "projected_payable": item.get("projected_payable"),
+            "waiver_threshold": item.get("waiver_threshold"),
+            "currency": str(item.get("currency") or ""),
+        }
+    return out
+
+
+def snapshot(now_ts: float | None = None) -> dict[str, Any]:
+    """费用页/组队推荐共用的只读快照：只读本地缓存，不出网。
+
+    预测口径（两个单价，不含单独的固定费）：
+    MTD + 剩余开机小时 × 开机单价 + 剩余停机小时 × 停机单价；
+    剩余开机小时按当前托管配置（保活窗口 / 换班排班 / 均衡组 / 未托管 24h）现算。
+    """
+    config = repo.get_settings()
+    tz = _tz(config.get("timezone") or "Asia/Shanghai")
+    now_local = dt.datetime.now(tz)
+    today = now_local.date()
+    now_hours = now_local.hour + now_local.minute / 60.0 + now_local.second / 3600.0
+    cycle = billing.current_cycle(config)
+    month_days = calendar.monthrange(today.year, today.month)[1]
+    days = _fetch_days(today)
+    price_days = _price_days(config)
+    servers = repo.list_servers()
+    states = {str(row["account_key"]): dict(row) for row in db.query("SELECT * FROM cost_accounts")}
+    targets = load_targets()
+    instance_targets = load_instance_targets()
+    all_keys = {account_key(s) for s in servers} | set(states)
+    rows_by = _window_rows(all_keys, days)
+    hosting = _hosting_plan(servers, today, month_days)
+
+    # 按归并身份（同站点同 OwnerID）分桶：同一阿里云账号用多个 AK 接入也只算一个账号
+    buckets: dict[str, dict[str, Any]] = {}
+    for key in all_keys:
+        ident = _account_identity(key, states.get(key))
+        bucket = buckets.setdefault(ident, {"keys": [], "servers": [], "states": []})
+        bucket["keys"].append(key)
+        if states.get(key):
+            bucket["states"].append(states[key])
+    for server in servers:
+        key = account_key(server)
+        buckets[_account_identity(key, states.get(key))]["servers"].append(server)
+
+    items: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        state = max(
+            bucket["states"],
+            key=lambda st: (int(st.get("fetched_at") or 0), str(st.get("account_key") or "")),
+            default=None,
+        )
+        canonical = str((state or {}).get("account_key") or sorted(bucket["keys"])[0])
+        rows = _merge_rows([rows_by.get(k, []) for k in bucket["keys"]])
+        fallback_site = repo.normalize_site(bucket["servers"][0].get("site")) if bucket["servers"] else ""
+        site, currency = _site_currency(canonical, state, rows, fallback_site)
+        global_target = target_line_for(canonical, site, currency, targets)
+        bucket_items: list[dict[str, Any]] = []
+        for server in bucket["servers"]:
+            profile = _profile(
+                server,
+                rows,
+                today=today,
+                cycle=cycle,
+                month_days=month_days,
+                price_days=price_days,
+                hosting=hosting.get(int(server["id"])),
+                now_hours=now_hours,
+            )
+            inst_target = instance_targets.get(int(server["id"]))
+            if inst_target is not None:
+                target_line, target_source = inst_target, "instance"
+            elif global_target is not None:
+                target_line, target_source = global_target, "global"
+            else:
+                target_line, target_source = None, "none"
+            profile.update(
+                {
+                    "server_id": int(server["id"]),
+                    "label": server.get("label") or "",
+                    "instance_id": server.get("instance_id") or "",
+                    "region_id": server.get("region_id") or "",
+                    "site": site,
+                    "currency": currency,
+                    "secret_configured": bool(server.get("secret_configured")),
+                    "account_key": account_key(server),
+                    "stop_mode": repo.normalize_stop_mode(server.get("stop_mode")),
+                    "stopped_mode": str(server.get("stopped_mode") or ""),
+                    "stop_degraded": stop_degraded(server),
+                    # 目标上限：实例级优先，留空则跟随站点级全局参数（全局目标是账号级预算）
+                    "global_target": global_target,
+                    "instance_target": inst_target,
+                    "target_line": target_line,
+                    "target_source": target_source,
+                }
+            )
+            bucket_items.append(profile)
+            items.append(profile)
+        bucket.update(
+            {
+                "canonical": canonical,
+                "state": state,
+                "rows": rows,
+                "site": site,
+                "currency": currency,
+                "items": bucket_items,
+            }
+        )
+
+    account_items: list[dict[str, Any]] = []
+    summary_by_ident: dict[str, dict[str, Any]] = {}
+    for ident, bucket in buckets.items():
+        if not any(server.get("secret_configured") for server in bucket["servers"]):
+            continue
+        summary = _account_summary(
+            str(bucket["canonical"]),
+            bucket["servers"],
+            bucket["rows"],
+            bucket["state"],
+            today=today,
+            cycle=cycle,
+            month_days=month_days,
+            price_days=price_days,
+            targets=targets,
+            member_items=bucket["items"],
+            now_hours=now_hours,
+        )
+        summary["keys"] = sorted(bucket["keys"])
+        account_items.append(summary)
+        summary_by_ident[ident] = summary
+
+    # 设了目标上限的账号排前，其次按账号键稳定排序
+    account_items.sort(key=lambda item: (0 if item["target_line"] else 1, item["currency"], item["key"]))
+    summary_by_key: dict[str, dict[str, Any]] = {}
+    for ident, bucket in buckets.items():
+        summary = summary_by_ident.get(ident)
+        if summary is None:
+            continue
+        for key in bucket["keys"]:
+            summary_by_key[key] = summary
+    for item in items:
+        acct = summary_by_key.get(str(item["account_key"])) or {}
+        item["account_projected_month"] = acct.get("projected_month")
+        # 国际站按账号整月消费判免单（< $0.50）：账号合计低于门槛时，各成员预计实付为 0
+        threshold = acct.get("waiver_threshold")
+        item["waiver_threshold"] = threshold
+        if threshold is not None and acct.get("projected_payable") is not None and acct.get("projected_payable") == 0:
+            item["projected_payable"] = 0.0 if item.get("projected_month") is not None else None
+        else:
+            item["projected_payable"] = item.get("projected_month")
+        pool = acct.get("global_pool_projected")
+        if item["target_source"] == "instance":
+            projected = item.get("projected_month")
+            item["global_pool_projected"] = None
+            item["over_target"] = (
+                None if projected is None or item["target_line"] is None
+                else bool(projected > item["target_line"])
+            )
+        elif item["target_source"] == "global":
+            item["global_pool_projected"] = pool
+            item["over_target"] = (
+                None if pool is None or item["target_line"] is None
+                else bool(pool > item["target_line"])
+            )
+        else:
+            item["global_pool_projected"] = None
+            item["over_target"] = None
+
+    last_refresh_at = max((int(acct.get("updated_at") or 0) for acct in account_items), default=0)
+    return {
+        "now_ts": int(now_ts or time.time()),
+        "today": today.isoformat(),
+        "cycle": cycle,
+        "month_days": month_days,
+        "target_line": None,
+        "last_refresh_at": last_refresh_at,
+        "billing_enabled": billing.enabled(config),
+        "params": global_params(config),
+        "targets": targets,
+        "items": items,
+        "accounts": account_items,
+        "has_data": any(int(item.get("days_observed") or 0) > 0 for item in items),
+    }
+
+
+# --------------------------------------------------------------------------
+# 组队推荐
+# --------------------------------------------------------------------------
+
+_CURRENCY_SIGN = {"CNY": "¥", "USD": "$", "HKD": "HK$", "JPY": "JP¥", "EUR": "€", "GBP": "£"}
+
+
+def _money(value: float, currency: str) -> str:
+    return f"{_CURRENCY_SIGN.get(currency, currency + ' ')}{value:.2f}"
+
+
+def _max_daily_hours(budget_for_open: float, unit_sum: float, rem_today: float, future_days: int) -> float:
+    """按「今日剩余 rem_today 小时 + future_days 个整日」反推每日最长开机时长。
+
+    开机增量 = unit_sum × (min(X, rem_today) + X × future_days)；先按 X ≤ rem_today 解，
+    超过今日可开机时长再按分段线性解，最后夹到 0–24。
+    """
+    if budget_for_open <= 0 or unit_sum <= 0:
+        return 0.0
+    if future_days <= 0:
+        return max(0.0, min(24.0, rem_today))
+    x_small = budget_for_open / (unit_sum * (future_days + 1.0))
+    if x_small <= rem_today:
+        return max(0.0, min(24.0, x_small))
+    x_large = (budget_for_open / unit_sum - rem_today) / float(future_days)
+    return max(0.0, min(24.0, x_large))
+
+
+def _member_payload(
+    server: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    account_site: str,
+    currency: str,
+    recommended_hours: float | None,
+    recommended_month_hours: float | None,
+    estimated_monthly: float | None,
+    reason: str,
+    target_line: float | None = None,
+    target_source: str = "none",
+) -> dict[str, Any]:
+    return {
+        "server_id": int(server["id"]),
+        "label": server.get("label") or "",
+        "site": account_site,
+        "currency": currency,
+        "stop_mode": repo.normalize_stop_mode(server.get("stop_mode")),
+        "open_hourly": profile.get("open_hourly"),
+        "open_hourly_p90": profile.get("open_hourly_p90"),
+        "idle_hourly": profile.get("idle_hourly"),
+        "idle_hourly_p90": profile.get("idle_hourly_p90"),
+        "avg_daily_hours": profile.get("avg_daily_hours"),
+        "current_projected_month": profile.get("projected_month"),
+        "days_observed": int(profile.get("days_observed") or 0),
+        "price_days_used": int(profile.get("price_days_used") or 0),
+        "open_days_used": int(profile.get("open_days_used") or 0),
+        "idle_days_used": int(profile.get("idle_days_used") or 0),
+        "recommended_hours": recommended_hours,
+        # 本月剩余可开机小时 = min(每日最长, 今日剩余) + 每日最长 × 之后整日天数
+        "recommended_month_hours": recommended_month_hours,
+        "month_to_date": profile.get("month_to_date"),
+        "estimated_monthly": estimated_monthly,
+        "source": profile.get("source") or "none",
+        "reason": reason,
+        # 该成员实际生效的目标上限：实例级优先于账号（站点全局）目标上限
+        "target_line": target_line,
+        "target_source": target_source,
+    }
+
+
+def recommend(server_ids: list[int]) -> dict[str, Any]:
+    """按目标上限给出每台实例的建议每日开机时长（读缓存，毫秒级）。
+
+    口径与费用预测一致：只有开机 / 停机两个单价（近 N 天，N 默认 7），
+    按天判定真实状态分别计算（开机日计入开机单价、停机日计入停机单价）。
+
+    目标上限生效顺序：
+    - 成员在费用分析里单独设了「实例目标上限」→ 按它自己的目标单独算建议；
+    - 其余成员共用账号（站点级全局参数）目标上限，平分可开机预算；
+    - 全月停机也要花 = 账号非计算项 + 组外实例计算费 + 普通停机成员的整月计算费；
+    - 每多开机 1 小时多花 = 开机单价（建议内部用偏高的 P90 留余量）。
+    """
+    config = repo.get_settings()
+    tz = _tz(config.get("timezone") or "Asia/Shanghai")
+    now_local = dt.datetime.now(tz)
+    today = now_local.date()
+    now_hours = now_local.hour + now_local.minute / 60.0 + now_local.second / 3600.0
+    cycle = billing.current_cycle(config)
+    month_days = calendar.monthrange(today.year, today.month)[1]
+    days = _fetch_days(today)
+    price_days = _price_days(config)
+    targets = load_targets()
+    instance_targets = load_instance_targets()
+
+    servers_by_id = {int(s["id"]): s for s in repo.list_servers()}
+    selected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw in server_ids or []:
+        try:
+            sid = int(raw or 0)
+        except (TypeError, ValueError):
+            continue
+        if sid and sid not in seen and sid in servers_by_id:
+            seen.add(sid)
+            selected.append(servers_by_id[sid])
+    if not selected:
+        return {
+            "month_days": month_days,
+            "today": today.isoformat(),
+            "target_line": None,
+            "price_days": price_days,
+            "accounts": [],
+            "members": [],
+        }
+
+    hosting = _hosting_plan(list(servers_by_id.values()), today, month_days)
+    states = {str(row["account_key"]): dict(row) for row in db.query("SELECT * FROM cost_accounts")}
+    all_keys = {account_key(s) for s in servers_by_id.values()}
+    rows_by = _window_rows(all_keys, days)
+
+    # 按归并身份分桶：同站点同 OwnerID 的多个 AK 共用一个账号预算池
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for server in selected:
+        key = account_key(server)
+        groups.setdefault(_account_identity(key, states.get(key)), []).append(server)
+    bucket_keys: dict[str, list[str]] = {
+        ident: [k for k in all_keys if _account_identity(k, states.get(k)) == ident]
+        for ident in groups
+    }
+
+    accounts_out: list[dict[str, Any]] = []
+    members_flat: list[dict[str, Any]] = []
+
+    for ident, acct_servers in groups.items():
+        keys_in = bucket_keys.get(ident) or sorted({account_key(s) for s in acct_servers})
+        states_in = [states[k] for k in keys_in if states.get(k)]
+        state = max(
+            states_in,
+            key=lambda st: (int(st.get("fetched_at") or 0), str(st.get("account_key") or "")),
+            default=None,
+        )
+        canonical = str((state or {}).get("account_key") or keys_in[0])
+        rows = _merge_rows([rows_by.get(k, []) for k in keys_in])
+        site, currency = _site_currency(canonical, state, rows, repo.normalize_site(acct_servers[0].get("site")))
+        observed_days = sorted({str(row["billing_date"]) for row in rows})
+        observed = len(observed_days)
+        today_s = today.isoformat()
+        fixed_seconds_map = _fixed_seconds_by_day(rows)
+        has_fixed = bool(fixed_seconds_map)
+        complete_days = [
+            d
+            for d in observed_days
+            if d < today_s and (not has_fixed or fixed_seconds_map.get(d, 0.0) >= 86340.0)
+        ]
+        rate_source_days = complete_days if complete_days else observed_days
+        line = target_line_for(canonical, site, currency, targets)
+        waiver = 0.5 if site == "international" else None
+        if line is not None:
+            limit_line: float | None = line
+            limit_source = "global"
+        elif waiver is not None:
+            # 国际站未设目标上限时，按账号整月 < $0.50 免单线给建议时长
+            limit_line = waiver
+            limit_source = "waiver"
+        else:
+            limit_line = None
+            limit_source = "none"
+
+        # 同一实例被重复添加（多个 server 行指向同一 instance_id）：只让首条参与预算，其余沿用它的结果
+        canonical_by_sid: dict[int, int] = {}
+        unique_servers: list[dict[str, Any]] = []
+        first_by_instance: dict[str, int] = {}
+        for server in acct_servers:
+            iid = str(server.get("instance_id") or "")
+            if iid and iid in first_by_instance:
+                canonical_by_sid[int(server["id"])] = first_by_instance[iid]
+                continue
+            if iid:
+                first_by_instance[iid] = int(server["id"])
+            unique_servers.append(server)
+
+        profiles = [
+            (
+                server,
+                _profile(
+                    server,
+                    rows,
+                    today=today,
+                    cycle=cycle,
+                    month_days=month_days,
+                    price_days=price_days,
+                    hosting=hosting.get(int(server["id"])),
+                    now_hours=now_hours,
+                ),
+            )
+            for server in unique_servers
+        ]
+        profile_by_sid = {
+            int(server["id"]): profile for server, profile in profiles
+        }
+
+        recent = rate_source_days[-max(1, price_days):]
+        if len(recent) < 2:
+            recent = rate_source_days
+        recent_set = set(recent)
+        inst_ids = {
+            str(server.get("instance_id") or "") for server in unique_servers if server.get("instance_id")
+        }
+        non_compute_daily = 0.0
+        other_compute_daily = 0.0
+        if recent:
+            for row in rows:
+                if str(row["billing_date"]) not in recent_set:
+                    continue
+                pay = _f(row.get("pretax_amount"))
+                if is_compute(row):
+                    if str(row.get("instance_id") or "") not in inst_ids:
+                        other_compute_daily += pay
+                else:
+                    non_compute_daily += pay
+            non_compute_daily /= len(recent)
+            other_compute_daily /= len(recent)
+
+        # 有实例目标上限的成员单独按自己的目标算；其余成员共用账号目标上限
+        shared: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        own: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+        for server, profile in profiles:
+            sid = int(server["id"])
+            override = instance_targets.get(sid)
+            if override is not None:
+                own.append((server, profile, float(override)))
+            else:
+                shared.append((server, profile))
+
+        measurable_shared: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+        variable: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+        normal_stop: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+        for server, profile in shared:
+            mean_u = profile.get("open_hourly")
+            p90_u = profile.get("open_hourly_p90") or mean_u
+            if int(profile.get("days_observed") or 0) > 0 and p90_u and float(p90_u) > 0:
+                measurable_shared.append((server, profile, float(p90_u)))
+                if repo.normalize_stop_mode(server.get("stop_mode")) == "StopCharging":
+                    variable.append((server, profile, float(p90_u)))
+                else:
+                    normal_stop.append((server, profile, float(p90_u)))
+
+        own_only = bool(own) and not shared
+
+        # ---- 月中视角：本月已出账单（含今日账本已出部分）+ 今天账本截至时刻到月底的剩余时间 ----
+        today_iso = today.isoformat()
+        today_sp = float(fixed_seconds_map.get(today_iso) or 0.0)
+        if today_sp > 0:
+            cutoff = max(0.0, min(24.0, today_sp / 3600.0))
+        else:
+            cutoff = max(0.0, min(24.0, float(now_hours)))
+        rem_today = max(0.0, 24.0 - cutoff)
+        future_days = max(0, month_days - today.day)
+        rem_equiv_days = future_days + rem_today / 24.0
+        rem_total_hours = rem_today + 24.0 * future_days
+        month_mtd = sum(
+            _f(row.get("pretax_amount"))
+            for row in rows
+            if str(row["billing_date"]).startswith(cycle) and str(row["billing_date"]) <= today_iso
+        )
+
+        # 混合目标：实例目标成员的费用由它自己的目标管，账号里它们的固定项不再计入全局预算池地板
+        own_fixed_daily = sum(
+            float(p.get("fixed_hourly") or 0.0) * 24.0 for _s, p, _line in own
+        )
+        shared_fixed_daily = max(0.0, non_compute_daily - own_fixed_daily) if own else non_compute_daily
+        floor_daily = shared_fixed_daily + other_compute_daily
+        for _s, p, u in normal_stop:
+            # 普通停机照收计算项：只补计算部分，固定项已在 non_compute_daily 里
+            floor_daily += max(0.0, u - float(p.get("fixed_hourly") or 0.0)) * 24.0
+        # base_monthly = 到月底剩余保底（从今天账本截至时刻到月底，不开机也要花的固定项 + 组外费用）
+        base_monthly: float | None = floor_daily * rem_equiv_days
+
+        def _over_limit_reason(floor: float, scope: str = "account") -> str:
+            tail = (
+                f"已超过国际站 {_money(limit_line, currency)} 免单线：本月无法免单"
+                if limit_source == "waiver"
+                else f"已超过{scope}目标上限 {_money(limit_line, currency)}：需要减成员、缩盘或去掉多余固定项"
+            )
+            return (
+                f"本月已出 {_money(month_mtd, currency)}（含今日账本）+ 到月底保底 {_money(floor, currency)}（不开机也收）"
+                + tail
+            )
+
+        feasible: bool | None = None
+        reason = ""
+        budget: float | None = None
+        if own_only:
+            # 所有成员都按各自的实例目标上限，账号层不参与预算池
+            base_monthly = None
+            feasible = None
+            reason = ""
+        elif not observed:
+            feasible = None
+            reason = "暂无账单数据，先到「模块 → 费用分析」重新分析"
+            base_monthly = None
+        elif not measurable_shared:
+            if limit_line is not None and base_monthly is not None and month_mtd + base_monthly > limit_line:
+                feasible = False
+                reason = _over_limit_reason(base_monthly)
+            else:
+                feasible = None
+                reason = "账单里没有按量开机记录，算不出开机时长建议"
+        elif limit_line is None:
+            # 未设上限（国内站）：不限制，可全天开机
+            feasible = None
+            reason = ""
+        else:
+            budget = limit_line - month_mtd - base_monthly
+            if budget <= 0:
+                feasible = False
+                reason = _over_limit_reason(base_monthly)
+            elif not variable:
+                feasible = None
+                reason = "组内实例均为普通停机，停机也照收规格费，改成节省停机后才能按目标上限定时长"
+            else:
+                feasible = True
+
+        # sid -> (建议每天小时, 预估月费, 原因, 生效目标上限, 目标来源)
+        recs: dict[int, tuple[float | None, float | None, str, float | None, str]] = {}
+        shared_source = limit_source
+        if feasible and budget is not None and variable:
+            # 开机每多 1 小时的增量 = P90 开机单价 - 固定项小时费（固定项到月底照扣，已在 base_monthly 里）
+            sum_u = sum(
+                max(0.0, u - float(p.get("fixed_hourly") or 0.0)) for _s, p, u in variable
+            )
+            raw_x = _max_daily_hours(budget, sum_u, rem_today, future_days)
+            # 向下取到 0.1 小时：宁可少开一点，也不要四舍五入后把预估顶过目标上限
+            recommended = min(24.0, math.floor(max(0.0, raw_x) * 10.0) / 10.0)
+            for server, profile, _u in variable:
+                mean_u = float(profile.get("open_hourly") or profile.get("open_hourly_p90") or 0.0)
+                idle_u = float(profile.get("idle_hourly") or profile.get("idle_hourly_p90") or 0.0)
+                open_rem = min(recommended, rem_today) + recommended * future_days
+                member_mtd = float(profile.get("month_to_date") or 0.0)
+                estimated = (
+                    member_mtd
+                    + open_rem * mean_u
+                    + max(0.0, rem_total_hours - open_rem) * idle_u
+                )
+                recs[int(server["id"])] = (
+                    recommended, round(estimated, 6), "", limit_line, shared_source
+                )
+        elif limit_source == "none" and variable:
+            # 未设目标上限：每日最长 24 小时
+            for server, profile, _u in variable:
+                mean_u = float(profile.get("open_hourly") or profile.get("open_hourly_p90") or 0.0)
+                member_mtd = float(profile.get("month_to_date") or 0.0)
+                estimated = member_mtd + rem_total_hours * mean_u
+                recs[int(server["id"])] = (24.0, round(estimated, 6), "", None, "none")
+        for server, profile, _u in normal_stop:
+            idle_u = float(profile.get("idle_hourly") or profile.get("idle_hourly_p90") or 0.0)
+            member_mtd = float(profile.get("month_to_date") or 0.0)
+            estimated = member_mtd + rem_total_hours * idle_u
+            recs[int(server["id"])] = (
+                None,
+                round(estimated, 6),
+                (
+                    "该实例是普通停机，停机也照收规格费；改成节省停机才能按开机时长省费用"
+                    if limit_source == "none"
+                    else "该实例是普通停机，停机也照收规格费；改成节省停机才能按目标上限省时长费"
+                ),
+                limit_line,
+                shared_source,
+            )
+        for server, profile in shared:
+            sid = int(server["id"])
+            if sid in recs:
+                continue
+            if int(profile.get("days_observed") or 0) == 0:
+                recs[sid] = (
+                    None,
+                    profile.get("projected_month"),
+                    "这台实例暂无账单明细，先到费用分析重新分析",
+                    limit_line,
+                    shared_source,
+                )
+            else:
+                recs[sid] = (
+                    0.0 if feasible is False else None,
+                    profile.get("projected_month"),
+                    reason or "该实例暂无计算项小时单价，无法折算时长",
+                    limit_line,
+                    shared_source,
+                )
+
+        # 实例级目标上限：权重高于全局参数，按自己的预算单独推算建议时长
+        for server, profile, own_line in own:
+            sid = int(server["id"])
+            stop = repo.normalize_stop_mode(server.get("stop_mode")) != "StopCharging"
+            mean_u = profile.get("open_hourly")
+            p90_u = profile.get("open_hourly_p90") or mean_u
+            idle_u = float(profile.get("idle_hourly") or profile.get("idle_hourly_p90") or 0.0)
+            if int(profile.get("days_observed") or 0) == 0:
+                recs[sid] = (
+                    None,
+                    profile.get("projected_month"),
+                    "这台实例暂无账单明细，先到费用分析重新分析",
+                    own_line,
+                    "instance",
+                )
+            elif stop:
+                member_mtd = float(profile.get("month_to_date") or 0.0)
+                estimated = member_mtd + rem_total_hours * idle_u
+                recs[sid] = (
+                    None,
+                    round(estimated, 6),
+                    "该实例是普通停机，停机也照收规格费；改成节省停机才能按目标上限省时长费",
+                    own_line,
+                    "instance",
+                )
+            elif not mean_u or not p90_u:
+                fixed_u = float(profile.get("fixed_hourly") or 0.0)
+                member_mtd = float(profile.get("month_to_date") or 0.0)
+                base = member_mtd + fixed_u * rem_total_hours
+                if base > own_line:
+                    recs[sid] = (
+                        0.0,
+                        round(base, 6),
+                        f"本月已出 {_money(member_mtd, currency)} + 到月底保底 {_money(fixed_u * rem_total_hours, currency)}（不开机也收）已超过实例目标上限 {_money(own_line, currency)}",
+                        own_line,
+                        "instance",
+                    )
+                else:
+                    recs[sid] = (
+                        None,
+                        profile.get("projected_month"),
+                        "账单里没有按量开机记录，算不出开机时长建议",
+                        own_line,
+                        "instance",
+                    )
+            else:
+                fixed_u = float(profile.get("fixed_hourly") or 0.0)
+                uplift_u = max(0.0, float(p90_u) - fixed_u)
+                member_mtd = float(profile.get("month_to_date") or 0.0)
+                floor_rem = fixed_u * rem_total_hours
+                base = member_mtd + floor_rem
+                own_budget = own_line - base
+                if own_budget <= 0:
+                    recs[sid] = (
+                        0.0,
+                        round(base, 6),
+                        f"本月已出 {_money(member_mtd, currency)} + 到月底保底 {_money(floor_rem, currency)}（不开机也收）已超过实例目标上限 {_money(own_line, currency)}",
+                        own_line,
+                        "instance",
+                    )
+                elif uplift_u <= 0:
+                    recs[sid] = (
+                        None,
+                        profile.get("projected_month"),
+                        "账单里没有按量开机记录，算不出开机时长建议",
+                        own_line,
+                        "instance",
+                    )
+                else:
+                    raw_x = _max_daily_hours(own_budget, uplift_u, rem_today, future_days)
+                    rec = min(24.0, math.floor(max(0.0, raw_x) * 10.0) / 10.0)
+                    open_rem = min(rec, rem_today) + rec * future_days
+                    estimated = (
+                        member_mtd
+                        + open_rem * float(mean_u)
+                        + max(0.0, rem_total_hours - open_rem) * idle_u
+                    )
+                    rec_reason = (
+                        ""
+                        if rec > 0
+                        else f"实例目标上限 {_money(own_line, currency)} 不足以覆盖开机费，建议先调高"
+                    )
+                    recs[sid] = (rec, round(estimated, 6), rec_reason, own_line, "instance")
+
+        # 重复添加的同一实例沿用首条记录的建议结果
+        for dup_sid, canon_sid in canonical_by_sid.items():
+            recs[dup_sid] = recs[canon_sid]
+            profile_by_sid[dup_sid] = profile_by_sid[canon_sid]
+
+        members_out: list[dict[str, Any]] = []
+        for server in acct_servers:
+            sid = int(server["id"])
+            hours, estimated, member_reason, member_target, member_source = recs[sid]
+            rec_month_hours = (
+                round(min(hours, rem_today) + hours * future_days, 2)
+                if hours is not None
+                else None
+            )
+            members_out.append(
+                _member_payload(
+                    server,
+                    profile_by_sid[sid],
+                    account_site=site,
+                    currency=currency,
+                    recommended_hours=hours,
+                    recommended_month_hours=rec_month_hours,
+                    estimated_monthly=estimated,
+                    reason=member_reason,
+                    target_line=member_target,
+                    target_source=member_source,
+                )
+            )
+        members_flat.extend(members_out)
+
+        accounts_out.append(
+            {
+                "key": canonical,
+                "site": site,
+                "currency": currency,
+                "target_line": None if own_only else line,
+                "waiver_threshold": waiver,
+                "limit_source": "instance" if own_only else limit_source,
+                "instance_targets_only": own_only,
+                "feasible": feasible,
+                "reason": reason,
+                # 月中口径：本月已出（含今日账本） / 到月底剩余保底 / 剩余可用于开机的预算
+                "month_to_date": round(month_mtd, 6) if observed else None,
+                "base_monthly": round(base_monthly, 6) if base_monthly is not None else None,
+                "budget_monthly": round(budget, 6) if budget is not None else None,
+                "ledger_cutoff_hours": round(cutoff, 2),
+                "remaining_today_hours": round(rem_today, 2),
+                "future_days": future_days,
+                "days_observed": observed,
+                "price_days": price_days,
+                "members": members_out,
+            }
+        )
+
+    accounts_out.sort(key=lambda item: (0 if item["site"] == "international" else 1, item["currency"]))
+    return {
+        "month_days": month_days,
+        "today": today.isoformat(),
+        "target_line": None,
+        "price_days": price_days,
+        "accounts": accounts_out,
+        "members": members_flat,
+    }

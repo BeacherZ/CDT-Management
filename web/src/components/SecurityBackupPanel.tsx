@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { post } from '../api'
 import type { Settings } from '../types'
-import { Badge, Switch } from './ui'
+import { Badge } from './ui'
 
 type BackupSummary = {
   app_version: string
@@ -31,8 +31,6 @@ type BackupSummary = {
 type Props = {
   section: 'security' | 'backup'
   settings: Settings
-  notifyOnLogin: boolean
-  onToggleNotifyLogin: (next: boolean) => void
   onChanged: () => Promise<void> | void
   onNotify: (text: string, tone?: 'ok' | 'err' | 'info') => void
 }
@@ -47,8 +45,6 @@ function fmtTs(ts: number): string {
 export default function SecurityBackupPanel({
   section,
   settings,
-  notifyOnLogin,
-  onToggleNotifyLogin,
   onChanged,
   onNotify,
 }: Props) {
@@ -265,13 +261,6 @@ export default function SecurityBackupPanel({
           {totpEnabled ? '2FA 已开启' : '2FA 未开启'}
         </Badge>
       </div>
-
-      <Switch
-        label="异常登录通知"
-        hint="新 IP 登录、连续输错 3 次密码或使用恢复码登录时，通过已启用的通知渠道推送提醒"
-        checked={notifyOnLogin}
-        onChange={onToggleNotifyLogin}
-      />
 
       <div className="sb-box">
         <div className="sb-row">

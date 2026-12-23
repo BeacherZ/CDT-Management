@@ -141,8 +141,7 @@ body {
   color: var(--ink);
 }
 
-.ab-nav-item:hover::before,
-.ab-nav-dropdown:hover > .ab-nav-trigger::before {
+.ab-nav-item:hover::before {
   background: color-mix(in srgb, var(--ink) 5.5%, transparent);
 }
 
@@ -359,7 +358,7 @@ body {
   width: 100%;
   max-width: 1320px;
   margin: 0 auto;
-  padding: 24px 28px 28px;
+  padding: 34px 28px 28px;
 }
 
 /* 锁定各子页面标题与竖条的顶部坐标，防止副标题长度或按钮换行把标题顶下去 */
@@ -369,6 +368,11 @@ body {
 
 .ab-canvas .page-head > div:first-child {
   min-width: 0;
+}
+
+/* 二级页面去掉子标题后，介绍段成为页头首行，不再留标题下的 5px 偏移 */
+.ab-canvas .page-head > div:first-child > p:first-child {
+  margin-top: 0;
 }
 
 .ab-canvas .page-head .page-actions {
@@ -422,7 +426,7 @@ body {
   }
 }
 
-/* 顶部「自动化」悬浮下拉菜单（丝滑弹出 + 仅图标上归属色） */
+/* 顶部主菜单「托管 / 模块」悬浮下拉菜单 */
 .ab-nav-dropdown {
   position: relative;
   display: inline-flex;
@@ -490,58 +494,16 @@ body {
   transform: translateX(-50%) translateY(0) scale(1);
 }
 
-.ab-auto-option {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  height: 36px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 11px;
-  background: transparent;
-  color: var(--ink-soft);
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background var(--t-fast) var(--ease),
-    color var(--t-fast) var(--ease),
-    transform 0.16s var(--ease);
-}
-
-.ab-auto-option:hover {
-  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
-  color: var(--ink);
-}
-
-.ab-auto-option.on {
-  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
-  color: var(--ink);
-  font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-
 .ab-auto-icon {
-  flex-shrink: 0;
+  color: var(--accent);
 }
 
 .ab-auto-option.tone-keepalive .ab-auto-icon {
   color: var(--violet);
 }
 
-.ab-auto-option.tone-shift .ab-auto-icon {
-  color: var(--accent);
-}
-
 .ab-auto-option.tone-balance .ab-auto-icon {
   color: var(--blue);
-}
-
-.ab-auto-label {
-  flex: 1;
 }
 
 .ab-auto-count {
@@ -560,7 +522,7 @@ body {
   justify-content: center;
 }
 
-/* 手机端底栏点击「自动化」弹出的 3 项浮层（紧贴右侧「自动化」上方） */
+/* 手机端底栏点击「托管 / 模块」弹出的子菜单浮层（紧贴底栏上方） */
 .ab-mobile-auto-backdrop {
   position: fixed;
   inset: 0;
@@ -597,6 +559,155 @@ body {
     opacity: 1;
     transform: translateY(0) scale(1);
   }
+}
+
+/* 子界面横向子菜单（托管 / 模块）：带边框的条，选中项底部指示条与主菜单同粗 */
+.sub-nav {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+  max-width: 100%;
+  margin: 0 0 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-soft);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sub-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.sub-nav-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sub-nav-item:hover:not(.on) {
+    color: var(--ink);
+  }
+}
+
+.sub-nav-item.on {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sub-nav-item.on::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-grad);
+}
+
+/* 子菜单图标默认品牌绿（与设置子菜单一致，新增模块无需单独配色）；
+   仅自动托管保留归属色：单机保活紫、流量均衡蓝 */
+.sub-nav-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sub-nav-item.tone-keepalive .sub-nav-icon {
+  color: var(--violet);
+}
+
+.sub-nav-item.tone-balance .sub-nav-icon {
+  color: var(--blue);
+}
+
+.sub-nav-count {
+  min-width: 20px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-synthesis: weight;
+  background: var(--line-strong);
+  color: var(--ink-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 700px) {
+  .sub-nav {
+    margin-bottom: 16px;
+  }
+
+  .owner-filter {
+    min-height: 42px;
+    margin-bottom: 16px;
+  }
+
+  .sub-nav-item {
+    height: 40px;
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+}
+
+/* 手机端「更多工具」菜单项 */
+.ab-auto-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+
+.ab-auto-option:hover {
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  color: var(--ink);
+}
+
+.ab-auto-option.on {
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.ab-auto-icon {
+  flex-shrink: 0;
+}
+
+.ab-auto-label {
+  flex: 1;
 }
 
 /* ⌘K 指令面板 */
@@ -870,7 +981,8 @@ body {
   }
 }
 
-/* DNS 解析：带列标题的 7 列对齐列表（覆盖原版卡片堆叠） */
+/* DNS 解析：带列标题的 7 列对齐列表（覆盖原版卡片堆叠）
+   列：域名 | 服务商 | 状态 | 绑定目标 | 解析 IP | 最近同步 | 操作 */
 .dns-list.dns-table-list {
   display: flex;
   flex-direction: column;
@@ -888,15 +1000,15 @@ body {
 .dns-table-list .dns-row {
   display: grid;
   grid-template-columns:
-    minmax(170px, 0.9fr)
-    92px
-    172px
-    minmax(240px, 1.65fr)
-    minmax(150px, 0.9fr)
-    80px
-    68px;
+    minmax(0, 1.32fr)
+    minmax(0, 1fr)
+    minmax(0, 0.82fr)
+    minmax(0, 1.24fr)
+    minmax(0, 0.95fr)
+    minmax(0, 0.95fr)
+    64px;
   align-items: center;
-  gap: 10px 18px;
+  gap: 10px 14px;
   padding: 0 18px;
 }
 
@@ -929,8 +1041,13 @@ body {
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
 }
 
-.dns-table-list .dns-row:hover {
+/* 行 hover 统一灰色底，下边线保持中性 --line：
+   .card.is-live:hover 只改 border-color，同权重下会把 is-live 行的底边染成 accent；
+   这里补上 is-live 选择器和 border-bottom-color，盖掉那条绿线 */
+.dns-table-list .dns-row:hover,
+.dns-table-list .dns-row.is-live:hover {
   background: var(--panel-inset);
+  border-bottom-color: var(--line);
 }
 
 .dns-table-list .dns-col-domain {
@@ -951,6 +1068,11 @@ body {
   white-space: nowrap;
 }
 
+.dns-table-list .dns-col-provider,
+.dns-table-list .dns-col-status {
+  min-width: 0;
+}
+
 .dns-table-list .dns-col-status {
   display: flex;
   align-items: center;
@@ -960,25 +1082,6 @@ body {
   margin: 0;
   padding: 0;
   min-width: 0;
-}
-
-.dns-table-list .dns-col-target {
-  min-width: 0;
-}
-
-.dns-table-list .dns-target {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  font-size: 13px;
-  color: var(--ink-soft);
-}
-
-.dns-table-list .dns-target-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .dns-table-list .dns-ip {
@@ -1007,11 +1110,11 @@ body {
 
 .dns-table-list .dns-time {
   grid-column: auto;
-  justify-self: end;
+  justify-self: start;
   font-family: var(--mono);
   font-size: 12px;
   color: var(--muted-soft);
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -1028,7 +1131,17 @@ body {
   grid-column: 1 / -1;
 }
 
-@media (max-width: 1080px) {
+/* 1261–1365px 是 7 列布局最窄的区间：收紧内边距与列间距，把宽度让给绑定目标 / 域名 */
+@media (min-width: 1261px) and (max-width: 1365px) {
+  .dns-table-list .dns-list-head,
+  .dns-table-list .dns-row {
+    padding-left: 12px;
+    padding-right: 12px;
+    column-gap: 10px;
+  }
+}
+
+@media (max-width: 1260px) {
   .dns-table-list .dns-list-head {
     display: none;
   }
@@ -1037,44 +1150,55 @@ body {
     padding: 12px 14px;
     gap: 8px 10px;
   }
+  /* 第 1 行：域名 + 紧挨着的服务商小胶囊 + 状态 */
   .dns-table-list .dns-col-domain {
-    grid-column: 1 / 3;
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .dns-table-list .dns-col-provider {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    max-width: 132px;
+  }
+  /* 窄屏下服务商菜单贴右展开，避免顶出卡片右边缘 */
+  .dns-table-list .provider-menu {
+    left: auto;
+    right: 0;
   }
   .dns-table-list .dns-col-status {
     grid-column: 3;
+    grid-row: 1;
     justify-self: end;
   }
-  .dns-table-list .dns-bind,
-  .dns-table-list .dns-col-target {
+  /* 第 2 行：绑定目标下拉独占整行 */
+  .dns-table-list .dns-bind {
     grid-column: 1 / -1;
+    grid-row: 2;
   }
+  /* 第 3 行：解析 IP（允许折行） + 最近同步 + 操作 */
   .dns-table-list .dns-ip {
     grid-column: 1;
+    grid-row: 3;
     min-width: 0;
     flex-wrap: wrap;
     white-space: normal;
   }
-  .dns-table-list .dns-ip code {
-    font-size: 12px;
-    padding: 1px 6px;
-  }
-  .dns-table-list .dns-row:has(.dns-ip .want) .dns-ip {
-    grid-column: 1 / -1;
-  }
-  .dns-table-list .dns-row:has(.dns-ip .want) .dns-time {
-    grid-column: 1 / 3;
-    justify-self: start;
-    text-align: left;
-  }
   .dns-table-list .dns-time {
     grid-column: 2;
+    grid-row: 3;
     justify-self: end;
     text-align: right;
     font-size: 12px;
   }
   .dns-table-list .dns-row-actions {
     grid-column: 3;
+    grid-row: 3;
     justify-self: end;
+  }
+  .dns-table-list .dns-ip code {
+    font-size: 12px;
+    padding: 1px 6px;
   }
 }
 
@@ -1200,6 +1324,23 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.nd-kv-cost {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  white-space: normal;
+  overflow: visible;
+}
+
+.nd-kv-pred {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 
 .nd-section .nd-kv-val,
 .nd-section .nd-kv-copy {

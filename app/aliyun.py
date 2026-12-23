@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -380,6 +381,104 @@ def get_instance_bill(account: dict, cycle: str) -> dict[str, Any]:
         if not next_token:
             break
     return {"total": round(total, 2), "site": site}
+
+
+def get_account_bill_daily(account: dict, day: str) -> tuple[list[dict[str, Any]], str]:
+    """账号级某天的日账单明细（IsBillingItem=true），返回 (原始条目, 实际站点)。
+
+    - 必须带 IsBillingItem=true：不带时 ServicePeriod 恒为 86400（整天汇总），
+      只有拆到计费项之后，计算项的 ServicePeriod 才是真实开机秒数。
+    - 不传 InstanceID：一次取回账号下全部实例 + 云盘/EIP/快照等固定项，
+      组外费用与账号级固定地板才算得全。
+    - 抹零行（Item=WipeZero）原样带回，由 cost 层剔除（它不是消费）。
+    """
+    if settings.DRY_RUN:
+        return _mock_bill_daily(account, day), str(account.get("site") or "china")
+
+    items_all: list[dict[str, Any]] = []
+    site = str(account.get("site") or "china")
+    next_token = ""
+    for _ in range(50):
+        params = {
+            "BillingCycle": day[:7],
+            "BillingDate": day,
+            "Granularity": "DAILY",
+            "IsBillingItem": "true",
+            "MaxResults": "300",
+        }
+        if next_token:
+            params["NextToken"] = next_token
+        try:
+            data, site = _bss_with_site_fallback(account, "DescribeInstanceBill", params)
+        except Exception as exc:  # noqa: BLE001
+            raise AliyunError(f"实例账单查询失败：{brief_error(exc)}") from exc
+        payload = data.get("Data") or {}
+        items = payload.get("Items") or []
+        if isinstance(items, dict):
+            items = items.get("Item") or []
+        items_all.extend(item for item in items if isinstance(item, dict))
+        next_token = str(payload.get("NextToken") or "")
+        if not next_token:
+            break
+    return items_all, site
+
+
+def _mock_bill_daily(account: dict, day: str) -> list[dict[str, Any]]:
+    """dry-run 的日账单：与真实返回同构（计算 + 系统盘各一行），金额按站点量级。"""
+    _mock(account)
+    key = _mock_key(account)
+    seed = sum(ord(ch) for ch in key)
+    day_seed = sum(ord(ch) for ch in day)
+    site = str(account.get("site") or "china")
+    currency = "USD" if site == "international" else "CNY"
+    instance_id = str(account.get("instance_id") or "")
+    if site == "international":
+        disk_item, disk_cost = "系统盘大小", 0.0033432
+        hours = 12.0 + ((seed + day_seed) % 5 - 2) * 0.25
+        unit = 0.00066 + ((seed + day_seed) % 3) * 0.0000275
+    else:
+        disk_item, disk_cost = "系统盘", 0.0189984
+        hours = 16.0 + ((seed + day_seed) % 5 - 2) * 0.25
+        unit = 0.00315 + ((seed + day_seed) % 3) * 0.00008
+    # 当天模拟 BSS 部分日：固定项按账本截至小时（当前整点），计算项按已过比例
+    today_s = dt.date.today().isoformat()
+    if day == today_s:
+        now = dt.datetime.now()
+        elapsed = max(0.0, min(24.0, now.hour + now.minute / 60.0))
+        hours = round(hours * elapsed / 24.0, 3)
+        disk_cost = round(disk_cost * elapsed / 24.0, 7)
+        disk_service = elapsed * 3600.0
+    else:
+        disk_service = 86400.0
+    compute_pay = round(hours * unit, 6)
+    return [
+        {
+            "BillingDate": day,
+            "InstanceID": instance_id,
+            "BillingItem": "云服务器配置",
+            "Item": "PayAsYouGoBill",
+            "ServicePeriod": hours * 3600,
+            "Usage": f"{hours:.3f}",
+            "UsageUnit": "Hour",
+            "PretaxAmount": compute_pay,
+            "PretaxGrossAmount": round(compute_pay * 7.5, 6),
+            "Currency": currency,
+            "SubscriptionType": "PayAsYouGo",
+        },
+        {
+            "BillingDate": day,
+            "InstanceID": instance_id,
+            "BillingItem": disk_item,
+            "Item": "PayAsYouGoBill",
+            "ServicePeriod": disk_service,
+            "Usage": "27" if site == "international" else "1",
+            "UsageUnit": "GiB",
+            "PretaxAmount": disk_cost,
+            "PretaxGrossAmount": disk_cost,
+            "Currency": currency,
+            "SubscriptionType": "PayAsYouGo",
+        },
+    ]
 
 
 def _client(

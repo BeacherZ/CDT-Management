@@ -305,8 +305,31 @@ export default function NodeDetailModal({
           <div className="nd-grid nd-inner-grid">
             <div className="nd-kv">
               <span className="nd-kv-label">本月 {server.billing.cycle || ''}</span>
-              <span className="nd-kv-val mono">
-                {money(server.billing.monthly_cost, server.billing.currency)}
+              <span className="nd-kv-val mono nd-kv-cost">
+                <span>{money(server.billing.monthly_cost, server.billing.currency)}</span>
+                {server.billing.projected_cost != null && (
+                  <span
+                    className="nd-kv-pred"
+                    title={
+                      server.billing.waiver_threshold != null &&
+                      server.billing.projected_payable === 0 &&
+                      server.billing.projected_cost > 0
+                        ? `按当前托管配置预测的整月折前消费；国际站账号整月消费低于 ${money(server.billing.waiver_threshold, server.billing.projected_currency || server.billing.currency)} 免单，预计实付 ${money(server.billing.projected_payable, server.billing.projected_currency || server.billing.currency)}`
+                        : '按当前托管配置预测的整月费用（已出含今日账本 + 剩余时段）'
+                    }
+                  >
+                    预测{' '}
+                    {money(
+                      server.billing.projected_cost,
+                      server.billing.projected_currency || server.billing.currency,
+                    )}
+                    {server.billing.waiver_threshold != null &&
+                    server.billing.projected_payable === 0 &&
+                    server.billing.projected_cost > 0
+                      ? ` · 免单实付 ${money(server.billing.projected_payable, server.billing.projected_currency || server.billing.currency)}`
+                      : ''}
+                  </span>
+                )}
               </span>
             </div>
             <div className="nd-kv">

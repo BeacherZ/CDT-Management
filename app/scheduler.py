@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, dns, eip, messages, notify, repo, settings
+from . import aliyun, balance, billing, cost, dns, eip, messages, notify, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-management.scheduler")
@@ -176,6 +176,12 @@ def _loop() -> None:
             billing.refresh_due()
         except Exception:  # noqa: BLE001
             log.exception("费用快照刷新异常")
+
+        # 费用分析：日账单是 T+1 慢数据，每天到「全局参数设置」的时刻（默认 06:00）自动重新分析一次
+        try:
+            cost.refresh_due()
+        except Exception:  # noqa: BLE001
+            log.exception("费用分析刷新异常")
 
         now = time.time()
         if now - last_prune > 3600:

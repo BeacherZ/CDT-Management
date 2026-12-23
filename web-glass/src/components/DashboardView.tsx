@@ -96,7 +96,7 @@ export default function DashboardView({
       <div className="page-head">
         <div>
           <h1>运行总览</h1>
-          <p>
+          <p className="page-time">
             当前 {overview.timezone} · {overview.now_label}
           </p>
         </div>

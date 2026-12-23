@@ -771,7 +771,11 @@ def _sync_dns(job: dict[str, Any], account: dict, config: dict[str, str]) -> Non
         _step(job, f"正在核对 {name} 的 A 记录")
         error = ""
         try:
-            record = ddns.snapshot_ip(config, name, str(row.get("last_ip") or old))
+            extra: dict[str, Any] = {}
+            row_provider = str(row.get("provider") or "").strip()
+            if row_provider:
+                extra["provider"] = row_provider
+            record = ddns.snapshot_ip(config, name, str(row.get("last_ip") or old), **extra)
             if record["ip"] in (old, new):
                 if name not in records:
                     records[name] = record

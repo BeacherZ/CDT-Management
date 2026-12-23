@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  BellRing,
   Gauge,
   Globe2,
   HeartPulse,
@@ -11,6 +12,7 @@ import {
   Server as ServerIcon,
   Settings as SettingsIcon,
   Sun,
+  Wallet,
 } from 'lucide-react'
 import type { Overview, Server } from '../types'
 import { useMask } from '../privacy'
@@ -38,7 +40,11 @@ export default function CommandPalette({
   overview: Overview
   isDark: boolean
   onClose: () => void
-  onNavigate: (view: 'dashboard' | 'servers' | 'automation' | 'dns' | 'settings', autoTab?: 'shift' | 'balance' | 'keepalive') => void
+  onNavigate: (
+    view: 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings',
+    autoTab?: 'shift' | 'balance' | 'keepalive',
+    moduleTab?: 'ddns' | 'notify' | 'cost',
+  ) => void
   onSelectServer: (server: Server) => void
   onReconcile: () => void
   onToggleTheme: () => void
@@ -57,13 +63,15 @@ export default function CommandPalette({
 
   const items = useMemo<CmdItem[]>(() => {
     const list: CmdItem[] = [
-      { id: 'nav-dashboard', group: '导航', label: '运行总览', sub: '总览态势与事件', icon: Gauge, run: () => onNavigate('dashboard') },
+      { id: 'nav-dashboard', group: '导航', label: '总览', sub: '总览态势与事件', icon: Gauge, run: () => onNavigate('dashboard') },
       { id: 'nav-servers', group: '导航', label: '实例管理', sub: `${overview.servers.length} 台实例`, icon: ServerIcon, run: () => onNavigate('servers') },
-      { id: 'nav-keepalive', group: '导航', label: '自动化 · 单机保活', sub: `${overview.keepalives.length} 台`, icon: HeartPulse, run: () => onNavigate('automation', 'keepalive') },
-      { id: 'nav-shift', group: '导航', label: '自动化 · 联合换班', sub: `${overview.groups.length} 组`, icon: Repeat, run: () => onNavigate('automation', 'shift') },
-      { id: 'nav-balance', group: '导航', label: '自动化 · 流量均衡', sub: `${overview.balances.length} 组`, icon: Scale, run: () => onNavigate('automation', 'balance') },
-      { id: 'nav-dns', group: '导航', label: 'DNS 解析', sub: `${overview.dns.records.length} 条记录`, icon: Globe2, run: () => onNavigate('dns') },
-      { id: 'nav-settings', group: '导航', label: '系统设置', sub: '常规 / DDNS / 通知', icon: SettingsIcon, run: () => onNavigate('settings') },
+      { id: 'nav-keepalive', group: '导航', label: '托管 · 单机保活', sub: `${overview.keepalives.length} 台`, icon: HeartPulse, run: () => onNavigate('automation', 'keepalive') },
+      { id: 'nav-shift', group: '导航', label: '托管 · 联合换班', sub: `${overview.groups.length} 组`, icon: Repeat, run: () => onNavigate('automation', 'shift') },
+      { id: 'nav-balance', group: '导航', label: '托管 · 流量均衡', sub: `${overview.balances.length} 组`, icon: Scale, run: () => onNavigate('automation', 'balance') },
+      { id: 'nav-cost', group: '导航', label: '模块 · 费用分析', sub: '月账单预测与小时成本', icon: Wallet, run: () => onNavigate('modules', undefined, 'cost') },
+      { id: 'nav-dns', group: '导航', label: '模块 · DDNS', sub: `${overview.dns.records.length} 条记录`, icon: Globe2, run: () => onNavigate('modules', undefined, 'ddns') },
+      { id: 'nav-notify', group: '导航', label: '模块 · 事件报告', sub: '通知渠道与推送类别', icon: BellRing, run: () => onNavigate('modules', undefined, 'notify') },
+      { id: 'nav-settings', group: '导航', label: '系统设置', sub: '常规 / 安全 / 备份 / 关于', icon: SettingsIcon, run: () => onNavigate('settings') },
       { id: 'act-sync', group: '快捷操作', label: '立即触发一轮同步', sub: 'Reconcile', icon: RefreshCw, run: onReconcile },
       {
         id: 'act-theme',
@@ -93,7 +101,7 @@ export default function CommandPalette({
         label: mask.domain(r.record),
         sub: r.last_ip ? mask.ip(r.last_ip) : '未同步',
         icon: Globe2,
-        run: () => onNavigate('dns'),
+        run: () => onNavigate('modules', undefined, 'ddns'),
       })
     }
 

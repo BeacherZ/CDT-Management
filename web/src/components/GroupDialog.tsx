@@ -1,12 +1,26 @@
 import { useEffect, useRef, useState } from 'react'
-import { Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert } from 'lucide-react'
+import { Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert, Wallet } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
-import type { Server, ShiftGroup } from '../types'
-import { Modal, Segmented, Switch, hoursText } from './ui'
+import type {
+  CostAccountAdvice,
+  CostMemberAdvice,
+  CostRecommendation,
+  Server,
+  ShiftGroup,
+} from '../types'
+import { Modal, Segmented, Switch, hoursText, money } from './ui'
 import ServerPicker from './ServerPicker'
 import TimeField from './TimeField'
 
 type Cycle = 'day' | 'month'
+
+function clockText(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return '--:--'
+  const total = Math.round(Math.max(0, Math.min(24, hours)) * 60)
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
 
 type Row = {
   /** 行身份，只在前端用（不提交）：server_id 当 key 时空行全是 0，会撞成同一个 key */
@@ -184,6 +198,8 @@ type Props = {
   onSaved: (message: string) => void
   /** 在选择器里取消了某台机器的单机保活后，让父级刷新一次归属 */
   onKeepaliveCleared?: () => void
+  /** 跳到「模块 → 费用分析」调整目标上限 */
+  onOpenCost?: () => void
 }
 
 export default function GroupDialog({
@@ -193,6 +209,7 @@ export default function GroupDialog({
   onClose,
   onSaved,
   onKeepaliveCleared,
+  onOpenCost,
 }: Props) {
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '联合换班')
@@ -239,6 +256,50 @@ export default function GroupDialog({
   const total = rows
     .filter((row) => row.enabled && row.server_id)
     .reduce((sum, row) => sum + (row.hours || 0), 0)
+
+  // 费用建议：和「模块 → 费用分析」共用同一份后端目标上限与账单缓存（不现拉账单），
+  // 选好实例后 300ms 防抖请求一次；在弹窗里改目标上限后会 bump costTick 重新取建议
+  const [costAdvice, setCostAdvice] = useState<CostRecommendation | null>(null)
+  const [costLoading, setCostLoading] = useState(false)
+  const [costError, setCostError] = useState('')
+  const pickedKey = rows
+    .map((row) => row.server_id)
+    .filter((id) => id > 0)
+    .join(',')
+  useEffect(() => {
+    const ids = pickedKey
+      .split(',')
+      .map((value) => Number(value))
+      .filter((value) => Number.isFinite(value) && value > 0)
+    if (ids.length === 0) {
+      setCostAdvice(null)
+      setCostError('')
+      setCostLoading(false)
+      return
+    }
+    let cancelled = false
+    setCostLoading(true)
+    const timer = window.setTimeout(() => {
+      post<CostRecommendation>('/api/v1/cost/recommend', { server_ids: ids })
+        .then((result) => {
+          if (cancelled) return
+          setCostAdvice(result)
+          setCostError('')
+        })
+        .catch((err) => {
+          if (cancelled) return
+          setCostAdvice(null)
+          setCostError(err instanceof Error ? err.message : '费用建议读取失败')
+        })
+        .finally(() => {
+          if (!cancelled) setCostLoading(false)
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [pickedKey])
 
   // 月模式每行的实际日期段：直接取用户填的起止日（停用行不占日子）
   const spans = monthSpans(rows, monthDays)
@@ -690,6 +751,66 @@ export default function GroupDialog({
 
   const preview = cycle === 'month' ? monthPreview() : dayPreview()
 
+  // 组级运行窗口每日小时数（一月一轮）：00:00–00:00 = 全天 24h
+  const windowHours = (() => {
+    const start = hhmmMinutes(windowStart || '00:00')
+    let end = hhmmMinutes(windowEnd || '00:00')
+    const s = start < 0 || start >= 1440 ? 0 : start
+    if (end < 0) end = 0
+    if (s === 0 && end === 0) return 24
+    if (end === 0) end = 1440
+    const span = end >= s ? end - s : 1440 - s + end
+    return Math.max(0, span / 60)
+  })()
+
+  // 当前填的排班是否超过费用建议：底部黄字提示（与时间重叠的红字区分），只警告不拦保存
+  const adviceByServer = new Map<number, { member: CostMemberAdvice; acct: CostAccountAdvice }>()
+  costAdvice?.accounts.forEach((acct) => {
+    acct.members.forEach((member) => adviceByServer.set(member.server_id, { member, acct }))
+  })
+  const costOver = new Map<number, string>()
+  if (costAdvice && !costLoading) {
+    rows.forEach((row, index) => {
+      if (!row.enabled || !row.server_id) return
+      const advice = adviceByServer.get(row.server_id)
+      if (!advice) return
+      const { member, acct } = advice
+      if (member.recommended_hours === null || member.target_line === null) return
+      const lineText =
+        member.target_source === 'instance'
+          ? `实例目标上限 ${money(member.target_line, acct.currency)}/月`
+          : member.target_source === 'waiver'
+            ? `免单线 ${money(member.target_line, acct.currency)}/月`
+            : `月目标上限 ${money(member.target_line, acct.currency)}/月`
+      if (cycle === 'day') {
+        if (!row.start_time || !row.end_time || row.hours <= 0) return
+        if (row.hours > member.recommended_hours + 0.05) {
+          costOver.set(
+            row.server_id,
+            `「${labelOf(row.server_id)}」每天排 ${hoursText(row.hours)}，超过上限内每天最多可开 ${member.recommended_hours}h（${lineText}）`,
+          )
+        }
+      } else {
+        const days = spans[index]?.span || 0
+        if (days <= 0 || windowHours <= 0) return
+        const totalHours = days * windowHours
+        const allowedHours =
+          member.recommended_month_hours ?? member.recommended_hours * costAdvice.month_days
+        if (totalHours > allowedHours + 0.5) {
+          const allowedDays = Math.floor(allowedHours / windowHours)
+          costOver.set(
+            row.server_id,
+            `「${labelOf(row.server_id)}」本月排 ${days} 天 × ${Math.round(windowHours)}h = ${Math.round(totalHours)}h，` +
+              `超过上限内本月最多可开 ${Math.round(allowedHours)}h（约 ${allowedDays} 天）（${lineText}）`,
+          )
+        }
+      }
+    })
+  }
+  const costOverText = Array.from(costOver.values()).join('；')
+  const footerWarning = preview.error ? preview.text : costOverText
+  const footerColor = preview.error ? 'var(--red)' : costOverText ? 'var(--amber)' : 'var(--muted)'
+
   return (
     <Modal
       title={editing ? '编辑换班组' : '新建换班组'}
@@ -698,8 +819,8 @@ export default function GroupDialog({
       wide
       footer={
         <>
-          <span style={{ fontSize: 12, color: preview.error ? 'var(--red)' : 'var(--muted)' }}>
-            {preview.text}
+          <span style={{ fontSize: 12, color: footerColor }}>
+            {footerWarning || preview.text}
           </span>
           <span className="spacer" />
           <button className="btn" onClick={onClose}>
@@ -930,6 +1051,185 @@ export default function GroupDialog({
         <div className="hint">
           只列出还没被其他组占用的记录；一条域名只归一个组。要先在 DNS 页登记，这里才选得到。
         </div>
+      </div>
+
+      <div className="cost-advice">
+        <div className="cost-advice-head">
+          <Wallet size={13} />
+          <strong>费用与免单建议</strong>
+          {costLoading && <span className="cost-advice-sub">读取费用画像…</span>}
+          {onOpenCost && (
+            <button type="button" className="cost-advice-link" onClick={onOpenCost}>
+              去费用分析
+            </button>
+          )}
+        </div>
+        {costError ? (
+          <div className="cost-advice-empty is-error">{costError}</div>
+        ) : !costAdvice || costAdvice.accounts.length === 0 ? (
+          <div className="cost-advice-empty">给上方成员选好实例后，这里会按账号算出：在上限内每台每天最多能开多久、照此设置整月约花多少。</div>
+        ) : (
+          <div className="cost-advice-accounts">
+          {costAdvice.accounts.map((acct) => {
+            const hasOwnTarget = acct.members.some((member) => member.target_source === 'instance')
+            const showAccountScope = !acct.instance_targets_only && !(acct.target_line === null && hasOwnTarget)
+            const limitSource = acct.limit_source ?? (acct.target_line !== null ? 'global' : 'none')
+            const limitLine =
+              limitSource === 'waiver'
+                ? acct.waiver_threshold
+                : limitSource === 'global'
+                  ? acct.target_line
+                  : null
+            const capText =
+              limitSource === 'waiver' ? '免单线内' : limitSource === 'global' ? '目标上限内' : '上限内'
+            const cut = clockText(acct.ledger_cutoff_hours)
+            const cutoffTitle = `含今天账本截至 ${cut} 的部分`
+            const baseTitle = `从今天账本截至 ${cut} 到月底的固定项与组外费用，不开机也要收（到月底剩 ${acct.future_days} 天 + 今日 ${acct.remaining_today_hours}h）`
+            const showBudget =
+              acct.month_to_date !== null && acct.base_monthly !== null && acct.budget_monthly !== null
+            return (
+            <div className="cost-advice-acct" key={acct.key}>
+              <div className="cost-advice-acct-head">
+                <span className="cost-advice-site">
+                  {acct.site === 'international' ? '国际站' : '中国站'} · {acct.currency}
+                </span>
+                {acct.instance_targets_only || (acct.target_line === null && hasOwnTarget) ? (
+                  <span className="cost-advice-line">每个实例按自己的目标上限算</span>
+                ) : limitSource === 'global' && acct.target_line !== null ? (
+                  <span className="cost-advice-line">
+                    月目标上限 {money(acct.target_line, acct.currency)}
+                  </span>
+                ) : limitSource === 'waiver' ? (
+                  <span
+                    className="cost-advice-line"
+                    title="国际站账号整月消费低于该金额免单；下面的每日最长可开时长就是按不超这条线倒推的"
+                  >
+                    整月低于 {money(acct.waiver_threshold, acct.currency)} 免单
+                  </span>
+                ) : (
+                  <span className="cost-advice-line is-muted">未设月费用上限</span>
+                )}
+                {showAccountScope && acct.feasible === true && (
+                  <span className="cost-tag is-ok">{limitSource === 'waiver' ? '可免单' : '可行'}</span>
+                )}
+                {showAccountScope && acct.feasible === false && (
+                  <span className="cost-tag is-bad">
+                    {limitSource === 'waiver' ? '超免单线' : '超出目标'}
+                  </span>
+                )}
+                {showAccountScope && acct.feasible === null && limitLine !== null && (
+                  <span className="cost-tag is-muted">暂不可算</span>
+                )}
+              </div>
+              {showBudget ? (
+                <div className="cost-advice-formula">
+                  <span title={`本月累计已出账单，${cutoffTitle}`}>
+                    本月已出 {money(acct.month_to_date, acct.currency)}
+                  </span>
+                  <span title={baseTitle}>＋ 到月底保底 {money(acct.base_monthly, acct.currency)}</span>
+                  <span
+                    className="cost-advice-budget"
+                    title="上限（或免单线）− 本月已出 − 到月底保底，只能用于剩余时段的开机费"
+                  >
+                    → {capText}还剩 {money(acct.budget_monthly, acct.currency)} 可开机
+                  </span>
+                </div>
+              ) : (
+                (acct.month_to_date !== null || acct.base_monthly !== null) && (
+                  <div className="cost-advice-meta">
+                    {acct.month_to_date !== null && (
+                      <span title={`本月累计已出账单，${cutoffTitle}`}>
+                        本月已出 {money(acct.month_to_date, acct.currency)}
+                      </span>
+                    )}
+                    {acct.base_monthly !== null && (
+                      <span title={baseTitle}>
+                        到月底保底 {money(acct.base_monthly, acct.currency)}
+                      </span>
+                    )}
+                  </div>
+                )
+              )}
+              {acct.reason && <div className="cost-advice-warn">{acct.reason}</div>}
+              <div className="cost-advice-members">
+                {acct.members.map((member) => {
+                  const over = costOver.has(member.server_id)
+                  const recHours = member.recommended_hours
+                  const fullDay = recHours !== null && recHours >= 24
+                  const hasRec = recHours !== null && recHours > 0
+                  const memberCap =
+                    member.target_source === 'waiver'
+                      ? '免单线内'
+                      : member.target_source === 'instance'
+                        ? '实例上限内'
+                        : member.target_source === 'none'
+                          ? ''
+                          : '目标上限内'
+                  const statusText = recHours === 0
+                    ? '目标上限不够开机'
+                    : member.reason && member.reason !== acct.reason
+                      ? member.reason
+                      : '暂不可算'
+                  const detailParts: string[] = []
+                  if (hasRec && member.estimated_monthly !== null) {
+                    let line = `按此设置整月约 ${money(member.estimated_monthly, member.currency)}/月`
+                    if (member.target_source === 'waiver' && member.target_line !== null) {
+                      const payable = member.estimated_monthly < member.target_line ? 0 : member.estimated_monthly
+                      line += `（免单线 ${money(member.target_line, member.currency)}，${payable === 0 ? '实付 $0.00' : `实付 ${money(payable, member.currency)}`}）`
+                    } else if (member.target_source === 'instance' && member.target_line !== null) {
+                      line += `（实例目标上限 ${money(member.target_line, member.currency)}）`
+                    } else if (member.target_source === 'global' && member.target_line !== null) {
+                      line += `（月目标上限 ${money(member.target_line, member.currency)}）`
+                    }
+                    detailParts.push(line)
+                  } else if (recHours !== 0) {
+                    if (member.current_projected_month !== null) {
+                      detailParts.push(`当前托管整月预测 ${money(member.current_projected_month, member.currency)}/月`)
+                    }
+                    if (
+                      member.target_source === 'instance' &&
+                      member.target_line !== null &&
+                      member.current_projected_month === null
+                    ) {
+                      detailParts.push(`实例目标上限 ${money(member.target_line, member.currency)}/月`)
+                    }
+                  }
+                  if (member.reason && member.reason !== acct.reason && recHours === 0) {
+                    detailParts.push(member.reason)
+                  }
+                  return (
+                    <div className="cost-advice-member" key={member.server_id}>
+                      <div className="cost-advice-member-head">
+                        <span className="cost-advice-name">{member.label}</span>
+                        {member.stop_mode === 'Stop' && <span className="cost-tag">普通停机</span>}
+                      </div>
+                      {recHours === 0 ? (
+                        <span className="cost-advice-rec is-over">上限内开不了机</span>
+                      ) : recHours !== null ? (
+                        fullDay ? (
+                          <span className={`cost-advice-rec${over ? ' is-over' : ''}`}>
+                            {memberCap ? `${memberCap}可全天 24 小时开机` : '未设上限，可全天 24 小时开机'}
+                          </span>
+                        ) : (
+                          <span className={`cost-advice-rec${over ? ' is-over' : ''}`}>
+                            {memberCap ? `${memberCap}，` : ''}每天最多可开 <b>{recHours}</b> 小时
+                          </span>
+                        )
+                      ) : (
+                        <span className="cost-advice-rec is-muted">{statusText}</span>
+                      )}
+                      {detailParts.length > 0 && (
+                        <span className="cost-advice-detail">{detailParts.join(' · ')}</span>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+            )
+          })}
+          </div>
+        )}
       </div>
 
       <div>

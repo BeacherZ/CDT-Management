@@ -3,16 +3,19 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
-  CircleSlash,
   Globe2,
   GripVertical,
+  KeyRound,
   LoaderCircle,
   Plus,
   RefreshCw,
+  Send,
   Trash2,
 } from 'lucide-react'
 import type {
   BalanceGroup,
+  DnsProviderConfig,
+  DnsProviderId,
   DnsRecord,
   DnsState,
   Keepalive,
@@ -20,13 +23,24 @@ import type {
   Server,
   ShiftGroup,
 } from '../types'
+import {
+  DNS_PROVIDERS,
+  dnsProviderLabel,
+  dnsProviderTitle,
+  isDnsProvider,
+} from '../dnsProviders'
 import { timeAgo } from '../time'
 import { ownerIcon, type OwnerKind } from '../owners'
 import { useMask } from '../privacy'
-import { Badge, Empty, OwnerIcon, type Tone } from './ui'
+import { Badge, Empty, Modal, OwnerIcon, Segmented, Switch, type Tone } from './ui'
+
+type ProviderTestResult = { ok: boolean; status?: string; detail?: string }
+type ProviderFields = Record<string, string | boolean>
 
 type Props = {
   dns: DnsState
+  /** 各家服务商配置（来自 /api/v1/settings 的 ddns.providers） */
+  providers?: Partial<Record<DnsProviderId, DnsProviderConfig>>
   servers: Server[]
   keepalives: Keepalive[]
   groups: ShiftGroup[]
@@ -38,10 +52,13 @@ type Props = {
   onBind: (record: string, kind: string, id: number) => void
   onSync: (record: string) => void
   onSyncAll: () => void
-  onAddRecord: (name: string) => Promise<boolean>
+  onAddRecord: (name: string, provider?: string) => Promise<boolean>
   onRemoveRecord: (record: string) => void
   onReorder: (ordered: string[]) => void
-  onOpenSettings: () => void
+  onSetProvider: (record: string, provider: string) => Promise<boolean>
+  onToggleEnabled: (enabled: boolean) => Promise<void>
+  onSaveProvider: (provider: string, fields: Record<string, unknown>) => Promise<boolean>
+  onTestProvider: (provider: string, fields: Record<string, unknown>) => Promise<ProviderTestResult>
 }
 
 const STATE_META: Record<DnsRecord['state'], { tone: Tone; text: string }> = {
@@ -50,6 +67,13 @@ const STATE_META: Record<DnsRecord['state'], { tone: Tone; text: string }> = {
   pending: { tone: 'blue', text: '待同步' },
   synced: { tone: 'green', text: '已同步' },
   error: { tone: 'red', text: '同步失败' },
+}
+
+const DEFAULT_WEBHOOK_BODY = '{"domain":"{domain}","ip":"{ip}","old_ip":"{old_ip}","ttl":{ttl}}'
+
+const SOURCE_LABEL: Record<string, string> = {
+  auto: '面板自动新建',
+  existing: '云端已有',
 }
 
 /** select 的值编码成 kind:id，空值表示解绑 */
@@ -70,6 +94,42 @@ function lastSyncText(ts: number): string {
   return timeAgo(ts)
 }
 
+/** 某家服务商弹窗里的初始表单：敏感字段一律留空（留空 = 不修改已保存的值） */
+function makeProviderFields(provider: DnsProviderId, cfg?: DnsProviderConfig): ProviderFields {
+  if (provider === 'cloudflare') {
+    return {
+      auth_mode: cfg?.auth_mode || 'token',
+      token: '',
+      email: cfg?.email || '',
+      key: '',
+      zone_id: cfg?.zone_id || '',
+      ttl: cfg?.ttl || '60',
+      proxied: Boolean(cfg?.proxied),
+    }
+  }
+  if (provider === 'aliyun') {
+    return {
+      access_key_id: cfg?.access_key_id || '',
+      access_key_secret: '',
+      ttl: cfg?.ttl || '600',
+    }
+  }
+  if (provider === 'dnspod') {
+    return {
+      secret_id: cfg?.secret_id || '',
+      secret_key: '',
+      ttl: cfg?.ttl || '600',
+    }
+  }
+  return {
+    url: cfg?.url || '',
+    method: cfg?.method || 'POST',
+    headers: '',
+    body: cfg?.body || DEFAULT_WEBHOOK_BODY,
+    ttl: cfg?.ttl || '600',
+  }
+}
+
 /* ------------------------------------------------------------ 绑定下拉 */
 
 type BindItem = { value: string; label: string }
@@ -78,7 +138,7 @@ type BindSection = { label: string; kind?: OwnerKind; items: BindItem[] }
 const UNBOUND: BindItem = { value: '', label: '不绑定（这条记录不会被动）' }
 
 /**
- * 「绑定到」下拉。
+ * 「绑定目标」下拉。
  *
  * 为什么不用原生 <select>：分组标题要带语义色小图标（闲散灰手掌 / 保活紫心脉 /
  * 换班绿循环 / 均衡蓝天平），而 <option> 里只能放纯文本，连颜色都只在大体上
@@ -93,12 +153,17 @@ function BindPicker({
   value,
   sections,
   disabled,
+  iconFor,
+  tip,
   onPick,
 }: {
   id: string
   value: string
   sections: BindSection[]
   disabled: boolean
+  iconFor?: (value: string) => OwnerKind | undefined
+  /** 悬停触发按钮时的提示，例如「当班实例：香港-备用」 */
+  tip?: string
   onPick: (value: string) => void
 }) {
   const [open, setOpen] = useState(false)
@@ -157,7 +222,17 @@ function BindPicker({
   }, [open])
 
   const current =
-    sections.flatMap((section) => section.items).find((item) => item.value === value) ?? UNBOUND
+    sections.flatMap((section) => section.items).find((item) => item.value === value) ?? null
+
+  // 触发按钮按统一口径展示：组带前缀「换班组「X」/ 均衡组「X」」，单机只写实例名
+  let currentText = '不绑定'
+  if (value && current) {
+    const kind = decode(value).kind
+    if (kind === 'group') currentText = `换班组「${current.label}」`
+    else if (kind === 'balance') currentText = `均衡组「${current.label}」`
+    else currentText = current.label
+  }
+  const currentIcon = value ? iconFor?.(value) : undefined
 
   function pick(next: string) {
     setOpen(false)
@@ -171,11 +246,13 @@ function BindPicker({
         id={id}
         className="select bind-trigger"
         disabled={disabled}
+        title={tip}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span className="bind-trigger-text">{current.label}</span>
+        {currentIcon && <OwnerIcon kind={currentIcon} size={12} />}
+        <span className="bind-trigger-text">{currentText}</span>
         <ChevronDown size={14} className="bind-caret" aria-hidden />
       </button>
       {open && (
@@ -232,8 +309,141 @@ function BindPicker({
   )
 }
 
+/* ------------------------------------------------------------ 服务商下拉 */
+
+/**
+ * 第 2 列的紧凑服务商下拉：已配置的带绿点，未配置的灰字标「去配置…」。
+ * 未配置项点了也不报错 —— 由父组件弹配置弹窗，保存后自动把这条记录切过去。
+ */
+function ProviderPicker({
+  id,
+  value,
+  configured,
+  disabled,
+  onPick,
+}: {
+  id: string
+  value: string
+  configured: Set<string>
+  disabled: boolean
+  onPick: (provider: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [flip, setFlip] = useState(false)
+  const boxRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    function onPointerDown(event: PointerEvent) {
+      if (!boxRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  // 视图底部放不下就向上翻，避免最后几行的菜单伸到屏外
+  useLayoutEffect(() => {
+    if (!open) return
+    const box = boxRef.current
+    const menu = menuRef.current
+    if (!box || !menu) return
+    const rect = box.getBoundingClientRect()
+    const need = Math.min(menu.scrollHeight, 220)
+    const below = window.innerHeight - rect.bottom - 8
+    const above = rect.top - 8
+    setFlip(below < need && above > below)
+  }, [open])
+
+  const isCfg = configured.has(value)
+
+  function pick(next: string) {
+    setOpen(false)
+    if (next !== value) onPick(next)
+  }
+
+  return (
+    <div
+      className={`provider-picker${open ? ' is-open' : ''}${flip ? ' is-flip' : ''}`}
+      ref={boxRef}
+      /* 下拉区域不参与整行拖拽，否则按住胶囊一拖就变成排序 */
+      onDragStart={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+      }}
+    >
+      <button
+        type="button"
+        id={id}
+        className="select provider-trigger"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="provider-trigger-text">
+          <span className="provider-trigger-label">{dnsProviderLabel(value)}</span>
+          {!isCfg && <span className="provider-trigger-hint">去配置…</span>}
+        </span>
+        <ChevronDown size={12} className="bind-caret" aria-hidden />
+      </button>
+      {open && (
+        <div
+          className="provider-menu"
+          role="listbox"
+          aria-labelledby={id}
+          ref={menuRef}
+          onDragStart={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+          }}
+        >
+          {DNS_PROVIDERS.map((provider) => {
+            const configuredItem = configured.has(provider)
+            const active = provider === value
+            return (
+              <button
+                type="button"
+                role="option"
+                aria-selected={active}
+                key={provider}
+                className={`bind-option provider-option${active ? ' is-active' : ''}${
+                  configuredItem ? '' : ' is-unconfigured'
+                }`}
+                onClick={() => pick(provider)}
+              >
+                <span className="provider-option-main">
+                  <i className={`provider-dot${configuredItem ? ' on' : ''}`} aria-hidden />
+                  {dnsProviderLabel(provider)}
+                </span>
+                {configuredItem ? (
+                  active ? (
+                    <Check size={13} aria-hidden />
+                  ) : null
+                ) : (
+                  <span className="provider-option-hint">去配置…</span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------ 主组件 */
+
 export default function DNSView({
   dns,
+  providers,
   servers,
   keepalives,
   groups,
@@ -247,15 +457,122 @@ export default function DNSView({
   onAddRecord,
   onRemoveRecord,
   onReorder,
-  onOpenSettings,
+  onSetProvider,
+  onToggleEnabled,
+  onSaveProvider,
+  onTestProvider,
 }: Props) {
   const [adding, setAdding] = useState(false)
   const mask = useMask()
   const [draft, setDraft] = useState('')
+  const [addProvider, setAddProvider] = useState<string>('cloudflare')
   const [saving, setSaving] = useState(false)
   // 拖拽排序：记录当前被拖的记录名与悬停目标，用于视觉反馈与松手换位
   const [dragRecord, setDragRecord] = useState<string | null>(null)
   const [overRecord, setOverRecord] = useState<string | null>(null)
+  // 服务商密钥配置弹窗
+  const [modal, setModal] = useState<{
+    provider: DnsProviderId
+    afterSave?: () => void | Promise<void>
+  } | null>(null)
+  const [fieldDrafts, setFieldDrafts] = useState<Record<string, ProviderFields>>({})
+  const [testResult, setTestResult] = useState('')
+  const [providerTesting, setProviderTesting] = useState(false)
+  const [providerSaving, setProviderSaving] = useState(false)
+
+  const configuredSet = new Set<string>(dns.configured_providers ?? [])
+  for (const provider of DNS_PROVIDERS) {
+    if (providers?.[provider]?.configured) configuredSet.add(provider)
+  }
+  const configuredOrder = DNS_PROVIDERS.filter((provider) => configuredSet.has(provider))
+  const isConfigured = (provider: string) => configuredSet.has(provider)
+
+  function fieldsOf(provider: DnsProviderId): ProviderFields {
+    return fieldDrafts[provider] ?? makeProviderFields(provider, providers?.[provider])
+  }
+
+  function setField(key: string, value: string | boolean) {
+    if (!modal) return
+    const provider = modal.provider
+    setFieldDrafts((prev) => ({
+      ...prev,
+      [provider]: {
+        ...(prev[provider] ?? makeProviderFields(provider, providers?.[provider])),
+        [key]: value,
+      },
+    }))
+  }
+
+  function openProviderModal(provider?: DnsProviderId, afterSave?: () => void | Promise<void>) {
+    const target =
+      provider ?? DNS_PROVIDERS.find((item) => !configuredSet.has(item)) ?? 'cloudflare'
+    setFieldDrafts({ [target]: makeProviderFields(target, providers?.[target]) })
+    setTestResult('')
+    setModal({ provider: target, afterSave })
+  }
+
+  function switchProviderTab(provider: DnsProviderId) {
+    if (!modal || modal.provider === provider) return
+    setModal({ ...modal, provider })
+    setTestResult('')
+    setFieldDrafts((prev) =>
+      prev[provider]
+        ? prev
+        : { ...prev, [provider]: makeProviderFields(provider, providers?.[provider]) },
+    )
+  }
+
+  async function saveProvider() {
+    if (!modal || providerSaving) return
+    const provider = modal.provider
+    setProviderSaving(true)
+    const ok = await onSaveProvider(provider, fieldsOf(provider))
+    setProviderSaving(false)
+    if (!ok) return
+    const after = modal.afterSave
+    setModal(null)
+    if (after) await after()
+  }
+
+  async function testProvider() {
+    if (!modal || providerTesting) return
+    const provider = modal.provider
+    setProviderTesting(true)
+    setTestResult('')
+    try {
+      const result = await onTestProvider(provider, fieldsOf(provider))
+      const status = result.status || ''
+      const detail = result.detail && result.detail !== status ? `：${result.detail}` : ''
+      setTestResult(
+        status
+          ? `${status}${detail}`
+          : `${result.ok ? '✅' : '❌'} ${result.detail || '测试完成'}`,
+      )
+    } catch (error) {
+      setTestResult(`❌ ${error instanceof Error ? error.message : '测试失败'}`)
+    } finally {
+      setProviderTesting(false)
+    }
+  }
+
+  function handlePickProvider(record: string, provider: string) {
+    if (!isDnsProvider(provider)) return
+    if (isConfigured(provider)) {
+      void onSetProvider(record, provider)
+      return
+    }
+    // 防呆：选了未配置的服务商不报错，先弹密钥配置弹窗，保存成功后自动把该记录切过去
+    openProviderModal(provider, async () => {
+      await onSetProvider(record, provider)
+    })
+  }
+
+  function toggleAdd() {
+    if (!adding) {
+      setAddProvider(DNS_PROVIDERS.find((item) => isConfigured(item)) ?? 'cloudflare')
+    }
+    setAdding((value) => !value)
+  }
 
   function handleDrop(target: string) {
     if (!dragRecord || dragRecord === target) {
@@ -332,11 +649,20 @@ export default function DNSView({
     })
   }
 
+  // 第 4 列下拉左侧的归属图标：单机按真实归属（保活紫心 / 闲散手掌），组按组类型
+  function bindIcon(value: string): OwnerKind | undefined {
+    if (!value) return undefined
+    const { kind, id } = decode(value)
+    if (kind === 'group') return 'shift'
+    if (kind === 'balance') return 'balance'
+    return ownerIcon(owners.get(id))
+  }
+
   async function submit() {
     const name = draft.trim()
     if (!name) return
     setSaving(true)
-    const ok = await onAddRecord(name)
+    const ok = await onAddRecord(name, addProvider)
     setSaving(false)
     if (ok) {
       setDraft('')
@@ -344,15 +670,16 @@ export default function DNSView({
     }
   }
 
+  const modalFields = modal ? fieldsOf(modal.provider) : null
+
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>域名记录</h1>
+          <h1>DDNS</h1>
           <p>
             一条域名只绑一台机器（或一个组），但一台机器、一个组都可以挂多条域名。
-            没绑的记录一律不动；机器一开机，指向它的所有记录一起更新 —— 不会再出现几台机器抢同一个域名。
-            绑到单台机器就固定指它，不跟随换班组 / 均衡组的轮换走。
+            没绑的记录一律不动；机器一开机，指向它的所有记录一起更新。
           </p>
         </div>
         <div className="page-actions">
@@ -364,31 +691,53 @@ export default function DNSView({
             {syncingAll ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
             全部同步
           </button>
-          <button className="btn primary" onClick={() => setAdding((value) => !value)}>
+          <button className="btn primary" onClick={toggleAdd}>
             <Plus size={14} /> 添加记录名
           </button>
         </div>
       </div>
 
-      {!dns.enabled && (
-        <div className="notice amber">
-          <CircleSlash size={14} />
-          <span>DDNS 已关闭，这里的绑定不会生效。</span>
-          <button className="btn ghost sm" onClick={onOpenSettings}>
-            去设置里打开
+      <div className="card dns-provider-bar">
+        <div className="dns-provider-bar-main">
+          <div className="dns-provider-master">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={dns.enabled}
+              aria-label="DDNS 自动同步"
+              className={`switch${dns.enabled ? ' on' : ''}`}
+              onClick={() => void onToggleEnabled(!dns.enabled)}
+            />
+            <span className="dns-provider-master-label">DDNS 自动同步</span>
+          </div>
+          {!dns.enabled && (
+            <span className="dns-provider-warn">总开关已关闭，解析不会自动更新</span>
+          )}
+        </div>
+        <div className="dns-provider-bar-right">
+          <div className="dns-provider-chips">
+            {configuredOrder.length > 0 ? (
+              configuredOrder.map((provider) => (
+                <span className="dns-provider-chip" key={provider}>
+                  <i className="provider-dot on" aria-hidden />
+                  {dnsProviderLabel(provider)}
+                </span>
+              ))
+            ) : (
+              <span className="dns-provider-empty">
+                还没有配置服务商密钥，首次保存会自动开启总开关
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => openProviderModal()}
+          >
+            <KeyRound size={14} /> 服务商密钥配置
           </button>
         </div>
-      )}
-
-      {dns.enabled && !dns.configured && (
-        <div className="notice amber">
-          <CircleSlash size={14} />
-          <span>还没填 Cloudflare Token / Key，同步会直接失败。</span>
-          <button className="btn ghost sm" onClick={onOpenSettings}>
-            去设置
-          </button>
-        </div>
-      )}
+      </div>
 
       {adding && (
         <div className="card card-pad dns-add">
@@ -407,14 +756,34 @@ export default function DNSView({
               placeholder="cdt-b.example.com"
             />
             <div className="hint">
-              必须是在 Cloudflare 里已经存在的 A 记录；Zone ID 留空时会按根域自动反查。
+              域名需已托管在对应服务商；云端没有这条 A 记录时，首次同步会自动创建，根域按记录名自动识别。
             </div>
+          </div>
+          <div className="field dns-add-provider">
+            <label htmlFor="newRecordProvider">服务商</label>
+            <select
+              id="newRecordProvider"
+              className="select"
+              value={addProvider}
+              onChange={(event) => setAddProvider(event.target.value)}
+            >
+              {DNS_PROVIDERS.map((provider) => (
+                <option key={provider} value={provider}>
+                  {dnsProviderLabel(provider)}
+                  {isConfigured(provider) ? '' : '（未配置）'}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="dns-add-actions">
             <button className="btn" onClick={() => setAdding(false)} disabled={saving}>
               取消
             </button>
-            <button className="btn primary" onClick={() => void submit()} disabled={saving || !draft.trim()}>
+            <button
+              className="btn primary"
+              onClick={() => void submit()}
+              disabled={saving || !draft.trim()}
+            >
               {saving ? <LoaderCircle size={13} className="spin" /> : null} 添加
             </button>
           </div>
@@ -424,19 +793,19 @@ export default function DNSView({
       {dns.records.length === 0 ? (
         <div className="card">
           <Empty icon={<Globe2 size={20} />} title="还没有域名记录">
-            先添加一条记录名，再把它绑到某台机器或某个换班组上。第一次用需要先在设置里填 Cloudflare 的
-            Token 与 TTL。
+            先添加一条记录名，再把它绑到某台机器或某个换班组上。点右上角「服务商密钥配置」填好任意一家 DNS
+            服务商的密钥，首次同步时会自动在云端创建 A 记录。
           </Empty>
         </div>
       ) : (
         <div className="dns-list dns-table-list">
           <div className="dns-list-head" aria-hidden="true">
             <span>域名</span>
+            <span>服务商</span>
             <span>状态</span>
             <span>绑定目标</span>
-            <span>当前指向</span>
             <span>解析 IP</span>
-            <span style={{ textAlign: 'right' }}>最近同步</span>
+            <span>最近同步</span>
             <span style={{ textAlign: 'right' }}>操作</span>
           </div>
           {dns.records.map((record) => {
@@ -446,6 +815,27 @@ export default function DNSView({
             // 只有目标此刻真在跑才铺渐变：绑在已停机实例/组上的记录保持素卡，
             // 否则绿底配着「目标未运行」的黄标，两种信号打架。
             const live = Boolean(target?.running)
+            const provider = record.provider || dns.provider || 'cloudflare'
+            const sourceLabel = SOURCE_LABEL[record.source] || ''
+            const cloudTip = [
+              sourceLabel ? `来源：${sourceLabel}` : '',
+              record.created_at ? `入账：${new Date(record.created_at * 1000).toLocaleString()}` : '',
+              record.zone_id ? `Zone：${record.zone_id}` : '',
+              record.cloud_record_id ? `记录 ID：${record.cloud_record_id}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+            // 不再单独占一列：悬停在「绑定目标」胶囊上时显示当班实例
+            const dutyName = target
+              ? target.kind === 'server'
+                ? target.label
+                : target.duty || ''
+              : ''
+            const bindTip = target
+              ? dutyName
+                ? `当班实例：${dutyName}`
+                : '暂无当班实例'
+              : '未绑定'
             return (
               <div
                 className={`card dns-row${live ? ' is-live' : ''}${
@@ -482,55 +872,43 @@ export default function DNSView({
                   <code className="dns-name" title={mask.domain(record.record)}>
                     {mask.domain(record.record)}
                   </code>
-                  {dns.proxied && <span className="dns-tag">CDN</span>}
+                  {dns.proxied && provider === 'cloudflare' && <span className="dns-tag">CDN</span>}
+                  {sourceLabel && (
+                    <span className="dns-tag" title={cloudTip}>
+                      {sourceLabel}
+                    </span>
+                  )}
                 </div>
 
-                <div className="dns-col-status">
+                <div className="dns-col-provider">
+                  <ProviderPicker
+                    id={`provider-${record.record}`}
+                    value={provider}
+                    configured={configuredSet}
+                    disabled={working}
+                    onPick={(next) => handlePickProvider(record.record, next)}
+                  />
+                </div>
+
+                <div className="dns-col-status" title={record.last_detail || undefined}>
                   <Badge tone={meta.tone} dot>
                     {meta.text}
                   </Badge>
                 </div>
 
-                <div className="dns-bind">
+                <div className="dns-bind dns-col-bind">
                   <BindPicker
                     id={`bind-${record.record}`}
                     value={encode(record)}
                     sections={bindSections}
                     disabled={working}
+                    iconFor={bindIcon}
+                    tip={bindTip}
                     onPick={(value) => {
                       const { kind, id } = decode(value)
                       onBind(record.record, kind, id)
                     }}
                   />
-                </div>
-
-                <div className="dns-col-target">
-                  {target ? (
-                    <span className="dns-target">
-                      <OwnerIcon
-                        kind={
-                          target.kind === 'group'
-                            ? 'shift'
-                            : target.kind === 'balance'
-                              ? 'balance'
-                              : ownerIcon(owners.get(target.id))
-                        }
-                        size={12}
-                      />
-                      <span className="dns-target-text" title={target.label}>
-                        {target.kind === 'group'
-                          ? `换班组「${target.label}」`
-                          : target.kind === 'balance'
-                            ? `均衡组「${target.label}」`
-                            : target.label}
-                        {(target.kind === 'group' || target.kind === 'balance') && target.duty
-                          ? ` · 当班 ${target.duty}`
-                          : ''}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="dns-target muted">未绑定</span>
-                  )}
                 </div>
 
                 <div className="dns-ip">
@@ -556,20 +934,353 @@ export default function DNSView({
                   </button>
                   <button
                     className="btn ghost icon sm"
-                    title="删除记录名（不会删 Cloudflare 上的记录）"
+                    title="删除记录（同时删除云端解析记录）"
                     onClick={() => onRemoveRecord(record.record)}
                   >
                     <Trash2 size={13} style={{ color: 'var(--red)' }} />
                   </button>
                 </div>
 
-                {record.last_status && record.state === 'error' && (
-                  <div className="dns-error">{record.last_status}</div>
+                {record.state === 'error' && (record.last_detail || record.last_status) && (
+                  <div className="dns-error" title={record.last_detail || record.last_status}>
+                    {record.last_detail || record.last_status}
+                  </div>
                 )}
               </div>
             )
           })}
         </div>
+      )}
+
+      {modal && modalFields && (
+        <Modal
+          title="服务商密钥配置"
+          icon={<KeyRound size={15} style={{ color: 'var(--accent)' }} />}
+          onClose={() => setModal(null)}
+          footer={
+            <div className="dns-modal-foot">
+              <div className="dns-modal-foot-left">
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => void testProvider()}
+                  disabled={providerTesting}
+                >
+                  {providerTesting ? (
+                    <LoaderCircle size={13} className="spin" />
+                  ) : (
+                    <Send size={13} />
+                  )}
+                  测试连接
+                </button>
+                {testResult && (
+                  <span className="dns-test-result" title={testResult}>
+                    {testResult}
+                  </span>
+                )}
+              </div>
+              <div className="dns-modal-foot-right">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setModal(null)}
+                  disabled={providerSaving}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void saveProvider()}
+                  disabled={providerSaving}
+                >
+                  {providerSaving ? <LoaderCircle size={13} className="spin" /> : null} 保存
+                </button>
+              </div>
+            </div>
+          }
+        >
+          <div className="dns-provider-tabs" role="tablist" aria-label="DNS 服务商">
+            {DNS_PROVIDERS.map((provider) => (
+              <button
+                key={provider}
+                type="button"
+                role="tab"
+                aria-selected={provider === modal.provider}
+                className={`dns-provider-tab${provider === modal.provider ? ' on' : ''}`}
+                onClick={() => switchProviderTab(provider)}
+              >
+                <i className={`provider-dot${isConfigured(provider) ? ' on' : ''}`} aria-hidden />
+                {dnsProviderLabel(provider)}
+              </button>
+            ))}
+          </div>
+          <div className="dns-provider-current">
+            当前配置：{dnsProviderTitle(modal.provider)}
+            {isConfigured(modal.provider) ? ' · 已配置' : ' · 未配置'}
+          </div>
+
+          {modal.provider === 'cloudflare' && (
+            <>
+              <div className="field">
+                <label>认证方式</label>
+                <Segmented
+                  value={String(modalFields.auth_mode || 'token')}
+                  options={[
+                    { value: 'token', label: 'API Token' },
+                    { value: 'global_key', label: 'Global Key' },
+                  ]}
+                  onChange={(value) => setField('auth_mode', value)}
+                />
+                <div className="hint">
+                  {modalFields.auth_mode === 'global_key'
+                    ? 'Global API Key 权限过大，泄露等于整个 Cloudflare 账号失守，能用 Token 就别用这个。'
+                    : '推荐：Cloudflare 后台创建 Token，权限选 Zone:Read + Zone.DNS:Edit，范围限定单个/多个域名；只给 Zone.DNS:Edit 时请手填 Zone ID。'}
+                </div>
+              </div>
+
+              {modalFields.auth_mode === 'global_key' ? (
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="prov-cf-email">注册邮箱</label>
+                    <input
+                      id="prov-cf-email"
+                      className="input"
+                      value={String(modalFields.email ?? '')}
+                      onChange={(event) => setField('email', event.target.value)}
+                      placeholder="noreply@example.com"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="prov-cf-key">Global API Key</label>
+                    <input
+                      id="prov-cf-key"
+                      className="input"
+                      type="password"
+                      autoComplete="new-password"
+                      value={String(modalFields.key ?? '')}
+                      onChange={(event) => setField('key', event.target.value)}
+                      placeholder={
+                        providers?.cloudflare?.key_configured ? '已配置，留空不修改' : ''
+                      }
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="prov-cf-token">API Token</label>
+                  <input
+                    id="prov-cf-token"
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={String(modalFields.token ?? '')}
+                    onChange={(event) => setField('token', event.target.value)}
+                    placeholder={
+                      providers?.cloudflare?.token_configured ? '已配置，留空不修改' : '粘贴 Token'
+                    }
+                  />
+                </div>
+              )}
+
+              <div className="field">
+                <label htmlFor="prov-cf-zone">Zone ID（可留空，自动识别）</label>
+                <input
+                  id="prov-cf-zone"
+                  className="input"
+                  value={String(modalFields.zone_id ?? '')}
+                  onChange={(event) => setField('zone_id', event.target.value)}
+                  placeholder="留空则自动匹配 Token 可见的域名"
+                />
+                <div className="hint">
+                  域名需已托管在 Cloudflare；自动识别需要 Token 带 Zone:Read 权限，只给 Zone.DNS:Edit 时请手填 Zone ID。
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="prov-cf-ttl">TTL（秒）</label>
+                <input
+                  id="prov-cf-ttl"
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={String(modalFields.ttl ?? '')}
+                  onChange={(event) => setField('ttl', event.target.value)}
+                />
+              </div>
+
+              <Switch
+                label="走 Cloudflare 代理（小云朵）"
+                hint="开启后源站 IP 不会暴露，但非标端口与部分协议不可用；换班场景通常关闭"
+                checked={Boolean(modalFields.proxied)}
+                onChange={(value) => setField('proxied', value)}
+              />
+            </>
+          )}
+
+          {modal.provider === 'aliyun' && (
+            <>
+              <div className="field">
+                <label htmlFor="prov-ali-id">AccessKey ID</label>
+                <input
+                  id="prov-ali-id"
+                  className="input"
+                  autoComplete="off"
+                  value={String(modalFields.access_key_id ?? '')}
+                  onChange={(event) => setField('access_key_id', event.target.value)}
+                  placeholder="LTAI…"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-ali-secret">AccessKey Secret</label>
+                <input
+                  id="prov-ali-secret"
+                  className="input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={String(modalFields.access_key_secret ?? '')}
+                  onChange={(event) => setField('access_key_secret', event.target.value)}
+                  placeholder={
+                    providers?.aliyun?.secret_configured
+                      ? '已配置，留空不修改'
+                      : '粘贴 AccessKey Secret'
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-ali-ttl">TTL（秒）</label>
+                <input
+                  id="prov-ali-ttl"
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={String(modalFields.ttl ?? '')}
+                  onChange={(event) => setField('ttl', event.target.value)}
+                />
+                <div className="hint">
+                  RAM 用户需授予 AliDNS 权限（如 AliyunDNSFullAccess）；云端没有 A 记录时首次同步会自动创建。
+                </div>
+              </div>
+            </>
+          )}
+
+          {modal.provider === 'dnspod' && (
+            <>
+              <div className="field">
+                <label htmlFor="prov-dp-id">SecretId</label>
+                <input
+                  id="prov-dp-id"
+                  className="input"
+                  autoComplete="off"
+                  value={String(modalFields.secret_id ?? '')}
+                  onChange={(event) => setField('secret_id', event.target.value)}
+                  placeholder="AKID…"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-dp-key">SecretKey</label>
+                <input
+                  id="prov-dp-key"
+                  className="input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={String(modalFields.secret_key ?? '')}
+                  onChange={(event) => setField('secret_key', event.target.value)}
+                  placeholder={
+                    providers?.dnspod?.secret_key_configured
+                      ? '已配置，留空不修改'
+                      : '粘贴 SecretKey'
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-dp-ttl">TTL（秒）</label>
+                <input
+                  id="prov-dp-ttl"
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={String(modalFields.ttl ?? '')}
+                  onChange={(event) => setField('ttl', event.target.value)}
+                />
+                <div className="hint">
+                  腾讯云 API 密钥（建议使用仅授权 DNSPod 的子账号）；云端没有 A 记录时首次同步会自动创建。
+                </div>
+              </div>
+            </>
+          )}
+
+          {modal.provider === 'webhook' && (
+            <>
+              <div className="field">
+                <label htmlFor="prov-wh-url">请求地址</label>
+                <input
+                  id="prov-wh-url"
+                  className="input"
+                  value={String(modalFields.url ?? '')}
+                  onChange={(event) => setField('url', event.target.value)}
+                  placeholder="https://example.com/ddns"
+                />
+              </div>
+              <div className="field">
+                <label>请求方法</label>
+                <Segmented
+                  value={String(modalFields.method || 'POST')}
+                  options={[
+                    { value: 'GET', label: 'GET' },
+                    { value: 'POST', label: 'POST' },
+                    { value: 'PUT', label: 'PUT' },
+                  ]}
+                  onChange={(value) => setField('method', value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-wh-headers">自定义请求头</label>
+                <textarea
+                  id="prov-wh-headers"
+                  className="textarea"
+                  rows={2}
+                  value={String(modalFields.headers ?? '')}
+                  onChange={(event) => setField('headers', event.target.value)}
+                  placeholder={
+                    providers?.webhook?.headers_configured
+                      ? '已配置，留空不修改；一行一个 Key: Value'
+                      : '一行一个 Key: Value，或直接写 JSON'
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="prov-wh-body">请求体（POST / PUT）</label>
+                <textarea
+                  id="prov-wh-body"
+                  className="textarea"
+                  rows={3}
+                  value={String(modalFields.body ?? '')}
+                  onChange={(event) => setField('body', event.target.value)}
+                  placeholder={DEFAULT_WEBHOOK_BODY}
+                />
+                <div className="hint">
+                  占位符 {'{domain}'}、{'{ip}'}、{'{old_ip}'}、{'{ttl}'}；返回 2xx 视为成功。
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="prov-wh-ttl">TTL（秒）</label>
+                <input
+                  id="prov-wh-ttl"
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={String(modalFields.ttl ?? '')}
+                  onChange={(event) => setField('ttl', event.target.value)}
+                />
+              </div>
+            </>
+          )}
+        </Modal>
       )}
     </>
   )

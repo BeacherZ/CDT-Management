@@ -22,6 +22,7 @@ from . import (
     backup,
     balance,
     billing,
+    cost,
     ddns,
     dns,
     eip,
@@ -179,8 +180,23 @@ SETTING_LABELS = {
     "ddns_records": "DDNS 记录名",
     "ddns_ttl": "TTL",
     "ddns_proxied": "CDN 代理",
+    "ddns_ali_access_key_id": "阿里云 AccessKey ID",
+    "ddns_ali_access_key_secret": "阿里云 AccessKey Secret",
+    "ddns_ali_ttl": "阿里云 DNS TTL",
+    "ddns_dnspod_secret_id": "DNSPod SecretId",
+    "ddns_dnspod_secret_key": "DNSPod SecretKey",
+    "ddns_dnspod_ttl": "DNSPod TTL",
+    "ddns_webhook_url": "DNS Webhook 地址",
+    "ddns_webhook_method": "DNS Webhook 方法",
+    "ddns_webhook_headers": "DNS Webhook 请求头",
+    "ddns_webhook_body": "DNS Webhook 请求体",
+    "ddns_webhook_ttl": "DNS Webhook TTL",
     "billing_enabled": "费用查询",
     "billing_interval": "费用查询间隔",
+    "cost_target_intl": "国际站目标上限",
+    "cost_target_cn": "国内站目标上限",
+    "cost_refresh_time": "费用重新分析时间",
+    "cost_price_days": "费用单价参考天数",
     "notify_tg_enabled": "Telegram 开关",
     "notify_tg_token": "Telegram Token",
     "notify_tg_chat_id": "Telegram Chat",
@@ -229,6 +245,138 @@ def _setting_labels(keys: list[str]) -> str:
     if len(names) > 8:
         return "、".join(names[:8]) + f" 等 {len(names)} 项"
     return "、".join(names)
+
+
+def _merge_provider_draft(cfg: dict[str, str], provider: str, data: dict[str, Any]) -> None:
+    """把某家 DNS 服务商的草稿字段合并进 config（供「测试连接」与统一保存复用）。
+
+    敏感字段（Token / Key / Secret / Headers）留空表示「不修改」，保留已保存值。
+    """
+    prov = ddns.normalize_provider(provider)
+    if not prov or not isinstance(data, dict):
+        return
+
+    def put(key: str, value: Any) -> None:
+        if value is not None:
+            cfg[key] = str(value)
+
+    if prov == "cloudflare":
+        put("ddns_cf_auth_mode", data.get("auth_mode"))
+        put("ddns_cf_email", data.get("email"))
+        put("ddns_zone_id", data.get("zone_id"))
+        put("ddns_ttl", data.get("ttl"))
+        if data.get("proxied") is not None:
+            cfg["ddns_proxied"] = "1" if data["proxied"] else "0"
+        if data.get("token"):
+            cfg["ddns_cf_token"] = str(data["token"])
+        if data.get("key"):
+            cfg["ddns_cf_key"] = str(data["key"])
+    elif prov == "aliyun":
+        put("ddns_ali_access_key_id", data.get("access_key_id"))
+        if data.get("access_key_secret"):
+            cfg["ddns_ali_access_key_secret"] = str(data["access_key_secret"])
+        put("ddns_ali_ttl", data.get("ttl"))
+    elif prov == "dnspod":
+        put("ddns_dnspod_secret_id", data.get("secret_id"))
+        if data.get("secret_key"):
+            cfg["ddns_dnspod_secret_key"] = str(data["secret_key"])
+        put("ddns_dnspod_ttl", data.get("ttl"))
+    elif prov == "webhook":
+        put("ddns_webhook_url", data.get("url"))
+        put("ddns_webhook_method", data.get("method"))
+        if data.get("headers"):
+            cfg["ddns_webhook_headers"] = str(data["headers"])
+        put("ddns_webhook_body", data.get("body"))
+        put("ddns_webhook_ttl", data.get("ttl"))
+
+
+def _ddns_providers_view(config: dict[str, str]) -> dict[str, Any]:
+    """设置接口里给前端的各家 DNS 配置视图：密钥类只回显「是否已配置」。"""
+    return {
+        "cloudflare": {
+            "configured": ddns.provider_configured(config, "cloudflare"),
+            "auth_mode": config.get("ddns_cf_auth_mode") or "token",
+            "token_configured": bool(config.get("ddns_cf_token")),
+            "email": config.get("ddns_cf_email") or "",
+            "key_configured": bool(config.get("ddns_cf_key")),
+            "zone_id": config.get("ddns_zone_id") or "",
+            "ttl": config.get("ddns_cf_ttl") or config.get("ddns_ttl") or "60",
+            "proxied": config.get("ddns_proxied") == "1",
+        },
+        "aliyun": {
+            "configured": ddns.provider_configured(config, "aliyun"),
+            "access_key_id": config.get("ddns_ali_access_key_id") or "",
+            "secret_configured": bool(config.get("ddns_ali_access_key_secret")),
+            "ttl": config.get("ddns_ali_ttl") or "600",
+        },
+        "dnspod": {
+            "configured": ddns.provider_configured(config, "dnspod"),
+            "secret_id": config.get("ddns_dnspod_secret_id") or "",
+            "secret_key_configured": bool(config.get("ddns_dnspod_secret_key")),
+            "ttl": config.get("ddns_dnspod_ttl") or "600",
+        },
+        "webhook": {
+            "configured": ddns.provider_configured(config, "webhook"),
+            "url": config.get("ddns_webhook_url") or "",
+            "method": config.get("ddns_webhook_method") or "POST",
+            "headers_configured": bool(config.get("ddns_webhook_headers")),
+            "body": config.get("ddns_webhook_body") or "",
+            "ttl": config.get("ddns_webhook_ttl") or "600",
+        },
+    }
+
+
+def _ddns_provider_updates(updates: dict[str, str], prov: str, data: dict[str, Any]) -> None:
+    """把某家 DNS 服务商的保存草稿转成 settings 键值，做基本校验。"""
+
+    def put_str(key: str, value: Any) -> None:
+        if value is not None:
+            updates[key] = str(value).strip() if isinstance(value, str) else str(value)
+
+    def put_ttl(key: str, value: Any) -> None:
+        if value is None or str(value).strip() == "":
+            return
+        try:
+            ttl = int(str(value).strip())
+        except ValueError as exc:
+            raise ValueError("TTL 应为整数秒") from exc
+        if not 1 <= ttl <= 86400:
+            raise ValueError("TTL 应在 1–86400 秒之间")
+        updates[key] = str(ttl)
+
+    if prov == "cloudflare":
+        put_str("ddns_cf_auth_mode", data.get("auth_mode"))
+        put_str("ddns_cf_email", data.get("email"))
+        put_str("ddns_zone_id", data.get("zone_id"))
+        put_ttl("ddns_ttl", data.get("ttl"))
+        if data.get("proxied") is not None:
+            updates["ddns_proxied"] = "1" if data["proxied"] else "0"
+        if data.get("token"):
+            updates["ddns_cf_token"] = str(data["token"])
+        if data.get("key"):
+            updates["ddns_cf_key"] = str(data["key"])
+    elif prov == "aliyun":
+        put_str("ddns_ali_access_key_id", data.get("access_key_id"))
+        if data.get("access_key_secret"):
+            updates["ddns_ali_access_key_secret"] = str(data["access_key_secret"])
+        put_ttl("ddns_ali_ttl", data.get("ttl"))
+    elif prov == "dnspod":
+        put_str("ddns_dnspod_secret_id", data.get("secret_id"))
+        if data.get("secret_key"):
+            updates["ddns_dnspod_secret_key"] = str(data["secret_key"])
+        put_ttl("ddns_dnspod_ttl", data.get("ttl"))
+    elif prov == "webhook":
+        put_str("ddns_webhook_url", data.get("url"))
+        method = data.get("method")
+        if method is not None and str(method).strip():
+            text = str(method).strip().upper()
+            if text not in ("GET", "POST", "PUT"):
+                raise ValueError("Webhook 请求方法只能是 GET / POST / PUT")
+            updates["ddns_webhook_method"] = text
+        if data.get("headers"):
+            updates["ddns_webhook_headers"] = str(data["headers"])
+        put_str("ddns_webhook_body", data.get("body"))
+        put_ttl("ddns_webhook_ttl", data.get("ttl"))
 
 
 def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
@@ -281,6 +429,10 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
             cfg["ddns_cf_token"] = str(ddns["cf_token"])
         if ddns.get("cf_key"):
             cfg["ddns_cf_key"] = str(ddns["cf_key"])
+        providers = ddns.get("providers")
+        if isinstance(providers, dict):
+            for name, item in providers.items():
+                _merge_provider_draft(cfg, name, item)
 
     tg = payload.get("telegram") or {}
     if tg:
@@ -707,11 +859,22 @@ def server_summary(
     managed: dict[int, dict[str, Any]] | None = None,
     dns_map: dict[int, list[str]] | None = None,
     eip_states: dict[tuple[str, str], dict[str, Any]] | None = None,
+    projections: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     used = server.get("traffic_used")
     quota_raw = server.get("quota_gb")
     quota = _finite_gb(quota_raw) or 1
     owner = (managed or {}).get(int(server.get("id") or 0))
+    billing_info = billing.summary_of(server)
+    # 费用分析算出的「按当前托管配置预测本月」；抽屉里和本月已出账单放同一个格子
+    proj = (projections or {}).get(int(server.get("id") or 0))
+    if proj and proj.get("projected_month") is not None:
+        billing_info["projected_cost"] = float(proj["projected_month"])
+        billing_info["projected_currency"] = (
+            str(proj.get("currency") or "") or str(billing_info.get("currency") or "CNY")
+        )
+        billing_info["projected_payable"] = proj.get("projected_payable")
+        billing_info["waiver_threshold"] = proj.get("waiver_threshold")
     return {
         "id": server.get("id"),
         "label": server.get("label") or "",
@@ -741,7 +904,7 @@ def server_summary(
         # None 表示闲散机器：没编进任何自动化流程，可以随时手动开关机
         "managed": owner,
         # 本月账单 + 账户余额快照（慢数据，后台定时刷新，读库不出网）
-        "billing": billing.summary_of(server),
+        "billing": billing_info,
         # 绑定的 DNS 域名（可能有多条，用顿号连起来）；空串表示这台机器没占任何记录
         "dns_record": "、".join((dns_map or {}).get(int(server.get("id") or 0), [])),
         # 更换 IP 的最近一条任务：pending 时卡片禁用启停，old_kept 时给出「退回/释放」入口
@@ -1128,6 +1291,11 @@ def register(app: FastAPI) -> None:
         # 卡片上的域名框：本机自己绑的 + 它所在换班组「当班时」的域名
         cards = dns.books_for_cards(now.timestamp(), books)
         eip_states = eip.summaries()
+        try:
+            projections = cost.projections_map()
+        except Exception:  # noqa: BLE001 - 费用模块异常不能拖垮总览
+            log.exception("读取费用预测失败")
+            projections = {}
 
         return {
             "now": now.isoformat(),
@@ -1144,7 +1312,8 @@ def register(app: FastAPI) -> None:
             "brand": settings.BRAND,
             "repo": settings.REPO,
             "servers": [
-                server_summary(s, managed, cards, eip_states) for s in repo.list_servers()
+                server_summary(s, managed, cards, eip_states, projections)
+                for s in repo.list_servers()
             ],
             "keepalives": [
                 {
@@ -1200,7 +1369,17 @@ def register(app: FastAPI) -> None:
         # 与 overview 一致：换班组绑定的域名只挂在「此刻当班」那台的卡片上
         cards = dns.books_for_cards()
         eip_states = eip.summaries()
-        return {"items": [server_summary(s, managed, cards, eip_states) for s in repo.list_servers()]}
+        try:
+            projections = cost.projections_map()
+        except Exception:  # noqa: BLE001
+            log.exception("读取费用预测失败")
+            projections = {}
+        return {
+            "items": [
+                server_summary(s, managed, cards, eip_states, projections)
+                for s in repo.list_servers()
+            ]
+        }
 
     @app.post("/api/v1/servers")
     @_eip_guard
@@ -1539,6 +1718,52 @@ def register(app: FastAPI) -> None:
         repo.delete_keepalive(keepalive_id)
         return {"ok": True}
 
+    # -- 费用分析（模块）-------------------------------------------------
+    @app.get("/api/v1/cost")
+    def cost_overview(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return cost.snapshot()
+
+    @app.post("/api/v1/cost/refresh")
+    def cost_refresh(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        return cost.start_refresh(source="manual")
+
+    @app.get("/api/v1/cost/refresh/status")
+    def cost_refresh_status(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return cost.refresh_status()
+
+    @app.post("/api/v1/cost/recommend")
+    def cost_recommend(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        ids = payload.get("server_ids") or []
+        if not isinstance(ids, list):
+            raise ValueError("server_ids 必须是数组")
+        return cost.recommend(ids)
+
+    @app.post("/api/v1/cost/settings")
+    def cost_settings(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        cost.save_params(payload)
+        return cost.snapshot()
+
+    @app.post("/api/v1/cost/targets")
+    def cost_targets(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        updates = payload.get("targets")
+        if not isinstance(updates, dict):
+            raise ValueError("targets 必须是账号到目标上限的映射")
+        cost.save_targets(updates)
+        return cost.snapshot()
+
+    @app.post("/api/v1/cost/instance-targets")
+    def cost_instance_targets(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        updates = payload.get("targets")
+        if not isinstance(updates, dict):
+            raise ValueError("targets 必须是实例到目标上限的映射")
+        cost.save_instance_targets(updates)
+        return cost.snapshot()
+
     # -- 换班组 ---------------------------------------------------------
     @app.get("/api/v1/groups")
     def groups(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1670,11 +1895,40 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/dns/records")
     def add_dns_record(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
-        name = dns.add_record(str(payload.get("record") or ""), repo.get_settings())
+        name = dns.add_record(
+            str(payload.get("record") or ""), repo.get_settings(), provider=payload.get("provider"),
+        )
         repo.add_event(
             "dns", messages.ev("DNS 记录已添加", messages.obj_server(name)), f"已添加 / {name}"
         )
         return {"record": name}
+
+    @app.post("/api/v1/dns/records/{record}/provider")
+    def set_dns_provider(request: Request, record: str, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        """切换某条记录使用的 DNS 服务商。"""
+        require_csrf(request)
+        if repo.get_dns_record(record) is None:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        dns.set_provider(record, str(payload.get("provider") or ""))
+        config = repo.get_settings()
+        row = repo.get_dns_record(record)
+        return {"ok": True, "record": record, "provider": dns.provider_of(row, config)}
+
+    @app.post("/api/v1/dns/providers/{provider}/test")
+    def test_dns_provider(request: Request, provider: str, payload: dict[str, Any] | None = None, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        """服务商密钥配置弹窗里的单家连通性测试：只测这一家，不要求已有记录。"""
+        require_csrf(request)
+        prov = ddns.normalize_provider(provider)
+        if not prov:
+            raise ValueError("不支持的服务商")
+        fields = (payload or {}).get("fields") if isinstance(payload, dict) else None
+        config = _config_from_draft({"ddns": {"providers": {prov: fields or {}}}})
+        result = ddns.test(config, provider=prov, names=[])
+        return {
+            "ok": result.status.startswith("✅"),
+            "status": result.status,
+            "detail": notify.safe_error(result.detail, config),
+        }
 
     @app.delete("/api/v1/dns/records/{record}")
     def remove_dns_record(request: Request, record: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1682,12 +1936,13 @@ def register(app: FastAPI) -> None:
         row = repo.get_dns_record(record)
         if row is None:
             raise HTTPException(status_code=404, detail="记录不存在")
-        dns.remove_record(record, repo.get_settings())
-        repo.add_event(
-            "dns", messages.ev("DNS 记录已删除", messages.obj_server(record)),
-            f"已删除 / {record}（绑定已一并解除）" if row.get("target_kind") else f"已删除 / {record}",
-        )
-        return {"ok": True}
+        removed = dns.remove_record(record, repo.get_settings())
+        note = str((removed or {}).get("note") or "")
+        detail = f"已删除 / {record}" + (f"（{note}）" if note else "")
+        if row.get("target_kind"):
+            detail += "；绑定已一并解除"
+        repo.add_event("dns", messages.ev("DNS 记录已删除", messages.obj_server(record)), detail)
+        return {"ok": True, "note": note}
 
     @app.post("/api/v1/dns/records/{record}/bind")
     def bind_dns(request: Request, record: str, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1708,7 +1963,7 @@ def register(app: FastAPI) -> None:
         _check_eip_dns(repo.get_dns_record(record))
         config = repo.get_settings()
         if config.get("ddns_enabled") != "1":
-            raise HTTPException(status_code=400, detail="DDNS 未启用，请先在设置里打开")
+            raise HTTPException(status_code=400, detail="DDNS 未启用，请先在解析页打开")
         result = dns.sync_record(record, config, force=True)
         return {"record": record, "status": result.status, "detail": result.detail, "ip": result.ip}
 
@@ -1717,7 +1972,7 @@ def register(app: FastAPI) -> None:
         require_csrf(request)
         config = repo.get_settings()
         if config.get("ddns_enabled") != "1":
-            raise HTTPException(status_code=400, detail="DDNS 未启用，请先在设置里打开")
+            raise HTTPException(status_code=400, detail="DDNS 未启用，请先在解析页打开")
         return {"items": dns.reconcile(config, force=True)}
 
     # -- 设置 -----------------------------------------------------------
@@ -1760,6 +2015,7 @@ def register(app: FastAPI) -> None:
             "ddns": {
                 "enabled": config.get("ddns_enabled") == "1",
                 "provider": config.get("ddns_provider") or "cloudflare",
+                "providers": _ddns_providers_view(config),
                 "cf_auth_mode": config.get("ddns_cf_auth_mode") or "token",
                 "cf_token_configured": bool(config.get("ddns_cf_token")),
                 "cf_email": config.get("ddns_cf_email") or "",
@@ -1901,7 +2157,8 @@ def register(app: FastAPI) -> None:
 
         ddns_payload = payload.get("ddns") or {}
         if ddns_payload:
-            put_bool("ddns_enabled", ddns_payload.get("enabled"))
+            if ddns_payload.get("enabled") is not None:
+                put_bool("ddns_enabled", ddns_payload.get("enabled"))
             put_str("ddns_provider", ddns_payload.get("provider"))
             put_str("ddns_cf_auth_mode", ddns_payload.get("cf_auth_mode"))
             put_str("ddns_cf_email", ddns_payload.get("cf_email"))
@@ -1935,6 +2192,21 @@ def register(app: FastAPI) -> None:
                 updates["ddns_cf_token"] = str(ddns_payload["cf_token"])
             if ddns_payload.get("cf_key"):
                 updates["ddns_cf_key"] = str(ddns_payload["cf_key"])
+
+            providers_payload = ddns_payload.get("providers")
+            if isinstance(providers_payload, dict):
+                for prov_name, prov_data in providers_payload.items():
+                    prov = ddns.normalize_provider(prov_name)
+                    if not prov or not isinstance(prov_data, dict):
+                        continue
+                    _ddns_provider_updates(updates, prov, prov_data)
+                # 首次保存任意一家有效密钥时自动开启总开关：只在「此前一家都没配过」
+                # 时触发；用户手动关过后再配别家不强行打开。
+                if ddns_payload.get("enabled") is None:
+                    before = repo.get_settings()
+                    after = {**before, **updates}
+                    if not ddns.configured_providers(before) and ddns.configured_providers(after):
+                        updates["ddns_enabled"] = "1"
 
         tg = payload.get("telegram") or {}
         if tg:

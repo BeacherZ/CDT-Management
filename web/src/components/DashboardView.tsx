@@ -16,6 +16,7 @@ import {
   ShieldAlert,
   UserMinus,
   UserPlus,
+  Wallet,
   XCircle,
   Zap,
 } from 'lucide-react'
@@ -59,6 +60,8 @@ const EVENT_ICON: Record<string, typeof Info> = {
   keepalive_resume: Cloud,
   keepalive_quiet: Cloud,
   keepalive_rest_error: AlertTriangle,
+  // 费用分析：手动「重新分析」与每日定时重新分析的事件留痕
+  cost: Wallet,
   // 巡检 / 费用这类「读不到数据但系统还在跑」的事件拿 warning 当形状，颜色看 level。
   // 以前没有这条映射，会落到 Info 的圆圈图标，和 kind=error 的旧事件长得不一样。
   warning: AlertTriangle,
@@ -92,8 +95,8 @@ export default function DashboardView({
     <>
       <div className="page-head">
         <div>
-          <h1>运行总览</h1>
-          <p>
+          <h1>总览</h1>
+          <p className="page-time">
             当前 {overview.timezone} · {overview.now_label}
           </p>
         </div>

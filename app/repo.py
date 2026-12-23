@@ -20,6 +20,9 @@ SENSITIVE_SETTINGS = {
     "totp_recovery_codes",
     "ddns_cf_token",
     "ddns_cf_key",
+    "ddns_ali_access_key_secret",
+    "ddns_dnspod_secret_key",
+    "ddns_webhook_headers",
     "notify_tg_token",
     "notify_mail_password",
     "notify_wh_headers",
@@ -884,13 +887,58 @@ def get_dns_record(record: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def ensure_dns_record(record: str) -> None:
-    """登记一条记录名。已存在时什么都不改，绑定与状态都保留。"""
+def ensure_dns_record(record: str, provider: str | None = None, source: str = "manual") -> None:
+    """登记一条记录名。已存在时什么都不改，绑定、状态与 provider 都保留。
+
+    provider 只在插入新行时生效（None / 空串 = 沿用默认服务商）；已有记录切换
+    服务商必须走 set_dns_provider()，别在同步登记时被悄悄改写。
+    source：manual = 面板里添加的记录；legacy = 旧配置带进来的记录（列表不显示）。
+    """
     now = int(time.time())
     db.execute(
-        "INSERT INTO dns_records(record, updated_at) VALUES(?, ?) "
-        "ON CONFLICT(record) DO NOTHING",
-        (record, now),
+        "INSERT INTO dns_records(record, provider, source, created_at, updated_at) "
+        "VALUES(?, ?, ?, ?, ?) "
+        "ON CONFLICT(record) DO UPDATE SET created_at = "
+        "CASE WHEN created_at = 0 THEN excluded.created_at ELSE created_at END, "
+        "source = CASE WHEN excluded.source='manual' AND dns_records.source='legacy' "
+        "THEN 'manual' ELSE dns_records.source END",
+        (record, provider or "", source or "manual", now, now),
+    )
+
+
+def set_dns_cloud(
+    record: str,
+    *,
+    zone_id: str | None = None,
+    record_id: str | None = None,
+    source: str | None = None,
+    detail: str | None = None,
+) -> None:
+    """账本回填：云端 Zone / 记录 ID、来源（手动添加/面板自动新建/云端已有）、结果说明。"""
+    sets: list[str] = []
+    params: list[Any] = []
+    if zone_id is not None:
+        sets.append("zone_id=?")
+        params.append(zone_id)
+    if record_id is not None:
+        sets.append("cloud_record_id=?")
+        params.append(record_id)
+    if source is not None:
+        sets.append("source=?")
+        params.append(source)
+    if detail is not None:
+        sets.append("last_detail=?")
+        params.append(detail)
+    if not sets:
+        return
+    params.append(record)
+    db.execute(f"UPDATE dns_records SET {', '.join(sets)} WHERE record=?", tuple(params))
+
+
+def set_dns_provider(record: str, provider: str) -> None:
+    db.execute(
+        "UPDATE dns_records SET provider=?, updated_at=? WHERE record=?",
+        (provider or "", int(time.time()), record),
     )
 
 

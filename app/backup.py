@@ -6,11 +6,14 @@
 - 恢复时自动用目标机器自己的 master.key 重新加密所有敏感字段（AK/SK、DNS Token、通知密钥）；
 - 刻意不覆盖目标机器的管理员登录凭据与 2FA 配置，防止迁移到新环境后把自己锁在门外；
 - 运行态瞬时表（shift_runs / balance_state / flags / eip_replacements / events）恢复时清空，
-  避免带入旧宿主机残留锁，下一轮巡检自动对齐真实状态。
+  避免带入旧宿主机残留锁，下一轮巡检自动对齐真实状态；
+- 费用分析缓存（bill_daily / cost_days / cost_accounts）只带近 35 天，恢复时整体替换；
+  DNS 记录账本连同云端 ID 与来源一并备份，恢复后删除/展示行为与备份前一致。
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import time
 from typing import Any
@@ -149,11 +152,69 @@ def _collect_payload() -> dict[str, Any]:
     dns_records = [
         {
             "record": str(r["record"] or ""),
+            "provider": str(r["provider"] or ""),
             "target_kind": str(r["target_kind"] or ""),
             "target_id": int(r["target_id"] or 0),
             "sort_order": int(r["sort_order"] or 0),
+            "zone_id": str(r["zone_id"] or ""),
+            "cloud_record_id": str(r["cloud_record_id"] or ""),
+            "source": str(r["source"] or "manual"),
+            "created_at": int(r["created_at"] or 0),
+            "last_ip": str(r["last_ip"] or ""),
+            "last_status": str(r["last_status"] or ""),
+            "last_at": int(r["last_at"] or 0),
+            "last_detail": str(r["last_detail"] or ""),
         }
         for r in db.query("SELECT * FROM dns_records ORDER BY sort_order ASC, record ASC")
+    ]
+
+    # 费用分析缓存：近 35 天账单（覆盖 30 天单价窗口 + 当月账期），恢复后无需等重新分析
+    bill_cutoff = (dt.date.today() - dt.timedelta(days=35)).isoformat()
+    bill_daily = [
+        {
+            "account_key": str(r["account_key"] or ""),
+            "billing_date": str(r["billing_date"] or ""),
+            "instance_id": str(r["instance_id"] or ""),
+            "billing_item": str(r["billing_item"] or ""),
+            "item_name": str(r["item_name"] or ""),
+            "service_seconds": float(r["service_seconds"] or 0),
+            "usage": float(r["usage"] or 0),
+            "usage_unit": str(r["usage_unit"] or ""),
+            "pretax_amount": float(r["pretax_amount"] or 0),
+            "pretax_gross_amount": float(r["pretax_gross_amount"] or 0),
+            "currency": str(r["currency"] or ""),
+            "subscription_type": str(r["subscription_type"] or ""),
+            "fetched_at": int(r["fetched_at"] or 0),
+        }
+        for r in db.query(
+            "SELECT * FROM bill_daily WHERE billing_date >= ? "
+            "ORDER BY account_key ASC, billing_date ASC, instance_id ASC, billing_item ASC, item_name ASC",
+            (bill_cutoff,),
+        )
+    ]
+    cost_days = [
+        {
+            "account_key": str(r["account_key"] or ""),
+            "day": str(r["day"] or ""),
+            "fetched_at": int(r["fetched_at"] or 0),
+        }
+        for r in db.query(
+            "SELECT * FROM cost_days WHERE day >= ? ORDER BY account_key ASC, day ASC",
+            (bill_cutoff,),
+        )
+    ]
+    cost_accounts = [
+        {
+            "account_key": str(r["account_key"] or ""),
+            "site": str(r["site"] or ""),
+            "currency": str(r["currency"] or ""),
+            "fetched_at": int(r["fetched_at"] or 0),
+            "last_day": str(r["last_day"] or ""),
+            "error": str(r["error"] or ""),
+            "error_at": int(r["error_at"] or 0),
+            "owner_id": str(r["owner_id"] or ""),
+        }
+        for r in db.query("SELECT * FROM cost_accounts ORDER BY account_key ASC")
     ]
 
     cutoff_30d = int(time.time()) - 30 * 86400
@@ -173,7 +234,7 @@ def _collect_payload() -> dict[str, Any]:
     ]
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "app_version": settings.VERSION,
         "exported_at": int(time.time()),
         "settings": export_settings,
@@ -185,6 +246,9 @@ def _collect_payload() -> dict[str, Any]:
         "balance_members": balance_members,
         "dns_records": dns_records,
         "traffic_samples": traffic_samples,
+        "bill_daily": bill_daily,
+        "cost_days": cost_days,
+        "cost_accounts": cost_accounts,
     }
 
 
@@ -198,6 +262,9 @@ def _summarize(payload: dict[str, Any], envelope: dict[str, Any]) -> dict[str, A
             "shift_groups": len(payload.get("shift_groups") or []),
             "balance_groups": len(payload.get("balance_groups") or []),
             "dns_records": len(payload.get("dns_records") or []),
+            "bill_daily": len(payload.get("bill_daily") or []),
+            "cost_days": len(payload.get("cost_days") or []),
+            "cost_accounts": len(payload.get("cost_accounts") or []),
             "settings": len(payload.get("settings") or {}),
         },
     }
@@ -242,6 +309,11 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
     balance_members = payload.get("balance_members") or []
     dns_records = payload.get("dns_records") or []
     traffic_samples = payload.get("traffic_samples") or []
+    # 旧版备份没有费用缓存：保留目标机现有缓存，不替换
+    has_cost_cache = any(k in payload for k in ("bill_daily", "cost_days", "cost_accounts"))
+    bill_daily = payload.get("bill_daily") or []
+    cost_days = payload.get("cost_days") or []
+    cost_accounts = payload.get("cost_accounts") or []
     in_settings = payload.get("settings") or {}
     if not isinstance(in_settings, dict):
         raise ValueError("备份中的设置项格式异常")
@@ -266,6 +338,9 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             "traffic_samples",
         ):
             conn.execute(f"DELETE FROM {table}")
+        if has_cost_cache:
+            for table in ("bill_daily", "cost_days", "cost_accounts"):
+                conn.execute(f"DELETE FROM {table}")
 
         # 恢复 settings（跳过管理员凭据与 2FA，保护当前登录会话）
         for key, raw_val in in_settings.items():
@@ -416,14 +491,24 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                 continue
             conn.execute(
                 "INSERT INTO dns_records("
-                "  record, target_kind, target_id, last_ip, last_status, last_at, updated_at, sort_order"
-                ") VALUES (?, ?, ?, '', '', 0, ?, ?)",
+                "  record, provider, target_kind, target_id, last_ip, last_status, last_at, "
+                "  updated_at, sort_order, zone_id, cloud_record_id, source, created_at, last_detail"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     rec,
+                    str(item.get("provider") or ""),
                     str(item.get("target_kind") or ""),
                     int(item.get("target_id") or 0),
+                    str(item.get("last_ip") or ""),
+                    str(item.get("last_status") or ""),
+                    int(item.get("last_at") or 0),
                     now,
                     int(item.get("sort_order") or 0),
+                    str(item.get("zone_id") or ""),
+                    str(item.get("cloud_record_id") or ""),
+                    str(item.get("source") or "manual"),
+                    int(item.get("created_at") or 0),
+                    str(item.get("last_detail") or ""),
                 ),
             )
 
@@ -437,6 +522,57 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     float(item.get("used") or 0),
                     str(item.get("status") or ""),
                     str(item.get("source") or "api"),
+                ),
+            )
+
+        for item in bill_daily:
+            conn.execute(
+                "INSERT OR REPLACE INTO bill_daily("
+                "  account_key, billing_date, instance_id, billing_item, item_name, "
+                "  service_seconds, usage, usage_unit, pretax_amount, pretax_gross_amount, "
+                "  currency, subscription_type, fetched_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(item.get("account_key") or ""),
+                    str(item.get("billing_date") or ""),
+                    str(item.get("instance_id") or ""),
+                    str(item.get("billing_item") or ""),
+                    str(item.get("item_name") or ""),
+                    float(item.get("service_seconds") or 0),
+                    float(item.get("usage") or 0),
+                    str(item.get("usage_unit") or ""),
+                    float(item.get("pretax_amount") or 0),
+                    float(item.get("pretax_gross_amount") or 0),
+                    str(item.get("currency") or ""),
+                    str(item.get("subscription_type") or ""),
+                    int(item.get("fetched_at") or 0),
+                ),
+            )
+
+        for item in cost_days:
+            conn.execute(
+                "INSERT OR REPLACE INTO cost_days(account_key, day, fetched_at) VALUES (?, ?, ?)",
+                (
+                    str(item.get("account_key") or ""),
+                    str(item.get("day") or ""),
+                    int(item.get("fetched_at") or 0),
+                ),
+            )
+
+        for item in cost_accounts:
+            conn.execute(
+                "INSERT OR REPLACE INTO cost_accounts("
+                "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(item.get("account_key") or ""),
+                    str(item.get("site") or ""),
+                    str(item.get("currency") or ""),
+                    int(item.get("fetched_at") or 0),
+                    str(item.get("last_day") or ""),
+                    str(item.get("error") or ""),
+                    int(item.get("error_at") or 0),
+                    str(item.get("owner_id") or ""),
                 ),
             )
 

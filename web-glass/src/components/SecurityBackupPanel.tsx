@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { post } from '../api'
 import type { Settings } from '../types'
-import { Badge, Switch } from './ui'
+import { Badge } from './ui'
 
 type BackupSummary = {
   app_version: string
@@ -31,8 +31,6 @@ type BackupSummary = {
 type Props = {
   section: 'security' | 'backup'
   settings: Settings
-  notifyOnLogin: boolean
-  onToggleNotifyLogin: (next: boolean) => void
   onChanged: () => Promise<void> | void
   onNotify: (text: string, tone?: 'ok' | 'err' | 'info') => void
 }
@@ -47,11 +45,10 @@ function fmtTs(ts: number): string {
 export default function SecurityBackupPanel({
   section,
   settings,
-  notifyOnLogin,
-  onToggleNotifyLogin,
   onChanged,
   onNotify,
 }: Props) {
+  // ---- 2FA 状态 ----
   const [setupData, setSetupData] = useState<{ secret: string; uri: string } | null>(null)
   const [qrUrl, setQrUrl] = useState('')
   const [enablePwd, setEnablePwd] = useState('')
@@ -63,6 +60,7 @@ export default function SecurityBackupPanel({
   const [totpBusy, setTotpBusy] = useState(false)
   const [copiedKey, setCopiedKey] = useState('')
 
+  // ---- 加密备份 / 恢复状态 ----
   const [exportPass, setExportPass] = useState('')
   const [exportPass2, setExportPass2] = useState('')
   const [exportBusy, setExportBusy] = useState(false)
@@ -254,6 +252,7 @@ export default function SecurityBackupPanel({
     <div className="sb-stack">
       {section === 'security' && (
         <>
+          {/* 二步验证（TOTP 2FA） */}
           <div className="section-head">
         <h2>
           <ShieldCheck size={14} /> 登录安全与二步验证（2FA）
@@ -262,13 +261,6 @@ export default function SecurityBackupPanel({
           {totpEnabled ? '2FA 已开启' : '2FA 未开启'}
         </Badge>
       </div>
-
-      <Switch
-        label="异常登录通知"
-        hint="新 IP 登录、连续输错 3 次密码或使用恢复码登录时，通过已启用的通知渠道推送提醒"
-        checked={notifyOnLogin}
-        onChange={onToggleNotifyLogin}
-      />
 
       <div className="sb-box">
         <div className="sb-row">
@@ -429,6 +421,7 @@ export default function SecurityBackupPanel({
         )}
       </div>
 
+      {/* 加密备份与恢复 */}
         </>
       )}
 

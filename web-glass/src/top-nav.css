@@ -461,7 +461,11 @@ body {
   min-width: 172px;
   padding: 6px;
   border-radius: 16px;
-  background: color-mix(in srgb, #ffffff 82%, var(--sky-fill) 18%);
+  /* 0.90：菜单浮在总览统计卡（白）或页面底（蓝灰）上，78% 时模块菜单透出白卡明显更白；
+     抬到 90% 后两者观感一致，仍保留 blur 玻璃感 */
+  background: color-mix(in srgb, var(--panel-solid) 90%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-pop);
   display: flex;
@@ -480,7 +484,7 @@ body {
 }
 
 :root[data-theme='dark'] .ab-auto-menu {
-  background: #17202c;
+  background: rgba(23, 32, 44, 0.90);
 }
 
 /* 透明桥接区：防止鼠标从按钮滑入菜单时意外断连 */
@@ -537,6 +541,9 @@ body {
 
 .ab-auto-icon {
   flex-shrink: 0;
+  /* 和设置页子菜单（.settings-nav button svg）同一档主题蓝；模块三项没有独立 tone 规则，
+     默认就继承这个蓝，托管三项由下面的 tone-* 覆盖自己的色 */
+  color: var(--blue-line);
 }
 
 .ab-auto-option.tone-keepalive .ab-auto-icon {
@@ -881,17 +888,18 @@ body {
   }
 }
 
-/* DNS 解析：带列标题的 7 列对齐列表（覆盖原版卡片堆叠） */
+/* DNS 解析：带列标题的 7 列对齐列表（覆盖原版卡片堆叠）
+   列：域名 | 服务商 | 状态 | 绑定目标 | 解析 IP | 最近同步 | 操作 */
 .dns-list.dns-table-list {
   display: flex;
   flex-direction: column;
   gap: 0;
   background: var(--panel);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-1);
+  box-shadow: var(--shadow-2), inset 0 1px 0 var(--glass-hilite);
   overflow: visible;
 }
 
@@ -899,15 +907,15 @@ body {
 .dns-table-list .dns-row {
   display: grid;
   grid-template-columns:
-    minmax(170px, 0.9fr)
-    92px
-    172px
-    minmax(240px, 1.65fr)
-    minmax(150px, 0.9fr)
-    80px
-    68px;
+    minmax(0, 1.32fr)
+    minmax(0, 1fr)
+    minmax(0, 0.82fr)
+    minmax(0, 1.24fr)
+    minmax(0, 0.95fr)
+    minmax(0, 0.95fr)
+    64px;
   align-items: center;
-  gap: 10px 18px;
+  gap: 10px 14px;
   padding: 0 18px;
 }
 
@@ -919,7 +927,7 @@ body {
   color: var(--muted-soft);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  background: var(--panel-soft);
+  background: color-mix(in srgb, var(--panel-soft) 52%, transparent);
   border-bottom: 1px solid var(--line);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
@@ -942,6 +950,7 @@ body {
 
 .dns-table-list .dns-row:hover {
   background: var(--panel-inset);
+  border-bottom-color: var(--line);
 }
 
 .dns-table-list .dns-col-domain {
@@ -962,6 +971,11 @@ body {
   white-space: nowrap;
 }
 
+.dns-table-list .dns-col-provider,
+.dns-table-list .dns-col-status {
+  min-width: 0;
+}
+
 .dns-table-list .dns-col-status {
   display: flex;
   align-items: center;
@@ -971,25 +985,6 @@ body {
   margin: 0;
   padding: 0;
   min-width: 0;
-}
-
-.dns-table-list .dns-col-target {
-  min-width: 0;
-}
-
-.dns-table-list .dns-target {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  font-size: 13px;
-  color: var(--ink-soft);
-}
-
-.dns-table-list .dns-target-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .dns-table-list .dns-ip {
@@ -1018,11 +1013,11 @@ body {
 
 .dns-table-list .dns-time {
   grid-column: auto;
-  justify-self: end;
+  justify-self: start;
   font-family: var(--mono);
   font-size: 12px;
   color: var(--muted-soft);
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -1039,7 +1034,17 @@ body {
   grid-column: 1 / -1;
 }
 
-@media (max-width: 1080px) {
+/* 1261–1365px 是 7 列布局最窄的区间：收紧内边距与列间距，把宽度让给绑定目标 / 域名 */
+@media (min-width: 1261px) and (max-width: 1365px) {
+  .dns-table-list .dns-list-head,
+  .dns-table-list .dns-row {
+    padding-left: 12px;
+    padding-right: 12px;
+    column-gap: 10px;
+  }
+}
+
+@media (max-width: 1260px) {
   .dns-table-list .dns-list-head {
     display: none;
   }
@@ -1048,44 +1053,55 @@ body {
     padding: 12px 14px;
     gap: 8px 10px;
   }
+  /* 第 1 行：域名 + 紧挨着的服务商小胶囊 + 状态 */
   .dns-table-list .dns-col-domain {
-    grid-column: 1 / 3;
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .dns-table-list .dns-col-provider {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    max-width: 132px;
+  }
+  /* 窄屏下服务商菜单贴右展开，避免顶出卡片右边缘 */
+  .dns-table-list .provider-menu {
+    left: auto;
+    right: 0;
   }
   .dns-table-list .dns-col-status {
     grid-column: 3;
+    grid-row: 1;
     justify-self: end;
   }
-  .dns-table-list .dns-bind,
-  .dns-table-list .dns-col-target {
+  /* 第 2 行：绑定目标下拉独占整行 */
+  .dns-table-list .dns-bind {
     grid-column: 1 / -1;
+    grid-row: 2;
   }
+  /* 第 3 行：解析 IP（允许折行） + 最近同步 + 操作 */
   .dns-table-list .dns-ip {
     grid-column: 1;
+    grid-row: 3;
     min-width: 0;
     flex-wrap: wrap;
     white-space: normal;
   }
-  .dns-table-list .dns-ip code {
-    font-size: 12px;
-    padding: 1px 6px;
-  }
-  .dns-table-list .dns-row:has(.dns-ip .want) .dns-ip {
-    grid-column: 1 / -1;
-  }
-  .dns-table-list .dns-row:has(.dns-ip .want) .dns-time {
-    grid-column: 1 / 3;
-    justify-self: start;
-    text-align: left;
-  }
   .dns-table-list .dns-time {
     grid-column: 2;
+    grid-row: 3;
     justify-self: end;
     text-align: right;
     font-size: 12px;
   }
   .dns-table-list .dns-row-actions {
     grid-column: 3;
+    grid-row: 3;
     justify-self: end;
+  }
+  .dns-table-list .dns-ip code {
+    font-size: 12px;
+    padding: 1px 6px;
   }
 }
 
@@ -1211,6 +1227,23 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.nd-kv-cost {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  white-space: normal;
+  overflow: visible;
+}
+
+.nd-kv-pred {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 
 .nd-section .nd-kv-val,
 .nd-section .nd-kv-copy {

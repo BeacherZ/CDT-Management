@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { HeartPulse, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
-import type { Keepalive, Server } from '../types'
-import { Modal, Segmented, Switch } from './ui'
+import type { CostRecommendation, Keepalive, Server } from '../types'
+import { Modal, Segmented, Switch, money } from './ui'
 import TimeField from './TimeField'
 
 type Props = {
@@ -51,6 +51,72 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved }: Prop
 
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  // 费用建议：用于运行窗口超额红字警告（国际站默认 0.5 免单线；国内站配了全局目标上限同样警告）
+  const serverId = item?.server_id ?? server?.id ?? 0
+  const [advice, setAdvice] = useState<CostRecommendation | null>(null)
+  useEffect(() => {
+    if (!serverId) return
+    let cancelled = false
+    post<CostRecommendation>('/api/v1/cost/recommend', { server_ids: [serverId] })
+      .then((result) => {
+        if (!cancelled) setAdvice(result)
+      })
+      .catch(() => {
+        if (!cancelled) setAdvice(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [serverId])
+
+  /** 当前填的运行窗口：每天多少小时（不限 / 起止相同 = 全天 24h） */
+  const dailyHours = (() => {
+    if (timeMode !== 'custom') return 24
+    if (!startTime || !endTime) return 0
+    const parse = (text: string) => {
+      const [h, m] = text.split(':').map(Number)
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1
+    }
+    const start = parse(startTime)
+    const end = parse(endTime)
+    if (start < 0 || end < 0 || start === end) return 24
+    const span = end > start ? end - start : 1440 - start + end
+    return span / 60
+  })()
+
+  // 当前窗口整月约运行多少小时，和费用建议的整月上限对比
+  const costWarning = (() => {
+    if (!advice || dailyHours <= 0) return ''
+    const monthDays = advice.month_days
+    let runDays = monthDays
+    if (dayMode === 'custom') {
+      const from = Number(startDay)
+      const to = Number(endDay)
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || from > 31 || to < 1 || to > 31 || to < from) {
+        return ''
+      }
+      runDays = Math.max(0, Math.min(to, monthDays) - Math.min(from, monthDays) + 1)
+    }
+    if (runDays <= 0) return ''
+    for (const acct of advice.accounts) {
+      const member = acct.members.find((item) => item.server_id === serverId)
+      if (!member || member.recommended_hours === null || member.target_line === null) continue
+      const allowedHours = member.recommended_hours * monthDays
+      const totalHours = runDays * dailyHours
+      if (totalHours > allowedHours + 0.5) {
+        const lineText =
+          member.target_source === 'instance'
+            ? `实例目标上限 ${money(member.target_line, acct.currency)}/月`
+            : `目标上限 ${money(member.target_line, acct.currency)}/月`
+        return (
+          `当前运行窗口每月约 ${Math.round(totalHours)} 小时（每天 ${dailyHours}h × ${runDays} 天），` +
+          `超过费用建议 ≤ ${Math.round(allowedHours)} 小时/月（约每天 ${member.recommended_hours}h，${lineText}）`
+        )
+      }
+    }
+    return ''
+  })()
 
   async function save() {
     setError('')
@@ -119,8 +185,8 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved }: Prop
       onClose={onClose}
       footer={
         <>
-          <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-            窗口外自动停机、窗口内自动拉起，两端都不推通知，只在事件里留痕
+          <span style={{ fontSize: 12, color: costWarning ? 'var(--amber)' : 'var(--muted)' }}>
+            {costWarning || '窗口外自动停机、窗口内自动拉起，两端都不推通知，只在事件里留痕'}
           </span>
           <span className="spacer" />
           <button className="btn" onClick={onClose}>

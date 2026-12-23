@@ -41,8 +41,7 @@ export default function ProbeCard({
   server: Server
   onChanged?: () => void
 }) {
-  // 默认展开跟随「是否已启用」：已启用（含待上报 / 上报超时）展开，未启用收起。
-  // 用户点过之后以点击为准，status 变化不再把它翻回去。
+  // 默认始终收起（即使探针已启用），需要时手动点开；点过之后以点击为准。
   const [openPref, setOpenPref] = useState<boolean | null>(null)
   // 生成/停用之后列表还没重新拉回来，先用本地标记把状态翻过去，
   // 否则按钮点完界面毫无反应，用户会以为没生效。
@@ -63,7 +62,7 @@ export default function ProbeCard({
   const remoteState = probe?.state ?? 'disabled'
   const state = enabled && remoteState === 'disabled' ? 'pending' : remoteState
   const netMode: NetMode = localMode ?? probe?.net_mode ?? 'eip'
-  const expanded = openPref ?? enabled
+  const expanded = openPref ?? false
 
   useEffect(() => {
     if (!expanded || !enabled) return

@@ -168,7 +168,20 @@ CREATE TABLE IF NOT EXISTS dns_records (
     last_at     INTEGER NOT NULL DEFAULT 0,
     updated_at  INTEGER NOT NULL DEFAULT 0,
     -- 手动排序：0 表示没拖过，按登记顺序排在后面；拖动后从 1 开始递增
-    sort_order  INTEGER NOT NULL DEFAULT 0
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    -- 这条记录用哪家 DNS 服务商（cloudflare / aliyun / dnspod / webhook）；
+    -- 空串表示沿用默认服务商 ddns_provider（老库升级后全为空，行为不变）
+    provider    TEXT    NOT NULL DEFAULT '',
+    -- 以下为「面板经手的记录账本」字段：所有经本面板添加的记录都留在表里，
+    -- 只有面板里手动删除时才移除（同时删除云端 A 记录）。
+    -- 云上所在 Zone / 记录 ID（同步成功后回填，删云端记录时用）
+    zone_id         TEXT    NOT NULL DEFAULT '',
+    cloud_record_id TEXT    NOT NULL DEFAULT '',
+    -- manual 手动添加 / auto 面板自动新建 / existing 云端已有
+    source          TEXT    NOT NULL DEFAULT 'manual',
+    created_at      INTEGER NOT NULL DEFAULT 0,
+    -- 最近一次同步的结果说明（失败原因等，界面悬停展示）
+    last_detail     TEXT    NOT NULL DEFAULT ''
 );
 -- 一个目标可以挂多条记录（一台机器挂 www、api 多个域名），所以这里只是查询索引，
 -- 不能带 UNIQUE。老库里那个 idx_dns_target 是唯一索引，由 _migrate() 删掉。
@@ -305,6 +318,47 @@ CREATE TABLE IF NOT EXISTS traffic_samples (
     source     TEXT    NOT NULL DEFAULT 'api'
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON traffic_samples(server_id, ts DESC);
+
+-- 费用分析：BSS 日账单明细缓存（账号级，按 日期 + 实例 + 计费项 聚合）。
+-- 已剔除 Item=WipeZero 的抹零行；pretax_amount 是折后应付、pretax_gross_amount 是目录价。
+CREATE TABLE IF NOT EXISTS bill_daily (
+    account_key         TEXT NOT NULL,
+    billing_date        TEXT NOT NULL,
+    instance_id         TEXT NOT NULL DEFAULT '',
+    billing_item        TEXT NOT NULL DEFAULT '',
+    item_name           TEXT NOT NULL DEFAULT '',
+    service_seconds     REAL NOT NULL DEFAULT 0,
+    usage               REAL NOT NULL DEFAULT 0,
+    usage_unit          TEXT NOT NULL DEFAULT '',
+    pretax_amount       REAL NOT NULL DEFAULT 0,
+    pretax_gross_amount REAL NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT '',
+    subscription_type   TEXT NOT NULL DEFAULT '',
+    fetched_at          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, billing_date, instance_id, billing_item, item_name)
+);
+CREATE INDEX IF NOT EXISTS idx_bill_daily_instance
+    ON bill_daily(account_key, instance_id, billing_date);
+
+-- 某账号某天已经拉过日账单（即使当天无消费也记一笔，避免重复打接口）。
+CREATE TABLE IF NOT EXISTS cost_days (
+    account_key TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    fetched_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, day)
+);
+
+-- 每个账号的费用分析刷新状态：站点/币种探测结果、最近一次拉取与错误。
+CREATE TABLE IF NOT EXISTS cost_accounts (
+    account_key TEXT PRIMARY KEY,
+    site        TEXT NOT NULL DEFAULT '',
+    currency    TEXT NOT NULL DEFAULT '',
+    fetched_at  INTEGER NOT NULL DEFAULT 0,
+    last_day    TEXT NOT NULL DEFAULT '',
+    error       TEXT NOT NULL DEFAULT '',
+    error_at    INTEGER NOT NULL DEFAULT 0,
+    owner_id    TEXT NOT NULL DEFAULT ''
+);
 """
 
 DEFAULTS: dict[str, str] = {
@@ -326,7 +380,19 @@ DEFAULTS: dict[str, str] = {
     "public_url": "",
     # 费用/余额查询：需要 RAM 具备 BSS 只读权限，缺权限时关掉即可不显示
     "billing_enabled": "1",
+    # 余额、本月账单、费用分析共有这一个间隔（秒）；费用分析按它定时补拉 BSS 日账单
     "billing_interval": "600",
+    # 费用分析里按账号设置的目标上限（旧版，保留兼容；新版本改用下面的全局参数）
+    "cost_targets": "{}",
+    # 费用分析全局参数：国际站 / 国内站目标上限（国内站留空 = 不设；国际站默认 $0.50 免单线）
+    "cost_target_intl": "",
+    "cost_target_cn": "",
+    # 每日自动拉取全套账单重新分析的时刻（HH:MM）
+    "cost_refresh_time": "06:00",
+    # 单价参考天数（3/7/14/30）：预测与建议按最近 N 天账单算开机 / 停机小时费
+    "cost_price_days": "7",
+    # 内部记录：上一次自动重新分析的本地日期（YYYY-MM-DD），保证每天只跑一次
+    "cost_last_auto_day": "",
     "daily_report_enabled": "1",
     "daily_report_time": "23:58",
     "notify_on_shift": "1",
@@ -360,6 +426,18 @@ DEFAULTS: dict[str, str] = {
     "ddns_last_ip": "",
     "ddns_last_status": "",
     "ddns_last_at": "0",
+    # 多服务商：各家凭据独立存，空 provider 的记录回落 ddns_provider（默认 cloudflare）
+    "ddns_ali_access_key_id": "",
+    "ddns_ali_access_key_secret": "",
+    "ddns_ali_ttl": "600",
+    "ddns_dnspod_secret_id": "",
+    "ddns_dnspod_secret_key": "",
+    "ddns_dnspod_ttl": "600",
+    "ddns_webhook_url": "",
+    "ddns_webhook_method": "POST",
+    "ddns_webhook_headers": "",
+    "ddns_webhook_body": "",
+    "ddns_webhook_ttl": "600",
     # Telegram
     "notify_tg_enabled": "0",
     "notify_tg_token": "",
@@ -470,19 +548,42 @@ def _migrate(conn: sqlite3.Connection) -> None:
         },
         "dns_records": {
             "sort_order": "INTEGER NOT NULL DEFAULT 0",
+            "provider": "TEXT NOT NULL DEFAULT ''",
+            "zone_id": "TEXT NOT NULL DEFAULT ''",
+            "cloud_record_id": "TEXT NOT NULL DEFAULT ''",
+            "source": "TEXT NOT NULL DEFAULT 'manual'",
+            "created_at": "INTEGER NOT NULL DEFAULT 0",
+            "last_detail": "TEXT NOT NULL DEFAULT ''",
         },
         "flags": {
             "value": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "cost_accounts": {
+            # 账单里的 OwnerID：同一阿里云账号用不同 RAM 子账号（不同 AK）接入时按它归并
+            "owner_id": "TEXT NOT NULL DEFAULT ''",
         },
         "traffic_samples": {
             "source": "TEXT NOT NULL DEFAULT 'api'",
         },
     }
+    added_dns_source = False
     for table, columns in additions.items():
         existing = _columns(conn, table)
         for name, ddl in columns.items():
             if name not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                if table == "dns_records" and name == "source":
+                    added_dns_source = True
+    if added_dns_source:
+        # 升级前就存在的记录都是旧配置/旧版本留下的，不是在新面板里新建或对应上的远端记录，
+        # 标成 legacy 让 DNS 列表不显示它们（后台同步/绑定照旧，不动绑定关系）。
+        conn.execute("UPDATE dns_records SET source='legacy'")
+
+    # DNS 账本：老库里的记录补上入账时间（老库的 updated_at 就是登记时间）
+    conn.execute(
+        "UPDATE dns_records SET created_at = CASE WHEN updated_at > 0 THEN updated_at "
+        "ELSE CAST(strftime('%s','now') AS INTEGER) END WHERE created_at = 0"
+    )
 
     # 老库上 idx_dns_target 是「一个目标只能占一条记录」的 UNIQUE 索引，
     # 现在一个目标可以挂多条域名，必须把它拆掉，否则第二条绑不上。
