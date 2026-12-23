@@ -892,7 +892,8 @@ def ensure_dns_record(record: str, provider: str | None = None, source: str = "m
 
     provider 只在插入新行时生效（None / 空串 = 沿用默认服务商）；已有记录切换
     服务商必须走 set_dns_provider()，别在同步登记时被悄悄改写。
-    source：manual = 面板里添加的记录；legacy = 旧配置带进来的记录（列表不显示）。
+    source：manual = 面板里添加/升级带进来的记录；auto/existing = 同步时回填的远端来源。
+    升级前标成 legacy 的老行，在下次登记（默认 manual）时会被下面的 ON CONFLICT 升回 manual。
     """
     now = int(time.time())
     db.execute(

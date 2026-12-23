@@ -65,8 +65,13 @@ DEFAULT_REFRESH_TTL = 10 * 60
 DEFAULT_REFRESH_TIME = "06:00"
 TARGETS_KEY = "cost_targets"
 INSTANCE_TARGETS_KEY = "cost_instance_targets"
-# 计算项在 BSS 日明细里的 BillingItem 名称：国内站与国际站实测都是「云服务器配置」
+# 计算项在 BSS 日明细里的 BillingItem 名称：
+# 国内站是「云服务器配置」，国际站是英文「Cloud server configuration」。
+# 名称语言跟账号的账单语言设置走，中英文都可能出现；而 BillingItemCode 固定是
+# InstanceType，不受语言影响，所以判定优先认 code，名称只作兜底。
 _COMPUTE_ITEMS = ("云服务器配置", "实例")
+_COMPUTE_ITEM_HINTS = ("云服务器配置", "cloud server configuration")
+_COMPUTE_CODES = ("instancetype",)
 # 这些字段在不同站点/接口版本出现过不同拼写，带上兜底
 _ITEM_NAME_KEYS = ("Item", "ItemName")
 
@@ -386,10 +391,16 @@ def _unique_member_items(items: list[dict[str, Any]] | None) -> list[dict[str, A
 
 
 def is_compute(row: dict[str, Any]) -> bool:
+    code = str(row.get("billing_item_code") or row.get("BillingItemCode") or "").strip().lower()
+    if code in _COMPUTE_CODES:
+        return True
     name = str(row.get("billing_item") or "").strip()
     if not name:
         name = str(row.get("BillingItem") or row.get("BillingItemName") or "").strip()
-    return name in _COMPUTE_ITEMS or "云服务器配置" in name
+    if not name:
+        return False
+    low = name.lower()
+    return name in _COMPUTE_ITEMS or any(hint in low for hint in _COMPUTE_ITEM_HINTS)
 
 
 # --------------------------------------------------------------------------
@@ -411,11 +422,13 @@ def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         instance_id = str(item.get("InstanceID") or item.get("InstanceId") or "").strip()
         billing_item = str(item.get("BillingItem") or item.get("BillingItemName") or "").strip()
+        billing_item_code = str(item.get("BillingItemCode") or item.get("billing_item_code") or "").strip()
         slot = merged.setdefault(
             (instance_id, billing_item, item_name),
             {
                 "instance_id": instance_id,
                 "billing_item": billing_item,
+                "billing_item_code": billing_item_code,
                 "item_name": item_name,
                 "service_seconds": 0.0,
                 "usage": 0.0,
@@ -447,14 +460,15 @@ def _store_day(key: str, day: str, rows: list[dict[str, Any]], now: int) -> None
         for row in rows:
             conn.execute(
                 "INSERT INTO bill_daily(account_key, billing_date, instance_id, billing_item, "
-                "item_name, service_seconds, usage, usage_unit, pretax_amount, "
+                "billing_item_code, item_name, service_seconds, usage, usage_unit, pretax_amount, "
                 "pretax_gross_amount, currency, subscription_type, fetched_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     day,
                     row["instance_id"],
                     row["billing_item"],
+                    row.get("billing_item_code") or "",
                     row["item_name"],
                     row["service_seconds"],
                     row["usage"],

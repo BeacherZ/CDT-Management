@@ -78,8 +78,8 @@ def _clear() -> None:
     db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('cost_target_intl', '0.5')")
 
 
-def _raw(day: str, iid: str, item: str, service: float, pay: float, *, name: str = "PayAsYouGoBill") -> dict:
-    return {
+def _raw(day: str, iid: str, item: str, service: float, pay: float, *, name: str = "PayAsYouGoBill", code: str = "") -> dict:
+    out = {
         "BillingDate": day,
         "InstanceID": iid,
         "BillingItem": item,
@@ -92,6 +92,9 @@ def _raw(day: str, iid: str, item: str, service: float, pay: float, *, name: str
         "Currency": "USD",
         "SubscriptionType": "PayAsYouGo",
     }
+    if code:
+        out["BillingItemCode"] = code
+    return out
 
 
 def _seed_account(
@@ -332,6 +335,46 @@ class CostTest(unittest.TestCase):
         self.assertEqual(new_item["price_days_used"], 2)
         self.assertEqual(new_item["open_days_used"], 2)
         self.assertAlmostEqual(new_item["open_hourly"], 0.001 + 0.003 / 24.0, places=6)
+
+    def test_is_compute_recognizes_english_billing_item(self) -> None:
+        """国际站账单的实例规格计费项是英文，也要识别为计算项（否则国际站实例算不出开机单价）。"""
+        self.assertTrue(cost.is_compute({"billing_item": "云服务器配置"}))
+        self.assertTrue(cost.is_compute({"billing_item": "Cloud server configuration"}))
+        self.assertTrue(cost.is_compute({"billing_item": "CLOUD SERVER CONFIGURATION"}))
+        self.assertFalse(cost.is_compute({"billing_item": "System Disk Size"}))
+        self.assertFalse(cost.is_compute({"billing_item": "ImageOS"}))
+
+        # 端到端：英文账单也能算出开机单价，不再显示「暂无开机样本」
+        a = _server("INTL-EN", "international", "i-intl-en", ak="LTAI5tIntlEn")
+        rows = []
+        for day in DAYS[-2:]:
+            rows.append(_raw(day, "i-intl-en", "Cloud server configuration", 12 * 3600, 12 * 0.001))
+            rows.append(_raw(day, "i-intl-en", "System Disk Size", 86400, 0.003))
+        _seed_account(repo.get_server(a), rows, site="international", currency="USD")
+        item = _item(cost.snapshot(), a)
+        self.assertIsNotNone(item["open_hourly"])
+        self.assertAlmostEqual(item["open_hourly"], 0.001 + 0.003 / 24.0, places=6)
+
+    def test_is_compute_uses_billing_item_code_regardless_of_language(self) -> None:
+        """BillingItemCode=InstanceType 是稳定标识，名称语言无关也要认成计算项（根治漏判）。"""
+        # 名称是任意语言（这里用无意义串），只要 code=InstanceType 就认
+        self.assertTrue(cost.is_compute({"billing_item": "Nubecfg", "billing_item_code": "InstanceType"}))
+        self.assertTrue(cost.is_compute({"billing_item": "Nubecfg", "BillingItemCode": "InstanceType"}))
+        self.assertTrue(cost.is_compute({"billing_item": "Nubecfg", "billing_item_code": "INSTANCETYPE"}))
+        # 非计算项的 code 不误判
+        self.assertFalse(cost.is_compute({"billing_item": "System Disk Size", "billing_item_code": "SystemDiskSize"}))
+        self.assertFalse(cost.is_compute({"billing_item": "ImageOS", "billing_item_code": "ImageOS"}))
+
+        # 端到端：名称语言无关、仅靠 code 也能算出开机单价
+        a = _server("INTL-CODE", "international", "i-intl-code", ak="LTAI5tIntlCode")
+        rows = []
+        for day in DAYS[-2:]:
+            rows.append(_raw(day, "i-intl-code", "Nubecfg", 12 * 3600, 12 * 0.001, code="InstanceType"))
+            rows.append(_raw(day, "i-intl-code", "System Disk Size", 86400, 0.003, code="SystemDiskSize"))
+        _seed_account(repo.get_server(a), rows, site="international", currency="USD")
+        item = _item(cost.snapshot(), a)
+        self.assertIsNotNone(item["open_hourly"])
+        self.assertAlmostEqual(item["open_hourly"], 0.001 + 0.003 / 24.0, places=6)
 
     def test_instance_target_overrides_global(self) -> None:
         day = DAYS[-1]

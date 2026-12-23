@@ -157,6 +157,17 @@ class Registry(Base):
         self.assertEqual([row["record"] for row in repo.list_dns_records()],
                          ["a.example.com", "b.example.com"])
 
+    def test_legacy_records_are_restored_to_visible(self):
+        """老库升级时被标成 legacy 的 CF 记录，在启动同步时升回 manual、照常出现在列表。"""
+        repo.set_settings({"ddns_records": '["a.example.com"]'})
+        # 模拟老库升级：记录已在表里，但 source 被旧迁移逻辑标成了 legacy
+        db.execute("INSERT INTO dns_records(record, source) VALUES('a.example.com', 'legacy')")
+        dns.sync_registry(self.config())
+        self.assertEqual(repo.get_dns_record("a.example.com")["source"], "manual")
+        # 列表（snapshot）里也看得到
+        names = [item["record"] for item in dns.snapshot(self.config())["records"]]
+        self.assertIn("a.example.com", names)
+
     def test_removed_record_is_dropped_with_its_binding(self):
         repo.set_settings({"ddns_records": '["a.example.com","b.example.com"]'})
         dns.sync_registry(self.config())

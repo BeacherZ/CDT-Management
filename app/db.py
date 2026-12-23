@@ -326,6 +326,7 @@ CREATE TABLE IF NOT EXISTS bill_daily (
     billing_date        TEXT NOT NULL,
     instance_id         TEXT NOT NULL DEFAULT '',
     billing_item        TEXT NOT NULL DEFAULT '',
+    billing_item_code   TEXT NOT NULL DEFAULT '',
     item_name           TEXT NOT NULL DEFAULT '',
     service_seconds     REAL NOT NULL DEFAULT 0,
     usage               REAL NOT NULL DEFAULT 0,
@@ -562,22 +563,24 @@ def _migrate(conn: sqlite3.Connection) -> None:
             # 账单里的 OwnerID：同一阿里云账号用不同 RAM 子账号（不同 AK）接入时按它归并
             "owner_id": "TEXT NOT NULL DEFAULT ''",
         },
+        "bill_daily": {
+            # 计费项稳定标识（BillingItemCode），不受账单语言影响；老数据补空串由名称兜底
+            "billing_item_code": "TEXT NOT NULL DEFAULT ''",
+        },
         "traffic_samples": {
             "source": "TEXT NOT NULL DEFAULT 'api'",
         },
     }
-    added_dns_source = False
     for table, columns in additions.items():
         existing = _columns(conn, table)
         for name, ddl in columns.items():
             if name not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-                if table == "dns_records" and name == "source":
-                    added_dns_source = True
-    if added_dns_source:
-        # 升级前就存在的记录都是旧配置/旧版本留下的，不是在新面板里新建或对应上的远端记录，
-        # 标成 legacy 让 DNS 列表不显示它们（后台同步/绑定照旧，不动绑定关系）。
-        conn.execute("UPDATE dns_records SET source='legacy'")
+
+    # 老库升级上来的 dns_records 行没有 source 列，ALTER 默认填 'manual'（列表可见）。
+    # 不能把旧记录整体标成 legacy 藏起来 —— 老用户那些已经绑到服务器/换班组、正在同步的
+    # CF 记录都是从旧面板里真实添加的，升级后必须照常出现在 DNS 列表里（provider 为空时
+    # 回落默认服务商 Cloudflare，后台同步/绑定关系原样保留）。
 
     # DNS 账本：老库里的记录补上入账时间（老库的 updated_at 就是登记时间）
     conn.execute(

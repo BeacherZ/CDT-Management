@@ -90,8 +90,9 @@ def sync_registry(config: dict[str, str]) -> None:
     names = ddns.records(config)
     keep = set(names)
     for name in names:
-        # 旧配置带进来、没在面板里新建过的记录标成 legacy，DNS 列表不显示
-        repo.ensure_dns_record(name, source="legacy")
+        # 设置里的记录名一律登记为可见记录（manual）。旧库升级时被标成 legacy 的行，
+        # 在这里由 ensure 的 ON CONFLICT 升回 manual，保证老用户的 CF 记录不丢。
+        repo.ensure_dns_record(name)
     for row in repo.list_dns_records():
         if row["record"] not in keep:
             repo.delete_dns_record(row["record"])
@@ -770,10 +771,9 @@ def snapshot(config: dict[str, str], now_ts: float | None = None) -> dict[str, A
 
     records = []
     for row in repo.list_dns_records():
-        # 只显示用户操作过的记录：面板里新建/绑定同步过的（manual / auto / existing）；
-        # 旧配置遗留的 legacy 记录后台照旧同步，但不出现在列表里
-        if str(row.get("source") or "manual") == "legacy":
-            continue
+        # 显示所有记录：面板里新建/绑定的（manual / auto / existing）以及升级带上来的旧 CF 记录。
+        # legacy 只可能是历史遗留的脏数据（升级后没来得及被 sync_registry 升回 manual），
+        # 后台同步照旧，列表里也一并显示，别把老用户的记录藏起来。
         record = str(row["record"])
         target = target_info(row.get("target_kind") or "", int(row.get("target_id") or 0), servers, now_ts)
         records.append(
