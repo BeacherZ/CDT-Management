@@ -1750,6 +1750,7 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
     days = _fetch_days(today)
     price_days = _price_days(config)
     servers = repo.list_servers()
+    server_pos = {int(s["id"]): i for i, s in enumerate(servers)}
     states = {str(row["account_key"]): dict(row) for row in db.query("SELECT * FROM cost_accounts")}
     targets = load_targets()
     instance_targets = load_instance_targets()
@@ -1892,6 +1893,8 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
             item["global_pool_projected"] = None
             item["over_target"] = None
 
+    # 列表顺序跟随「实例管理」里的手动排序（server 已按 sort_order 排好）
+    items.sort(key=lambda it: server_pos.get(int(it["server_id"]), 1 << 30))
     last_refresh_at = max((int(acct.get("updated_at") or 0) for acct in account_items), default=0)
     return {
         "now_ts": int(now_ts or time.time()),
