@@ -82,7 +82,9 @@ function TargetCell({ item, onSaved }: { item: CostItem; onSaved: (data: CostSna
   }, [item.instance_target])
 
   const placeholder =
-    item.global_target !== null ? `跟随 ${amount(item.global_target, item.currency)}` : '不限制'
+    item.global_target !== null
+      ? `跟随全局 ${amount(item.global_target, item.currency)}`
+      : '不限制'
 
   async function commit() {
     if (busy) return
@@ -125,7 +127,9 @@ function TargetCell({ item, onSaved }: { item: CostItem; onSaved: (data: CostSna
             ? '目标上限要填大于 0 的数字；留空 = 跟随全局 / 不限制'
             : item.instance_target !== null
               ? `自定义目标上限（优先于全局${item.global_target !== null ? ` ${amount(item.global_target, item.currency)}` : ''}）`
-              : '留空 = 跟随全局目标上限（账号级预算；未设 = 不限制）'
+              : item.global_target !== null
+                ? `留空 = 跟随全局目标上限 ${amount(item.global_target, item.currency)}（账号级预算）`
+                : '留空 = 跟随全局目标上限（未设 = 不限制）'
         }
         aria-invalid={bad}
         disabled={busy}
@@ -258,23 +262,25 @@ function ItemRow({
         data-label="数据"
         title={item.last_day ? `最近账单日 ${item.last_day}` : undefined}
       >
-        <Badge tone={item.days_observed > 0 ? 'green' : 'gray'}>
+        <Badge tone="gray" dot={false}>
           {item.days_observed > 0 ? `近 ${days} 天单价` : '暂无数据'}
         </Badge>
         <span>已拉取 {item.days_observed} 天账单</span>
       </div>
       <div className="cost-cell-num cost-cell-proj" data-label="预测本月" title={`${planTitle}${targetTitle}`}>
-        <b className="tabular">{amount(item.projected_month, item.currency)}</b>
-        <div className="cost-proj-foot">
-          <em className={`tabular${targetKnown ? (over ? ' is-over' : ' is-ok') : ''}`}>
-            已出 {amount(item.month_to_date, item.currency)}
-            {targetState ? ` · ${targetState}` : ''}
-          </em>
+        <div className="cost-proj-main">
+          <b className="tabular">{amount(item.projected_month, item.currency)}</b>
+          {targetKnown && (
+            <span className={`cost-tag ${over ? 'is-bad' : 'is-ok'}`}>{targetState}</span>
+          )}
           {waived && !targetKnown && (
             <span className="cost-tag is-ok" title={`整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)} 免单线，预计实付 $0.00`}>
               目标内
             </span>
           )}
+        </div>
+        <div className="cost-proj-foot">
+          <em className="tabular">已出 {amount(item.month_to_date, item.currency)}</em>
         </div>
       </div>
     </div>

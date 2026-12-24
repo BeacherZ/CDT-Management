@@ -811,8 +811,22 @@ export default function GroupDialog({
     ]
   }
 
+  /** 当天班次在一天里的分钟区间（跨午夜拆两段；结束 00:00 / 与起点相同按到午夜） */
+  function slotRanges(start: string, end: string): Array<[number, number]> {
+    const s = hhmmMinutes(start)
+    const e = hhmmMinutes(end)
+    if (s < 0 || e < 0) return []
+    let endMin = e
+    if (endMin <= s) endMin += 1440
+    if (endMin <= 1440) return [[s, endMin]]
+    return [
+      [s, 1440],
+      [0, endMin - 1440],
+    ]
+  }
+
   type Plan =
-    | { kind: 'day'; hours: number; label: string }
+    | { kind: 'day'; hours: number; openHours: number; label: string }
     | {
         kind: 'month'
         days: number
@@ -824,22 +838,40 @@ export default function GroupDialog({
 
   /** 这一行的排班是否已经填完（能给出结论），返回折算后的计划；没填完返回 null */
   function resolvePlan(row: Row, index: number, acct: CostAccountAdvice): Plan | null {
+    const todayDayOfMonth = costAdvice
+      ? Number(costAdvice.today.slice(8, 10)) || new Date().getDate()
+      : new Date().getDate()
+    const lastDay = costAdvice?.month_days ?? monthDays
+    const cutoffMin = acct.ledger_cutoff_hours * 60
     if (cycle === 'day') {
       if (!row.start_time || !row.end_time || row.hours <= 0) return null
+      // 今日剩余开机小时按班次实际时间区间（减账本截至时刻）算，和费用分析同口径；
+      // 不能直接 min(时长, 今日剩余) —— 06:00–18:00 在 16:00 账本截至后只剩 2 小时，
+      // 之前会误按 8 小时算，预测值偏高。
+      const ranges = slotRanges(row.start_time, row.end_time)
+      let openHours = 0
+      for (let day = todayDayOfMonth; day <= lastDay; day += 1) {
+        if (day === todayDayOfMonth) {
+          let minutes = 0
+          for (const [lo, hi] of ranges) {
+            const from = Math.max(lo, cutoffMin)
+            if (hi > from) minutes += hi - from
+          }
+          openHours += minutes / 60
+        } else {
+          openHours += row.hours
+        }
+      }
       return {
         kind: 'day',
         hours: row.hours,
+        openHours,
         label: `${row.start_time}–${endDisplay(row.start_time, row.end_time)}`,
       }
     }
     const span = spans[index]
     if (!span || !span.filled || span.span <= 0 || windowHours <= 0) return null
-    const todayDayOfMonth = costAdvice
-      ? Number(costAdvice.today.slice(8, 10)) || new Date().getDate()
-      : new Date().getDate()
-    const lastDay = costAdvice?.month_days ?? monthDays
     const ranges = windowRanges()
-    const cutoffMin = acct.ledger_cutoff_hours * 60
     let dutyDays = 0
     let openHours = 0
     // 只算今天起到月底的剩余排班：本月已出账的部分已经在 month_to_date 里，
@@ -876,10 +908,7 @@ export default function GroupDialog({
   ): number | null {
     if (member.open_hourly === null || member.month_to_date === null) return null
     const totalRem = acct.remaining_today_hours + 24 * acct.future_days
-    const openRem =
-      plan.kind === 'day'
-        ? Math.min(plan.hours, acct.remaining_today_hours) + plan.hours * acct.future_days
-        : plan.openHours
+    const openRem = plan.openHours
     const idleRem = Math.max(0, totalRem - openRem)
     return (
       member.month_to_date +

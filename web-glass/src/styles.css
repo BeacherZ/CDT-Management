@@ -6489,6 +6489,14 @@ body:has(.overlay) .main-area {
   font-weight: 600;
 }
 
+/* 预测值与「目标内 / 超上限」胶囊并排 */
+.cost-proj-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 /* 已出金额与「可免单」胶囊并排，胶囊不换行 */
 .cost-proj-foot {
   display: flex;
