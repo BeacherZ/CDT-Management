@@ -999,14 +999,10 @@ body {
 .dns-table-list .dns-list-head,
 .dns-table-list .dns-row {
   display: grid;
-  grid-template-columns:
-    minmax(0, 1.32fr)
-    minmax(0, 1fr)
-    minmax(0, 0.82fr)
-    minmax(0, 1.24fr)
-    minmax(0, 0.95fr)
-    minmax(0, 0.95fr)
-    64px;
+  /* 列宽按内容收，剩余空间用 space-between 均分成列间留白：
+     不再用等分 fr（短内容列会拖出大段空白，列与列的间距看起来忽宽忽窄） */
+  grid-template-columns: 200px 112px 64px 204px 128px 96px 64px;
+  justify-content: space-between;
   align-items: center;
   gap: 10px 14px;
   padding: 0 18px;

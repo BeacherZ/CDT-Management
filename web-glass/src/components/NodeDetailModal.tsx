@@ -323,11 +323,6 @@ export default function NodeDetailModal({
                       server.billing.projected_cost,
                       server.billing.projected_currency || server.billing.currency,
                     )}
-                    {server.billing.waiver_threshold != null &&
-                    server.billing.projected_payable === 0 &&
-                    server.billing.projected_cost > 0
-                      ? ` · 免单实付 ${money(server.billing.projected_payable, server.billing.projected_currency || server.billing.currency)}`
-                      : ''}
                   </span>
                 )}
               </span>

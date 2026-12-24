@@ -732,7 +732,7 @@ export default function App() {
     setConfirmBox({
       title: '删除记录',
       message: `确定删除「${record}」？`,
-      hint: '会同时删除 DNS 服务商上的云端 A 记录（不可恢复），并从列表移除；绑定的实例/组会一并解除。',
+      hint: '会同时删除 DNS 服务商上的云端 A 记录（不可恢复），并从列表移除；绑定的实例/组会一并解除关联。',
       confirmText: '删除记录',
       failText: '删除失败',
       run: async () => {

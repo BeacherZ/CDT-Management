@@ -6090,9 +6090,10 @@ input[type='number']::-webkit-inner-spin-button {
 
 .cost-line {
   display: grid;
-  /* 7 列等宽均分，列间距一致；每列 minmax(0, 1fr) 保证某列内容过长时收缩省略，
-     不会把其他列挤出节奏 */
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  /* 列宽按内容收，剩余空间用 space-between 均分成列间留白：
+     等分 fr 会让内容短的列留出大块空白，列间距看起来不均匀 */
+  grid-template-columns: 110px 92px 120px 112px 144px 132px 116px;
+  justify-content: space-between;
   align-items: center;
   gap: 12px;
   padding: 10px 18px;
@@ -6264,7 +6265,7 @@ input[type='number']::-webkit-inner-spin-button {
 .cost-proj-foot {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 6px;
   min-width: 0;
 }
@@ -6319,9 +6320,10 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--muted);
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1250px) {
   .cost-line {
     grid-template-columns: repeat(7, minmax(0, 1fr));
+    justify-content: normal;
     gap: 8px;
     padding-left: 14px;
     padding-right: 14px;
@@ -6348,6 +6350,11 @@ input[type='number']::-webkit-inner-spin-button {
   .cost-cell-proj,
   .cost-cell-target {
     grid-column: 1 / -1;
+  }
+  /* 同一行的两个费用块：左块贴左、右块贴右，两边对齐 */
+  .cost-line > .cost-cell-num:nth-child(4) {
+    align-items: flex-end;
+    text-align: right;
   }
   .cost-cell-site {
     flex-direction: row;
@@ -6452,20 +6459,22 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--red);
 }
 
+.cost-advice-note {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .cost-advice-accounts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
 .cost-advice-acct {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 9px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel-solid);
+  gap: 4px;
 }
 
 .cost-advice-acct-head {
@@ -6624,6 +6633,91 @@ input[type='number']::-webkit-inner-spin-button {
   font-variant-numeric: tabular-nums;
 }
 
+/* 费用建议：一个实例一行（上行身份 + 结论胶囊，下方整宽放建议或结论） */
+.cost-advice-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  min-width: 0;
+}
+
+.cost-advice-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.cost-advice-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cost-advice-limit {
+  font-size: 11px;
+  color: var(--muted-soft);
+}
+
+.cost-advice-say {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cost-advice-say.is-over .cost-advice-rec {
+  color: var(--amber);
+}
+
+.cost-advice-say.is-muted .cost-advice-rec {
+  color: var(--muted);
+}
+
+.cost-advice-phase {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  margin-right: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+
+.cost-advice-phase.is-plan {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.cost-advice-phase.is-done {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.cost-advice-phase.is-warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.cost-advice-side {
+  display: flex;
+  justify-content: flex-end;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.cost-tag.is-muted {
+  color: var(--muted);
+  background: var(--panel-inset);
+}
+
 /* 事件报告：列表化布局（事件名 | 说明 | 开关），宽度与普通设置页一致 */
 .notify-list {
   display: flex;
@@ -6704,5 +6798,144 @@ input[type='number']::-webkit-inner-spin-button {
       'hint hint';
     gap: 3px 12px;
     padding: 10px 2px;
+  }
+}
+
+
+/* 费用行可点击打开费用曲线 */
+.cost-line.is-clickable {
+  cursor: pointer;
+}
+
+/* 费用曲线弹窗 */
+.cost-curve-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.cost-curve-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-soft);
+  min-width: 0;
+}
+.cost-curve-stat span {
+  font-size: 11px;
+  color: var(--muted-soft);
+}
+.cost-curve-stat strong {
+  font-size: 16px;
+  font-weight: 640;
+  color: var(--ink);
+}
+.cost-curve-stat em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+}
+.cost-curve-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 14px 2px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.cost-curve-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cost-curve-swatch {
+  display: inline-block;
+  width: 22px;
+  height: 0;
+  border-top: 2px solid var(--accent);
+}
+.cost-curve-swatch.is-dashed {
+  border-top-style: dashed;
+  opacity: 0.78;
+}
+.cost-curve-swatch.is-target {
+  border-top: 1.5px dashed var(--amber);
+}
+.cost-curve-chart {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-solid);
+  padding: 6px 4px 2px;
+}
+.cost-curve-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.cost-curve-axis-label {
+  font-size: 10.5px;
+  fill: var(--muted-soft);
+  font-variant-numeric: tabular-nums;
+}
+.cost-curve-axis-label.is-today {
+  font-weight: 700;
+  fill: var(--ink);
+}
+.cost-curve-target-label {
+  font-size: 10.5px;
+  fill: var(--amber);
+}
+.cost-curve-point-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  fill: var(--ink);
+  paint-order: stroke;
+  stroke: var(--panel-solid);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.cost-curve-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 14px;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cost-curve-empty.is-error {
+  color: var(--red);
+}
+@media (max-width: 560px) {
+  .cost-curve-stats {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cost-curve-formula {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-soft);
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cost-curve-formula span:first-child {
+  color: var(--ink);
+  font-weight: 640;
+}
+
+@media (max-width: 700px) {
+  /* 手机端隐藏来源胶囊（云端已有 / 面板自动新建），给域名腾宽度 */
+  .dns-tag {
+    display: none;
   }
 }

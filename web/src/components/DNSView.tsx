@@ -71,11 +71,6 @@ const STATE_META: Record<DnsRecord['state'], { tone: Tone; text: string }> = {
 
 const DEFAULT_WEBHOOK_BODY = '{"domain":"{domain}","ip":"{ip}","old_ip":"{old_ip}","ttl":{ttl}}'
 
-const SOURCE_LABEL: Record<string, string> = {
-  auto: '面板自动新建',
-  existing: '云端已有',
-}
-
 /** select 的值编码成 kind:id，空值表示解绑 */
 function encode(record: DnsRecord): string {
   if (!record.target) return ''
@@ -816,15 +811,6 @@ export default function DNSView({
             // 否则绿底配着「目标未运行」的黄标，两种信号打架。
             const live = Boolean(target?.running)
             const provider = record.provider || dns.provider || 'cloudflare'
-            const sourceLabel = SOURCE_LABEL[record.source] || ''
-            const cloudTip = [
-              sourceLabel ? `来源：${sourceLabel}` : '',
-              record.created_at ? `入账：${new Date(record.created_at * 1000).toLocaleString()}` : '',
-              record.zone_id ? `Zone：${record.zone_id}` : '',
-              record.cloud_record_id ? `记录 ID：${record.cloud_record_id}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n')
             // 不再单独占一列：悬停在「绑定目标」胶囊上时显示当班实例
             const dutyName = target
               ? target.kind === 'server'
@@ -873,11 +859,6 @@ export default function DNSView({
                     {mask.domain(record.record)}
                   </code>
                   {dns.proxied && provider === 'cloudflare' && <span className="dns-tag">CDN</span>}
-                  {sourceLabel && (
-                    <span className="dns-tag" title={cloudTip}>
-                      {sourceLabel}
-                    </span>
-                  )}
                 </div>
 
                 <div className="dns-col-provider">

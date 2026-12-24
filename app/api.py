@@ -1732,6 +1732,10 @@ def register(app: FastAPI) -> None:
     def cost_refresh_status(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         return cost.refresh_status()
 
+    @app.get("/api/v1/cost/item-curve")
+    def cost_item_curve(server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return cost.item_curve(int(server_id))
+
     @app.post("/api/v1/cost/recommend")
     def cost_recommend(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)

@@ -607,3 +607,32 @@ export function emptyServer(): Server {
     },
   }
 }
+
+export type CostCurvePoint = {
+  day: number
+  date: string
+  value: number
+}
+
+export type CostCurve = {
+  server_id: number
+  label: string
+  instance_id: string
+  site: SiteType
+  currency: string
+  today: string
+  today_day: number
+  month_days: number
+  month_to_date: number
+  projected_month: number
+  ledger_cutoff_hours: number
+  today_billed: boolean
+  remaining_open_hours: number | null
+  remaining_idle_hours: number | null
+  target_line: number | null
+  target_source: 'instance' | 'global' | 'none'
+  open_hourly: number | null
+  idle_hourly: number | null
+  actual: CostCurvePoint[]
+  forecast: CostCurvePoint[]
+}

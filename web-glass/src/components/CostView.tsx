@@ -4,6 +4,7 @@ import { api, post } from '../api'
 import type { CostItem, CostSnapshot, EventItem } from '../types'
 import { useMask } from '../privacy'
 import { regionLabel } from '../regions'
+import CostCurveDrawer from './CostCurveDrawer'
 import TimeField from './TimeField'
 import { Badge, Empty, Modal, Segmented } from './ui'
 
@@ -123,7 +124,7 @@ function TargetCell({ item, onSaved }: { item: CostItem; onSaved: (data: CostSna
           bad
             ? '目标上限要填大于 0 的数字；留空 = 跟随全局 / 不限制'
             : item.instance_target !== null
-              ? `实例目标上限（优先于全局${item.global_target !== null ? ` ${amount(item.global_target, item.currency)}` : ''}）`
+              ? `自定义目标上限（优先于全局${item.global_target !== null ? ` ${amount(item.global_target, item.currency)}` : ''}）`
               : '留空 = 跟随全局目标上限（账号级预算；未设 = 不限制）'
         }
         aria-invalid={bad}
@@ -146,7 +147,15 @@ function TargetCell({ item, onSaved }: { item: CostItem; onSaved: (data: CostSna
   )
 }
 
-function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapshot) => void }) {
+function ItemRow({
+  item,
+  onSaved,
+  onCurve,
+}: {
+  item: CostItem
+  onSaved: (data: CostSnapshot) => void
+  onCurve: (serverId: number, label: string) => void
+}) {
   const mask = useMask()
   const projected = item.projected_month
   const targetKnown = item.over_target !== null
@@ -173,11 +182,7 @@ function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapsh
       ? `\n国际站整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)} 免单 → 预计实付 ${amount(item.projected_payable, item.currency)}`
       : '')
   const targetNote =
-    item.instance_target !== null
-      ? `实例目标上限 ${amount(item.instance_target, item.currency)}（优先于全局${item.global_target !== null ? ` ${amount(item.global_target, item.currency)}` : ' 未设'}）`
-      : item.global_target !== null
-        ? `跟随全局目标上限 ${amount(item.global_target, item.currency)}（账号级：按账号内跟随全局的成员合计判定）`
-        : '未设目标上限（不限制）'
+    item.instance_target !== null ? '自定义' : item.global_target !== null ? '全局' : ''
   const compareValue =
     item.target_source === 'instance'
       ? projected
@@ -186,11 +191,11 @@ function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapsh
         : null
   const targetTitle =
     item.target_line !== null
-      ? `\n目标上限 ${amount(item.target_line, item.currency)} · ${targetNote}` +
+      ? `\n目标上限 ${amount(item.target_line, item.currency)}${targetNote ? `（${targetNote}）` : ''}` +
         (compareValue !== null && targetKnown
-          ? `\n${item.target_source === 'global' ? '账号合计预测' : '实例预测'} ${amount(compareValue, item.currency)}（${over ? '超上限' : '目标内'}）`
+          ? `\n${item.target_source === 'global' ? '账号合计预测' : '自定义预测'} ${amount(compareValue, item.currency)}（${over ? '超上限' : '目标内'}）`
           : '')
-      : `\n${targetNote}`
+      : '\n未设目标上限'
   const avgOpen = Math.round((item.avg_daily_hours ?? 0) * 10) / 10
   const openTitle =
     item.open_hourly !== null
@@ -207,7 +212,15 @@ function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapsh
           : '节省停机只摊每天固定扣费')
       : stopHint(item)
   return (
-    <div className="cost-line">
+    <div
+      className="cost-line is-clickable"
+      title="点击查看费用曲线"
+      onClick={(event) => {
+        const target = event.target as HTMLElement
+        if (target.closest('input, button, a, select, textarea')) return
+        onCurve(item.server_id, item.label)
+      }}
+    >
       <div className="cost-cell-main">
         <strong title={item.label}>{item.label || '未命名'}</strong>
         <div className="cost-meta">
@@ -257,9 +270,9 @@ function ItemRow({ item, onSaved }: { item: CostItem; onSaved: (data: CostSnapsh
             已出 {amount(item.month_to_date, item.currency)}
             {targetState ? ` · ${targetState}` : ''}
           </em>
-          {waived && (
-            <span className="cost-tag is-ok" title={`整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)}，预计实付 $0.00`}>
-              可免单
+          {waived && !targetKnown && (
+            <span className="cost-tag is-ok" title={`整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)} 免单线，预计实付 $0.00`}>
+              目标内
             </span>
           )}
         </div>
@@ -275,6 +288,7 @@ export default function CostView() {
   const [error, setError] = useState('')
   const logRef = useRef<HTMLDivElement>(null)
   const followRef = useRef(true)
+  const [curveItem, setCurveItem] = useState<{ id: number; label: string } | null>(null)
 
   // 全局参数设置弹窗
   const [paramOpen, setParamOpen] = useState(false)
@@ -425,7 +439,7 @@ export default function CostView() {
         <div>
           <h1>费用分析</h1>
           <p>
-            按账号拉取日账单（T+1），计算每小时开机、停机费用，预测当前托管下的本月账单；换班组时按目标上限给出建议上班时长。
+            按账号拉取日账单（T+1），计算每小时开机、停机费用，预测当前托管下的本月账单；单机保活和联合换班编辑时按目标上限给出费用与免单建议。
           </p>
         </div>
       </div>
@@ -510,7 +524,7 @@ export default function CostView() {
                   <span>预测本月</span>
                 </div>
                 {items.map((item) => (
-                  <ItemRow key={item.server_id} item={item} onSaved={setSnapshot} />
+                  <ItemRow key={item.server_id} item={item} onSaved={setSnapshot} onCurve={(id, label) => setCurveItem({ id, label })} />
                 ))}
               </div>
             )}
@@ -527,6 +541,14 @@ export default function CostView() {
             </div>
           )}
         </>
+      )}
+
+      {curveItem && (
+        <CostCurveDrawer
+          serverId={curveItem.id}
+          label={curveItem.label}
+          onClose={() => setCurveItem(null)}
+        />
       )}
 
       {flow && (

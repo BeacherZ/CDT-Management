@@ -609,6 +609,38 @@ export type CostSnapshot = {
   refresh?: { accounts: number; fetched_days: number; errors: string[] }
 }
 
+export type CostCurvePoint = {
+  /** 1-based day of month */
+  day: number
+  date: string
+  value: number
+}
+
+export type CostCurve = {
+  server_id: number
+  label: string
+  instance_id: string
+  site: SiteType
+  currency: string
+  today: string
+  today_day: number
+  month_days: number
+  month_to_date: number
+  projected_month: number
+  ledger_cutoff_hours: number
+  today_billed: boolean
+  remaining_open_hours: number | null
+  remaining_idle_hours: number | null
+  target_line: number | null
+  target_source: 'instance' | 'global' | 'none'
+  open_hourly: number | null
+  idle_hourly: number | null
+  /** 已出累计（1 号 → 今天，实线） */
+  actual: CostCurvePoint[]
+  /** 未出预测累计（今天 → 月末，虚线） */
+  forecast: CostCurvePoint[]
+}
+
 export type CostMemberAdvice = {
   server_id: number
   label: string

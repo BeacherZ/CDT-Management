@@ -1598,6 +1598,141 @@ def projections_map() -> dict[int, dict[str, Any]]:
     return out
 
 
+def item_curve(server_id: int) -> dict[str, Any]:
+    """单个实例的本月费用曲线：已出按账单日累计（实线），未出按当前托管配置逐日推算（虚线）。
+
+    数据口径与 snapshot 一致：今天之前的点用日账单累计，今天点用 month_to_date（已出），
+    今天之后按每天开机/停机小时 × 对应单价累加，月末点对齐 projected_month。
+    """
+    config = repo.get_settings()
+    tz = _tz(config.get("timezone") or "Asia/Shanghai")
+    now_local = dt.datetime.now(tz)
+    today = now_local.date()
+    now_hours = now_local.hour + now_local.minute / 60.0 + now_local.second / 3600.0
+    cycle = billing.current_cycle(config)
+    month_days = calendar.monthrange(today.year, today.month)[1]
+    days = _fetch_days(today)
+    price_days = _price_days(config)
+    servers = repo.list_servers()
+    server = next((s for s in servers if int(s.get("id") or 0) == int(server_id)), None)
+    if server is None:
+        raise ValueError("实例不存在")
+    states = {str(row["account_key"]): dict(row) for row in db.query("SELECT * FROM cost_accounts")}
+    targets = load_targets()
+    instance_targets = load_instance_targets()
+    all_keys = {account_key(s) for s in servers} | set(states)
+    rows_by = _window_rows(all_keys, days)
+    hosting = _hosting_plan(servers, today, month_days)
+
+    key = account_key(server)
+    ident = _account_identity(key, states.get(key))
+    keys = [k for k in all_keys if _account_identity(k, states.get(k)) == ident]
+    state = max(
+        (states[k] for k in keys if k in states),
+        key=lambda st: (int(st.get("fetched_at") or 0), str(st.get("account_key") or "")),
+        default=None,
+    )
+    canonical = str((state or {}).get("account_key") or sorted(keys)[0])
+    rows = _merge_rows([rows_by.get(k, []) for k in keys])
+    fallback_site = repo.normalize_site(server.get("site"))
+    site, currency = _site_currency(canonical, state, rows, fallback_site)
+    global_target = target_line_for(canonical, site, currency, targets)
+    server_hosting = hosting.get(int(server["id"]))
+    profile = _profile(
+        server,
+        rows,
+        today=today,
+        cycle=cycle,
+        month_days=month_days,
+        price_days=price_days,
+        hosting=server_hosting,
+        now_hours=now_hours,
+    )
+    inst_target = instance_targets.get(int(server["id"]))
+    if inst_target is not None:
+        target_line, target_source = inst_target, "instance"
+    elif global_target is not None:
+        target_line, target_source = global_target, "global"
+    else:
+        target_line, target_source = None, "none"
+
+    today_s = today.isoformat()
+    inst_id = str(server.get("instance_id") or "")
+    inst_rows = [row for row in rows if str(row.get("instance_id") or "") == inst_id]
+    daily_pay: dict[int, float] = {}
+    for row in inst_rows:
+        day_s = str(row.get("billing_date") or "")
+        if not day_s.startswith(cycle) or day_s > today_s:
+            continue
+        try:
+            day_num = int(day_s[8:10])
+        except ValueError:
+            continue
+        daily_pay[day_num] = daily_pay.get(day_num, 0.0) + _f(row.get("pretax_amount"))
+
+    mtd = float(profile.get("month_to_date") or 0.0)
+    projected = float(profile.get("projected_month") or mtd)
+    actual: list[dict[str, Any]] = []
+    cum = 0.0
+    for day in range(1, today.day + 1):
+        if day == today.day:
+            cum = mtd
+        else:
+            cum += daily_pay.get(day, 0.0)
+        actual.append({"day": day, "date": f"{cycle}-{day:02d}", "value": round(cum, 6)})
+
+    segs_by_day: dict[int, list[tuple[float, float]]] = dict(
+        (server_hosting or {}).get("segments_by_day") or {}
+    )
+    if not segs_by_day:
+        wh = max(0.0, min(24.0, float(profile.get("hosting_window_hours") or 24.0)))
+        seg = [(0.0, wh)] if wh > 0 else []
+        segs_by_day = {day: list(seg) for day in range(1, month_days + 1)}
+    open_rate = profile.get("open_hourly")
+    idle_rate = float(profile.get("idle_hourly") or 0.0)
+    raw_cutoff = profile.get("ledger_cutoff_hours")
+    cutoff = max(0.0, min(24.0, float(raw_cutoff if raw_cutoff is not None else now_hours)))
+
+    def _inc(segs: list[tuple[float, float]], start_h: float) -> float:
+        open_h = sum(max(0.0, float(b) - max(float(a), start_h)) for a, b in segs)
+        fixed_h = max(0.0, 24.0 - start_h)
+        idle_h = max(0.0, fixed_h - open_h)
+        if open_rate is not None:
+            return open_h * float(open_rate) + idle_h * idle_rate
+        return fixed_h * idle_rate
+
+    forecast: list[dict[str, Any]] = [{"day": today.day, "date": today_s, "value": round(mtd, 6)}]
+    cum = mtd + _inc(segs_by_day.get(today.day) or [], cutoff)
+    for day in range(today.day + 1, month_days + 1):
+        cum += _inc(segs_by_day.get(day) or [], 0.0)
+        forecast.append({"day": day, "date": f"{cycle}-{day:02d}", "value": round(cum, 6)})
+    if len(forecast) > 1:
+        forecast[-1]["value"] = round(projected, 6)
+
+    return {
+        "server_id": int(server["id"]),
+        "label": server.get("label") or "",
+        "instance_id": inst_id,
+        "site": site,
+        "currency": currency,
+        "today": today_s,
+        "today_day": today.day,
+        "month_days": month_days,
+        "month_to_date": round(mtd, 6),
+        "projected_month": round(projected, 6),
+        "ledger_cutoff_hours": cutoff,
+        "today_billed": bool(profile.get("today_billed")),
+        "remaining_open_hours": profile.get("remaining_open_hours"),
+        "remaining_idle_hours": profile.get("remaining_idle_hours"),
+        "target_line": target_line,
+        "target_source": target_source,
+        "open_hourly": profile.get("open_hourly"),
+        "idle_hourly": profile.get("idle_hourly"),
+        "actual": actual,
+        "forecast": forecast,
+    }
+
+
 def snapshot(now_ts: float | None = None) -> dict[str, Any]:
     """费用页/组队推荐共用的只读快照：只读本地缓存，不出网。
 
