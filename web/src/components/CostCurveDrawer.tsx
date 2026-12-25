@@ -409,7 +409,12 @@ export default function CostCurveDrawer({
             const rateOf = (v: number | null) => (v === null ? '—' : `${sig}${v.toFixed(5)}`)
             const openH = curve.remaining_open_hours
             const idleH = curve.remaining_idle_hours
-            const parts = [`已出 ${money(curve.month_to_date)}`]
+            const otherMtd = curve.account_other_mtd ?? 0
+            const mtdPart =
+              curve.account_scope && otherMtd >= 0.005
+                ? `已出 ${money(curve.month_to_date)}（含账号其他 ${money(otherMtd)}）`
+                : `已出 ${money(curve.month_to_date)}`
+            const parts = [mtdPart]
             if (curve.open_hourly !== null && openH !== null) {
               parts.push(`剩余开机 ${Number(openH).toFixed(1)}h × ${rateOf(curve.open_hourly)}/h`)
             }

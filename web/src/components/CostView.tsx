@@ -198,9 +198,14 @@ function ItemRow({
           ? `账本截至 ${cutoffClock}`
           : `今日已出 ${(item.today_compute_hours ?? 0).toFixed(1)}h 计算，固定项待出账`
         : '今日账单未出，按全天推算'
+  const otherMtd = item.account_other_mtd ?? 0
+  const mtdBreak =
+    otherMtd >= 0.005 && item.instance_month_to_date != null
+      ? `本实例 ${amount(item.instance_month_to_date, item.currency)} + 账号其他 ${amount(otherMtd, item.currency)}，`
+      : ''
   const planTitle =
     `预测本月 ${amount(item.projected_month, item.currency)}\n` +
-    `= 本月已出 ${amount(item.month_to_date, item.currency)}（${boundaryNote}）\n` +
+    `= 本月已出 ${amount(item.month_to_date, item.currency)}（${mtdBreak}${boundaryNote}）\n` +
     `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
     `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
     (waived
@@ -215,18 +220,16 @@ function ItemRow({
         ? item.global_pool_projected
         : null
   const refLine = item.target_line ?? item.waiver_threshold
-  const refCompare =
-    item.target_line !== null
-      ? compareValue
-      : item.waiver_threshold !== null
-        ? (item.account_projected_month ?? projected)
-        : null
+  const actualCompare =
+    item.target_source === 'instance'
+      ? item.month_to_date
+      : (item.account_month_to_date ?? item.month_to_date)
   const usagePct =
-    refLine !== null && refLine > 0 && refCompare !== null && Number.isFinite(refCompare)
-      ? Math.max(0, Math.min(100, (refCompare / refLine) * 100))
+    refLine !== null && refLine > 0 && actualCompare !== null && Number.isFinite(actualCompare)
+      ? Math.max(0, Math.min(100, (actualCompare / refLine) * 100))
       : null
   const usageTone =
-    refLine !== null && refCompare !== null && refCompare > refLine
+    refLine !== null && actualCompare !== null && actualCompare > refLine
       ? 'is-bad'
       : usagePct !== null && usagePct >= 85
         ? 'is-warn'
@@ -328,6 +331,13 @@ function ItemRow({
           <em className="tabular">
             已出 {amount(item.month_to_date, item.currency)}
             {waived && targetKnown ? ' · 实付 $0' : ''}
+            {(item.account_instance_count ?? 1) > 1 &&
+            item.target_source === 'global' &&
+            item.global_pool_projected !== null &&
+            item.projected_month !== null &&
+            Math.abs(item.global_pool_projected - item.projected_month) >= 0.01
+              ? ` · 账号 ${amount(item.global_pool_projected, item.currency)}`
+              : ''}
           </em>
         </div>
         {usagePct !== null && (
@@ -531,7 +541,7 @@ export default function CostView() {
         <div>
           <h1>费用分析</h1>
           <p>
-            按账号拉取日账单（T+1），计算每小时开机、停机费用，预测当前托管下的本月账单；单机保活和联合换班编辑时按目标上限给出费用与免单建议。
+            按账号拉取日账单（T+1），计算每小时开机、停机费用，预测实例在当前托管下的本月账单；单机保活和联合换班编辑时按目标上限给出费用与免单建议。
           </p>
         </div>
       </div>

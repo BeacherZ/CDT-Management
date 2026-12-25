@@ -130,13 +130,15 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
     detected_site = ""
     errors: list[str] = []
 
+    bill_currency = ""
     try:
-        bill = aliyun.get_instance_bill(server, cycle)
+        bill = aliyun.get_account_bill_overview(server, cycle, force=force)
         cost = float(bill.get("total") or 0)
         detected_site = str(bill.get("site") or "")
+        bill_currency = str(bill.get("currency") or "")
     except Exception as exc:  # noqa: BLE001
         errors.append(str(exc))
-        log.warning("实例账单查询失败 server=%s: %s", server_id, exc)
+        log.warning("月账单汇总查询失败 server=%s: %s", server_id, exc)
 
     try:
         wallet = aliyun.get_account_balance(server, force=force)
@@ -149,6 +151,23 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
     except Exception as exc:  # noqa: BLE001
         errors.append(str(exc))
         log.warning("账户余额查询失败 server=%s: %s", server_id, exc)
+
+    if not currency and bill_currency:
+        currency = bill_currency
+
+    if cost is not None:
+        try:
+            from . import cost as cost_mod
+
+            cost_mod.record_account_overview(
+                server,
+                cycle,
+                total=cost,
+                site=detected_site or repo.normalize_site(server.get("site")),
+                currency=currency or bill_currency,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("同步月账单汇总到费用缓存失败 server=%s: %s", server_id, exc)
 
     # BSS 会告诉我们账号究竟属于哪个站点；和配置不一致就直接纠正，别让用户对着
     # AuthSiteFail 猜。站点只影响费用接口与地域候选，保活/流量统计两站完全一样。

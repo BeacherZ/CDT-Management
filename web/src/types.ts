@@ -575,6 +575,15 @@ export type CostItem = {
   over_target: boolean | null
   /** 所属账号的预测月账单 */
   account_projected_month: number | null
+  /** 所属账号的本月已出（对齐阿里云官网月账单汇总） */
+  account_month_to_date?: number | null
+  /** 同账号下纳管实例数量（1 = 单实例账号，已出/预测直接对齐官网月账单汇总） */
+  account_instance_count?: number
+  /** 纯 ECS 实例自身的已出与预测（用于单实例账号分解展示其他项费用） */
+  instance_month_to_date?: number | null
+  instance_projected_month?: number | null
+  /** 单实例账号下官网月账单汇总高出纯 ECS 的其他已出费用（如历史 EIP 保有费） */
+  account_other_mtd?: number | null
   /** 预计实付（所属国际站账号整月预测 < $0.50 免单时为 0；其余等于 projected_month） */
   projected_payable: number | null
   /** 所属账号的免单门槛（国际站 0.5，国内 null） */
@@ -674,6 +683,9 @@ export type CostCurve = {
   month_days: number
   month_to_date: number
   projected_month: number
+  account_scope?: boolean
+  instance_month_to_date?: number
+  account_other_mtd?: number
   ledger_cutoff_hours: number
   today_billed: boolean
   today_compute_hours?: number

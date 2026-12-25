@@ -180,7 +180,7 @@ def config_view(config: dict[str, str] | None = None) -> dict[str, Any]:
     except ValueError:
         intl_target = DEFAULT_INTL_TARGET
     return {
-        "enabled": cfg.get("netprobe_enabled") == "1",
+        "enabled": cfg.get("netprobe_enabled", "1") == "1",
         "targets": parse_targets(cfg.get("netprobe_targets")),
         "intl_target": intl_target,
         "timeout": _clamp_int(cfg.get("netprobe_timeout"), 3, 2, 8),

@@ -236,10 +236,13 @@ def bss_endpoint(site: str) -> tuple[str, str]:
 
 BSS_VERSION = "2017-12-14"
 BALANCE_TTL = 6 * 3600
+OVERVIEW_BILL_TTL = 60
 
 # key: sha256(ak:site) 前 20 位 —— 不把明文 AccessKey 留在内存字典的键里
 _balance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _balance_lock = threading.Lock()
+_overview_bill_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_overview_bill_lock = threading.Lock()
 
 
 def _cache_key(account: dict) -> str:
@@ -381,6 +384,103 @@ def get_instance_bill(account: dict, cycle: str) -> dict[str, Any]:
         if not next_token:
             break
     return {"total": round(total, 2), "site": site}
+
+
+def get_account_bill_overview(
+    account: dict, cycle: str, *, force: bool = False
+) -> dict[str, Any]:
+    """账号级指定账期（YYYY-MM）的月账单汇总，对齐阿里云官网 Billing → 月账单汇总。
+
+    - 优先调用 QueryBillOverview（包含各产品抹零优惠 RoundDownDiscount，金额与官网汇总完全一致）；
+    - 若 RAM 策略缺少 bss:QueryBillOverview 权限，自动回退到账号级 DescribeInstanceBill(MONTHLY)
+      （不传 InstanceID，汇总该账号所有产品消费，剔除 WipeZero 行）。
+    返回 {"total": float, "site": str, "currency": str, "source": str}。
+    """
+    if settings.DRY_RUN:
+        state = _mock(account)
+        return {
+            "total": round(float(state["cost"]), 2),
+            "site": str(account.get("site") or "china"),
+            "currency": state["currency"],
+            "source": "mock",
+        }
+
+    cache_k = f"{_cache_key(account)}:{cycle}"
+    now = time.time()
+    if not force:
+        with _overview_bill_lock:
+            cached = _overview_bill_cache.get(cache_k)
+            if cached and now - cached[0] < OVERVIEW_BILL_TTL:
+                return dict(cached[1])
+
+    site = str(account.get("site") or "china")
+    currency = ""
+    total = 0.0
+    source = "overview"
+    try:
+        data, site = _bss_with_site_fallback(
+            account, "QueryBillOverview", {"BillingCycle": cycle}
+        )
+        items = (data.get("Data") or {}).get("Items") or []
+        if isinstance(items, dict):
+            items = items.get("Item") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("Item") or item.get("ItemName") or "").strip().lower() == "wipezero":
+                continue
+            if not currency and item.get("Currency"):
+                currency = str(item.get("Currency") or "").strip()
+            try:
+                total += float(item.get("PretaxAmount") or 0)
+            except (TypeError, ValueError):
+                continue
+    except Exception as ov_exc:  # noqa: BLE001
+        # 兼容只给了 bss:DescribeInstanceBill 权限的最小 RAM 策略：回退到全账号月明细汇总
+        source = "monthly_bill"
+        total = 0.0
+        next_token = ""
+        try:
+            for _ in range(100):
+                params = {
+                    "BillingCycle": cycle,
+                    "Granularity": "MONTHLY",
+                    "MaxResults": "300",
+                }
+                if next_token:
+                    params["NextToken"] = next_token
+                data, site = _bss_with_site_fallback(account, "DescribeInstanceBill", params)
+                items = (data.get("Data") or {}).get("Items") or []
+                if isinstance(items, dict):
+                    items = items.get("Item") or []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("Item") or item.get("ItemName") or "").strip().lower() == "wipezero":
+                        continue
+                    if not currency and item.get("Currency"):
+                        currency = str(item.get("Currency") or "").strip()
+                    try:
+                        total += float(item.get("PretaxAmount") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                next_token = str((data.get("Data") or {}).get("NextToken") or "")
+                if not next_token:
+                    break
+        except Exception:  # noqa: BLE001
+            raise AliyunError(f"月账单汇总查询失败：{brief_error(ov_exc)}") from ov_exc
+
+    if not currency:
+        currency = "USD" if site == "international" else "CNY"
+    value = {
+        "total": round(total, 2),
+        "site": site,
+        "currency": currency,
+        "source": source,
+    }
+    with _overview_bill_lock:
+        _overview_bill_cache[cache_k] = (now, value)
+    return dict(value)
 
 
 def get_account_bill_daily(account: dict, day: str) -> tuple[list[dict[str, Any]], str]:

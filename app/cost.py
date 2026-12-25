@@ -540,16 +540,57 @@ def _save_state(
     error: str,
     error_at: int,
     owner_id: str = "",
+    overview_mtd: float | None = None,
+    overview_cycle: str = "",
 ) -> None:
     db.execute(
-        "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id) "
-        "VALUES(?,?,?,?,?,?,?,?) "
+        "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(account_key) DO UPDATE SET "
         "site=excluded.site, currency=excluded.currency, fetched_at=excluded.fetched_at, "
         "last_day=excluded.last_day, error=excluded.error, error_at=excluded.error_at, "
-        "owner_id=CASE WHEN excluded.owner_id<>'' THEN excluded.owner_id ELSE cost_accounts.owner_id END",
-        (key, site, currency, fetched_at, last_day, error, error_at, owner_id),
+        "owner_id=CASE WHEN excluded.owner_id<>'' THEN excluded.owner_id ELSE cost_accounts.owner_id END, "
+        "overview_mtd=CASE WHEN excluded.overview_mtd IS NOT NULL THEN excluded.overview_mtd ELSE cost_accounts.overview_mtd END, "
+        "overview_cycle=CASE WHEN excluded.overview_cycle<>'' THEN excluded.overview_cycle ELSE cost_accounts.overview_cycle END",
+        (key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle),
     )
+
+
+def record_account_overview(
+    server: dict[str, Any],
+    cycle: str,
+    *,
+    total: float,
+    site: str = "",
+    currency: str = "",
+) -> None:
+    """把 QueryBillOverview 拿到的官网月账单汇总写入 cost_accounts，供费用分析与总览实时对齐。"""
+    key = account_key(server)
+    eff_site = repo.normalize_site(site or server.get("site"))
+    eff_cur = str(currency or "").strip() or ("USD" if eff_site == "international" else "CNY")
+    val = round(float(total), 2)
+    existing = db.query_one("SELECT owner_id, site FROM cost_accounts WHERE account_key=?", (key,))
+    if existing:
+        db.execute(
+            "UPDATE cost_accounts SET overview_mtd=?, overview_cycle=?, "
+            "site=CASE WHEN ?<>'' THEN ? ELSE site END, "
+            "currency=CASE WHEN ?<>'' THEN ? ELSE currency END "
+            "WHERE account_key=?",
+            (val, cycle, eff_site, eff_site, eff_cur, eff_cur, key),
+        )
+        owner = str(existing["owner_id"] or "").strip()
+        if owner:
+            db.execute(
+                "UPDATE cost_accounts SET overview_mtd=?, overview_cycle=? "
+                "WHERE owner_id=? AND site=?",
+                (val, cycle, owner, eff_site),
+            )
+    else:
+        db.execute(
+            "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle) "
+            "VALUES(?,?,?,0,'','',0,'',?,?)",
+            (key, eff_site, eff_cur, val, cycle),
+        )
 
 
 def _extract_owner(raw_rows: list[dict[str, Any]]) -> str:
@@ -666,8 +707,29 @@ def refresh_account(
         fetched += 1
 
     error = errors[0] if errors else ""
+    overview_mtd: float | None = None
+    overview_cycle = ""
+    cur_cycle = billing.current_cycle(config)
+    try:
+        ov = aliyun.get_account_bill_overview(account, cur_cycle, force=True)
+        overview_mtd = float(ov.get("total") or 0.0)
+        overview_cycle = cur_cycle
+        if ov.get("site"):
+            site = str(ov["site"])
+        if ov.get("currency"):
+            currency = str(ov["currency"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("费用分析拉取月账单汇总失败 account=%s: %s", key, exc)
     if not currency:
         currency = _currency_of(key) or ("USD" if site == "international" else "CNY")
+    if overview_mtd is not None:
+        for srv in servers:
+            db.execute(
+                "UPDATE servers SET monthly_cost=?, billing_cycle=?, "
+                "billing_currency=CASE WHEN ?<>'' THEN ? ELSE billing_currency END "
+                "WHERE id=?",
+                (round(overview_mtd, 2), cur_cycle, currency, currency, int(srv["id"])),
+            )
     _save_state(
         key,
         site=site,
@@ -677,6 +739,8 @@ def refresh_account(
         error=error,
         error_at=now if error else 0,
         owner_id=owner_id,
+        overview_mtd=overview_mtd,
+        overview_cycle=overview_cycle,
     )
     return {"account": key, "fetched": fetched, "error": error} if error else {"account": key, "fetched": fetched}
 
@@ -1814,10 +1878,27 @@ def _account_summary(
     else:
         today_units = 1.0
     remaining_day_units = future_days + today_units + acct_gap_days
-    projected = mtd + member_remaining + extra_daily_avg * remaining_day_units if observed else None
-    pool_projected = pool_mtd + pool_member_remaining + extra_daily_avg * remaining_day_units if observed else None
-    target_line = target_line_for(key, site, currency, targets)
     info = state or {}
+    # 若已拿到阿里云官网「月账单汇总（QueryBillOverview）」且属于当月，优先以官网汇总作为权威已出值
+    raw_ov_mtd = info.get("overview_mtd")
+    has_overview = raw_ov_mtd is not None and str(info.get("overview_cycle") or "") == cycle
+    if has_overview:
+        ov_val = max(0.0, float(raw_ov_mtd))
+        delta = ov_val - mtd
+        mtd = ov_val
+        pool_mtd = ov_val if not targeted_ids else max(0.0, pool_mtd + delta)
+    has_acct_base = bool(observed or has_overview)
+    projected = (
+        max(mtd, mtd + member_remaining + extra_daily_avg * remaining_day_units)
+        if has_acct_base
+        else None
+    )
+    pool_projected = (
+        max(pool_mtd, pool_mtd + pool_member_remaining + extra_daily_avg * remaining_day_units)
+        if has_acct_base
+        else None
+    )
+    target_line = target_line_for(key, site, currency, targets)
     unique_instances = {
         (str(server.get("instance_id") or "") or f"sid:{server.get('id')}") for server in servers
     }
@@ -1833,7 +1914,7 @@ def _account_summary(
         "currency": currency,
         "target_line": target_line,
         "instance_count": len(unique_instances),
-        "month_to_date": round(mtd, 6) if observed else None,
+        "month_to_date": round(mtd, 6) if has_acct_base else None,
         "projected_month": round(projected, 6) if projected is not None else None,
         # 国际站单月消费低于 $0.50 豁免：给出折前预测与预计实付（账号级）
         "waiver_threshold": waiver_threshold,
@@ -1928,9 +2009,19 @@ def item_curve(server_id: int) -> dict[str, Any]:
 
     today_s = today.isoformat()
     inst_id = str(server.get("instance_id") or "")
-    inst_rows = [row for row in rows if str(row.get("instance_id") or "") == inst_id]
+    acct_servers = [
+        s for s in servers if _account_identity(account_key(s), states.get(account_key(s))) == ident
+    ]
+    unique_acct_iids = {
+        (str(s.get("instance_id") or "") or f"sid:{s.get('id')}") for s in acct_servers
+    }
+    account_scope = len(unique_acct_iids) <= 1
+
+    inst_mtd = float(profile.get("month_to_date") or 0.0)
+    inst_projected = float(profile.get("projected_month") or inst_mtd)
+    curve_rows = rows if account_scope else [row for row in rows if str(row.get("instance_id") or "") == inst_id]
     daily_pay: dict[int, float] = {}
-    for row in inst_rows:
+    for row in curve_rows:
         day_s = str(row.get("billing_date") or "")
         if not day_s.startswith(cycle) or day_s > today_s:
             continue
@@ -1940,15 +2031,39 @@ def item_curve(server_id: int) -> dict[str, Any]:
             continue
         daily_pay[day_num] = daily_pay.get(day_num, 0.0) + _f(row.get("pretax_amount"))
 
-    mtd = float(profile.get("month_to_date") or 0.0)
-    projected = float(profile.get("projected_month") or mtd)
+    if account_scope:
+        profile_with_meta = {
+            **profile,
+            "server_id": int(server["id"]),
+            "instance_id": inst_id,
+            "target_source": target_source,
+        }
+        acct_sum = _account_summary(
+            canonical,
+            acct_servers or [server],
+            rows,
+            state,
+            today=today,
+            cycle=cycle,
+            month_days=month_days,
+            price_days=price_days,
+            targets=targets,
+            member_items=[profile_with_meta],
+            now_hours=now_hours,
+        )
+        mtd = float(acct_sum.get("month_to_date") if acct_sum.get("month_to_date") is not None else inst_mtd)
+        projected = float(acct_sum.get("projected_month") if acct_sum.get("projected_month") is not None else inst_projected)
+    else:
+        mtd = inst_mtd
+        projected = inst_projected
+    account_other_mtd = round(max(0.0, mtd - inst_mtd), 6) if account_scope else 0.0
     actual: list[dict[str, Any]] = []
     cum = 0.0
     for day in range(1, today.day + 1):
         if day == today.day:
             cum = mtd
         else:
-            cum += daily_pay.get(day, 0.0)
+            cum = min(mtd, cum + daily_pay.get(day, 0.0))
         actual.append({"day": day, "date": f"{cycle}-{day:02d}", "value": round(cum, 6)})
 
     segs_by_day: dict[int, list[tuple[float, float]]] = dict(
@@ -2016,6 +2131,9 @@ def item_curve(server_id: int) -> dict[str, Any]:
         "month_days": month_days,
         "month_to_date": round(mtd, 6),
         "projected_month": round(projected, 6),
+        "account_scope": account_scope,
+        "instance_month_to_date": round(inst_mtd, 6),
+        "account_other_mtd": account_other_mtd,
         "ledger_cutoff_hours": cutoff,
         "today_billed": bool(profile.get("today_billed")),
         "today_compute_hours": round(today_compute_h, 2),
@@ -2167,7 +2285,24 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
             summary_by_key[key] = summary
     for item in items:
         acct = summary_by_key.get(str(item["account_key"])) or {}
+        acct_inst_count = int(acct.get("instance_count") or 1)
+        inst_mtd = item.get("month_to_date")
+        inst_proj = item.get("projected_month")
+        item["instance_month_to_date"] = inst_mtd
+        item["instance_projected_month"] = inst_proj
+        item["account_instance_count"] = acct_inst_count
+        item["account_month_to_date"] = acct.get("month_to_date")
         item["account_projected_month"] = acct.get("projected_month")
+        # 单实例账号直接按阿里云官网「月账单汇总」口径展示已出与预测，避免与官网汇总和进度条打架；
+        # 同账号多实例仍保留各实例独立费用，同时通过 account_* 字段透出账号汇总。
+        if acct_inst_count == 1 and acct.get("month_to_date") is not None:
+            acct_mtd = float(acct["month_to_date"])
+            item["month_to_date"] = acct["month_to_date"]
+            if acct.get("projected_month") is not None:
+                item["projected_month"] = acct["projected_month"]
+            item["account_other_mtd"] = round(max(0.0, acct_mtd - float(inst_mtd or 0.0)), 6)
+        else:
+            item["account_other_mtd"] = 0.0
         # 国际站按账号整月消费判免单（< $0.50）：账号合计低于门槛时，各成员预计实付为 0
         threshold = acct.get("waiver_threshold")
         item["waiver_threshold"] = threshold
@@ -2233,6 +2368,8 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
                     cum_cur[c] = cur_mtd.get(c, cum_cur[c] + daily_by_cur[c].get(dnum, 0.0))
                 else:
                     cum_cur[c] += daily_by_cur[c].get(dnum, 0.0)
+                    if c in cur_mtd:
+                        cum_cur[c] = min(cum_cur[c], cur_mtd[c])
                 vals[c] = round(cum_cur[c], 4)
             else:
                 ratio = (dnum - today.day) / future_span

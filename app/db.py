@@ -366,7 +366,9 @@ CREATE TABLE IF NOT EXISTS cost_accounts (
     last_day    TEXT NOT NULL DEFAULT '',
     error       TEXT NOT NULL DEFAULT '',
     error_at    INTEGER NOT NULL DEFAULT 0,
-    owner_id    TEXT NOT NULL DEFAULT ''
+    owner_id    TEXT NOT NULL DEFAULT '',
+    overview_mtd REAL,
+    overview_cycle TEXT NOT NULL DEFAULT ''
 );
 
 -- 反向探针：每台实例的独立开关（默认关闭）、实时延迟、逐级阻断确认计数与自动处置熔断记录。
@@ -425,8 +427,8 @@ DEFAULTS: dict[str, str] = {
     "cost_price_days": "7",
     # 内部记录：上一次自动重新分析的本地日期（YYYY-MM-DD），保证每天只跑一次
     "cost_last_auto_day": "",
-    # 反向三网探活：默认关闭，默认上海三网节点（Zstatic CDN），默认仅告警不自动换 IP
-    "netprobe_enabled": "0",
+    # 反向三网探活：总开关默认开启（单台实例默认关闭，按需勾选），默认上海三网节点（Zstatic CDN），默认仅告警不自动换 IP
+    "netprobe_enabled": "1",
     "netprobe_targets": (
         '[{"id":"sh-ct","label":"上海电信","host":"sh-ct-v4.ip.zstaticcdn.com","port":80},'
         '{"id":"sh-cu","label":"上海联通","host":"sh-cu-v4.ip.zstaticcdn.com","port":80},'
@@ -615,6 +617,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "cost_accounts": {
             # 账单里的 OwnerID：同一阿里云账号用不同 RAM 子账号（不同 AK）接入时按它归并
             "owner_id": "TEXT NOT NULL DEFAULT ''",
+            # 阿里云 Billing → 月账单汇总（QueryBillOverview）权威已出金额与对应账期
+            "overview_mtd": "REAL",
+            "overview_cycle": "TEXT NOT NULL DEFAULT ''",
         },
         "bill_daily": {
             # 计费项稳定标识（BillingItemCode），不受账单语言影响；老数据补空串由名称兜底
