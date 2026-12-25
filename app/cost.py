@@ -54,7 +54,7 @@ import urllib.request
 from collections import defaultdict
 from typing import Any
 
-from . import aliyun, billing, db, repo
+from . import aliyun, billing, db, repo, settings
 
 log = logging.getLogger("cdt-management.cost")
 

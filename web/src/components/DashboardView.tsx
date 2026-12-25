@@ -48,6 +48,31 @@ function clockText(hours: number | null | undefined): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
 
+function niceAxisStep(rawMax: number, intervals = 3, headroom = 1.15): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 1
+  const target = (rawMax * headroom) / intervals
+  if (target < 1) {
+    for (const s of [0.1, 0.2, 0.5, 1]) {
+      if (s >= target - 1e-9) return s
+    }
+    return 1
+  }
+  const exp = Math.floor(Math.log10(target))
+  const mag = 10 ** exp
+  const candidates = exp === 0 ? [1, 2, 3, 4, 5, 6, 8, 10] : [1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10]
+  for (const c of candidates) {
+    const step = c * mag
+    if (step >= target - 1e-9) return step
+  }
+  return 10 * mag
+}
+
+function fmtAxisTick(val: number): string {
+  if (Math.abs(val) < 1e-9) return '0'
+  if (Math.abs(val - Math.round(val)) < 1e-6) return String(Math.round(val))
+  return Number(val.toFixed(1)).toString()
+}
+
 export default function DashboardView({
   overview,
   onNavigate,
@@ -182,8 +207,7 @@ export default function DashboardView({
       const sum = layers.reduce((acc, l) => acc + (l.data[i] ?? 0), 0)
       if (sum > rawMax) rawMax = sum
     }
-    const yUnit = !isDelta || rawMax >= 30 ? 50 : 5
-    const yStep = Math.max(yUnit, Math.ceil((rawMax * 1.12) / 3 / yUnit) * yUnit)
+    const yStep = niceAxisStep(rawMax, 3, 1.15)
     const maxVal = yStep * 3
     const periodTotal =
       trafficSummary?.period_total_gb !== undefined
@@ -346,8 +370,8 @@ export default function DashboardView({
       0,
       points.reduce((last, p, i) => (!p.isForecast ? i : last), 0),
     )
-    const rawCostMax = Math.max(...points.map((p) => p.totalCNY), 1)
-    const costStep = Math.max(5, Math.ceil((rawCostMax * 1.12) / 3 / 5) * 5)
+    const rawCostMax = Math.max(...points.map((p) => p.totalCNY), 0)
+    const costStep = niceAxisStep(rawCostMax, 3, 1.25)
     const maxCurve = costStep * 3
 
     return {
@@ -444,7 +468,7 @@ export default function DashboardView({
                 fontSize={10.5}
                 className="mono"
               >
-                {Math.round(val)}
+                {fmtAxisTick(val)}
               </text>
             </g>
           )
@@ -591,8 +615,12 @@ export default function DashboardView({
       splitRight > endLeft - 8 &&
       Math.abs(splitLabelY - endLabelY) < 16
     ) {
-      // 月末临近预测标签时自动下移到曲线下方空白处，彻底避免叠字
-      splitLabelY = Math.min(padT + plotH - 6, Math.max(splitY + 17, endLabelY + 17))
+      // 优先上移到预测标签上方（红线左上方为空白区，不压曲线）；顶部空间不足再下移
+      if (endLabelY - 15 >= padT + 9) {
+        splitLabelY = endLabelY - 15
+      } else {
+        splitLabelY = Math.min(padT + plotH - 6, Math.max(splitY + 19, endLabelY + 17))
+      }
     }
 
     return (
@@ -629,7 +657,7 @@ export default function DashboardView({
                 fontSize={10.5}
                 className="mono"
               >
-                ¥{Math.round(val)}
+                ¥{fmtAxisTick(val)}
               </text>
             </g>
           )
@@ -665,6 +693,10 @@ export default function DashboardView({
             y={splitLabelY}
             textAnchor={splitAnchor}
             fill={roseCol}
+            stroke="var(--bg-surface)"
+            strokeWidth={3.5}
+            strokeLinejoin="round"
+            style={{ paintOrder: 'stroke' }}
             fontSize={10.5}
             fontWeight={650}
             className="mono"
@@ -681,6 +713,10 @@ export default function DashboardView({
                 y={endLabelY}
                 textAnchor="end"
                 fill={amberCol}
+                stroke="var(--bg-surface)"
+                strokeWidth={3.5}
+                strokeLinejoin="round"
+                style={{ paintOrder: 'stroke' }}
                 fontSize={10.5}
                 fontWeight={650}
                 className="mono"
