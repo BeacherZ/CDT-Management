@@ -77,6 +77,26 @@ function fmtAxisTick(val: number): string {
   return Number(val.toFixed(1)).toString()
 }
 
+const SS_TRAFFIC_PREFIX = 'cdt:dash:traffic:'
+const SS_COST_KEY = 'cdt:dash:cost'
+
+function readSessionJson<T>(key: string): T | null {
+  try {
+    const raw = window.sessionStorage.getItem(key)
+    return raw ? (JSON.parse(raw) as T) : null
+  } catch {
+    return null
+  }
+}
+
+function writeSessionJson(key: string, value: unknown): void {
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    /* 隐私模式或配额受限时静默忽略 */
+  }
+}
+
 export default function DashboardView({
   overview,
   onNavigate,
@@ -89,8 +109,20 @@ export default function DashboardView({
   onSelectServer: (server: Overview['servers'][number]) => void
 }) {
   const [chartRange, setChartRange] = useState<'24h' | '7d' | 'month'>('month')
-  const [trafficSummary, setTrafficSummary] = useState<TrafficSummary | null>(null)
-  const [costSnap, setCostSnap] = useState<CostSnapshot | null>(null)
+  const [trafficByRange, setTrafficByRange] = useState<
+    Record<'24h' | '7d' | 'month', TrafficSummary | null>
+  >(() => ({
+    '24h': readSessionJson<TrafficSummary>(`${SS_TRAFFIC_PREFIX}24h`),
+    '7d': readSessionJson<TrafficSummary>(`${SS_TRAFFIC_PREFIX}7d`),
+    month: readSessionJson<TrafficSummary>(`${SS_TRAFFIC_PREFIX}month`),
+  }))
+  const [costSnap, setCostSnap] = useState<CostSnapshot | null>(() =>
+    readSessionJson<CostSnapshot>(SS_COST_KEY),
+  )
+  const [trafficFailed, setTrafficFailed] = useState(false)
+  const [costReady, setCostReady] = useState<boolean>(
+    () => readSessionJson<CostSnapshot>(SS_COST_KEY) !== null,
+  )
   const [convertUSD, setConvertUSD] = useState(false)
   const [trafficHover, setTrafficHover] = useState<{ idx: number; svgX: number } | null>(null)
   const [costHover, setCostHover] = useState<{ idx: number; svgX: number } | null>(null)
@@ -101,25 +133,55 @@ export default function DashboardView({
   const isDark =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
 
+  // 并行预取 24H / 7天 / 本月 三个时间刻度并写入 sessionStorage：
+  // 刷新主页、子界面切回总览、以及切换三个刻度均零等待、零跳动
   useEffect(() => {
     let cancelled = false
-    api<TrafficSummary>(`/api/v1/traffic/summary?range=${chartRange}`)
-      .then((res) => {
-        if (!cancelled) setTrafficSummary(res)
-      })
-      .catch(() => {})
+    const ranges: ('month' | '7d' | '24h')[] = ['month', '7d', '24h']
+    Promise.allSettled(
+      ranges.map((r) =>
+        api<TrafficSummary>(`/api/v1/traffic/summary?range=${r}`).then((res) => {
+          writeSessionJson(`${SS_TRAFFIC_PREFIX}${r}`, res)
+          return { r, res }
+        }),
+      ),
+    ).then((results) => {
+      if (cancelled) return
+      let anyOk = false
+      const patch: Partial<Record<'24h' | '7d' | 'month', TrafficSummary>> = {}
+      for (const item of results) {
+        if (item.status === 'fulfilled') {
+          anyOk = true
+          patch[item.value.r] = item.value.res
+        }
+      }
+      if (anyOk) {
+        setTrafficByRange((prev) => ({ ...prev, ...patch }))
+        setTrafficFailed(false)
+      } else {
+        setTrafficFailed(true)
+      }
+    })
     return () => {
       cancelled = true
     }
-  }, [chartRange, overview.now_ts])
+  }, [overview.now_ts])
+
+  const trafficSummary = trafficByRange[chartRange]
+  const trafficReady = trafficSummary !== null || trafficFailed
 
   useEffect(() => {
     let cancelled = false
     api<CostSnapshot>('/api/v1/cost')
       .then((res) => {
-        if (!cancelled) setCostSnap(res)
+        if (cancelled) return
+        setCostSnap(res)
+        setCostReady(true)
+        writeSessionJson(SS_COST_KEY, res)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) setCostReady(true)
+      })
     return () => {
       cancelled = true
     }
@@ -496,7 +558,7 @@ export default function DashboardView({
             </g>
           )
         })}
-        {builtLayers.map((layer, idx) => {
+        {trafficReady && builtLayers.map((layer, idx) => {
           const topD = smoothPath(layer.topPts)
           const botD = smoothPath([...layer.botPts].reverse()).replace(/^M/, 'L')
           return (
@@ -639,7 +701,7 @@ export default function DashboardView({
       Math.abs(splitLabelY - endLabelY) < 16
     ) {
       // 优先上移到预测标签上方（红线左上方为空白区，不压曲线）；顶部空间不足再下移
-      if (endLabelY - 15 >= padT + 9) {
+      if (endLabelY - 15 >= padT + 4) {
         splitLabelY = endLabelY - 15
       } else {
         splitLabelY = Math.min(padT + plotH - 6, Math.max(splitY + 19, endLabelY + 17))
@@ -685,57 +747,39 @@ export default function DashboardView({
             </g>
           )
         })}
-        {actualArea && <path d={actualArea} fill="url(#dash-cost-act)" />}
-        {forecastArea && <path d={forecastArea} fill="url(#dash-cost-pred)" />}
-        {actualLine && (
-          <path d={actualLine} fill="none" stroke={roseCol} strokeWidth={2.2} strokeLinecap="round" />
-        )}
-        {forecastLine && (
-          <path
-            d={forecastLine}
-            fill="none"
-            stroke={amberCol}
-            strokeWidth={2.2}
-            strokeDasharray="5 4"
-            strokeLinecap="round"
-          />
-        )}
-        <line
-          x1={splitX}
-          y1={padT}
-          x2={splitX}
-          y2={padT + plotH}
-          stroke="var(--border-strong)"
-          strokeDasharray="3 3"
-          strokeWidth={1.2}
-        />
-        <circle cx={splitX} cy={splitY} r={3.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={2.2} />
-        <g pointerEvents="none">
-          <text
-            x={splitLabelX}
-            y={splitLabelY}
-            textAnchor={splitAnchor}
-            fill={roseCol}
-            stroke="var(--bg-surface)"
-            strokeWidth={3.5}
-            strokeLinejoin="round"
-            style={{ paintOrder: 'stroke' }}
-            fontSize={10.5}
-            fontWeight={650}
-            className="mono"
-          >
-            {splitText}
-          </text>
-        </g>
-        {hasEndLabel && (
+        {costReady && (
           <>
-            <circle cx={endX} cy={endY} r={3.6} fill={amberCol} stroke="var(--bg-surface)" strokeWidth={1.8} />
+            {actualArea && <path d={actualArea} fill="url(#dash-cost-act)" />}
+            {forecastArea && <path d={forecastArea} fill="url(#dash-cost-pred)" />}
+            {actualLine && (
+              <path d={actualLine} fill="none" stroke={roseCol} strokeWidth={2.2} strokeLinecap="round" />
+            )}
+            {forecastLine && (
+              <path
+                d={forecastLine}
+                fill="none"
+                stroke={amberCol}
+                strokeWidth={2.2}
+                strokeDasharray="5 4"
+                strokeLinecap="round"
+              />
+            )}
+            <line
+              x1={splitX}
+              y1={padT}
+              x2={splitX}
+              y2={padT + plotH}
+              stroke="var(--border-strong)"
+              strokeDasharray="3 3"
+              strokeWidth={1.2}
+            />
+            <circle cx={splitX} cy={splitY} r={3.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={2.2} />
             <g pointerEvents="none">
               <text
-                x={endLabelX}
-                y={endLabelY}
-                textAnchor="end"
-                fill={amberCol}
+                x={splitLabelX}
+                y={splitLabelY}
+                textAnchor={splitAnchor}
+                fill={roseCol}
                 stroke="var(--bg-surface)"
                 strokeWidth={3.5}
                 strokeLinejoin="round"
@@ -744,9 +788,31 @@ export default function DashboardView({
                 fontWeight={650}
                 className="mono"
               >
-                {endText}
+                {splitText}
               </text>
             </g>
+            {hasEndLabel && (
+              <>
+                <circle cx={endX} cy={endY} r={3.6} fill={amberCol} stroke="var(--bg-surface)" strokeWidth={1.8} />
+                <g pointerEvents="none">
+                  <text
+                    x={endLabelX}
+                    y={endLabelY}
+                    textAnchor="end"
+                    fill={amberCol}
+                    stroke="var(--bg-surface)"
+                    strokeWidth={3.5}
+                    strokeLinejoin="round"
+                    style={{ paintOrder: 'stroke' }}
+                    fontSize={10.5}
+                    fontWeight={650}
+                    className="mono"
+                  >
+                    {endText}
+                  </text>
+                </g>
+              </>
+            )}
           </>
         )}
         {points.map((p, idx) =>

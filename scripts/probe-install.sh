@@ -1761,6 +1761,20 @@ else
   MONTH_SUB="${MONTH_SUB}）"
 fi
 
+NP_SUMMARY="已就绪（未开启，可在面板「模块 → 反向探针」按需开启）"
+if [ -f "$LIB_DIR/targets.json" ]; then
+  _np_en="$(jq -r 'if .enabled then "1" else "0" end' "$LIB_DIR/targets.json" 2>/dev/null || echo 0)"
+  _np_cnt="$(jq -r '(.targets // []) | length' "$LIB_DIR/targets.json" 2>/dev/null || echo 0)"
+  _np_names="$(jq -r '(.targets // []) | map(.label // .host) | join(" / ")' "$LIB_DIR/targets.json" 2>/dev/null || true)"
+  if [ "$_np_en" = "1" ]; then
+    if [ -n "$_np_names" ]; then
+      NP_SUMMARY="已启用 · ${_np_cnt} 个节点（${_np_names}）"
+    else
+      NP_SUMMARY="已启用 · ${_np_cnt} 个国内节点（随心跳自动探测）"
+    fi
+  fi
+fi
+
 echo
 printf '  %s── 安装完成 ──%s\n' "$C_GB" "$C_R"
 if awk -v q="$QUOTA" 'BEGIN{exit !(q>0)}'; then QUOTA_TXT=" · ${QUOTA} GB/月"; else QUOTA_TXT=""; fi
@@ -1770,4 +1784,5 @@ printf '  %s网卡%s    %s\n' "$C_C" "$C_R" "${IFACE_CSV}${MODE_TXT}"
 printf '  %svnstat%s  %s\n' "$C_C" "$C_R" "${VN_VER} · ${VN_RUN} · 落库 ${INTERVAL_TXT} · ${TZ_STATE}"
 printf '  %s本月%s    %s%s\n' "$C_C" "$C_R" "$MONTH_MAIN" "$MONTH_SUB"
 printf '  %s上报%s    %s\n' "$C_C" "$C_R" "${SCHED_TXT} · ${REPORT_TXT}"
+printf '  %s探活%s    %s\n' "$C_C" "$C_R" "$NP_SUMMARY"
 echo
