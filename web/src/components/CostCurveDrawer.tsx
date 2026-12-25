@@ -41,14 +41,11 @@ function CurveChart({ curve }: { curve: CostCurve }) {
     M.top + plotH - (Math.max(0, value) / yMax) * plotH
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1]
-  // 每 5 天一个分段刻度（1、5、10、15、20、25、月末）
+  // 每 5 天一个分段刻度（1、5、10、15、20、25、月末）；横坐标不单独插播非 5 倍数的当日日期
   const segmentDays = [...new Set<number>([1, 5, 10, 15, 20, 25, curve.month_days])]
     .filter((day) => day >= 1 && day <= curve.month_days)
     .sort((a, b) => a - b)
-  const todayOnTick = segmentDays.includes(curve.today_day)
   const xTicks = segmentDays
-  // 当天日期与其他刻度同一行，仅加粗
-  const todayTickY = H - M.bottom + 18
   // 当天及以前取已出累计，之后取预测累计；同时算当天费用
   const ordered = [
     ...curve.actual.map((p) => ({ day: p.day, date: p.date, value: p.value, kind: 'actual' as const })),
@@ -63,9 +60,13 @@ function CurveChart({ curve }: { curve: CostCurve }) {
     const prev = idx > 0 ? ordered[idx - 1].value : 0
     const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
     const wd = WEEKDAYS[new Date(`${hit.date}T00:00:00`).getDay()] ?? ''
+    const dayLabel =
+      hit.day === curve.today_day + 1
+        ? `今日剩余 + 明日预估 ${fmtLabel(hit.value - prev)}`
+        : `当日费用 ${fmtLabel(hit.value - prev)}`
     const lines = [
       `${hit.date} ${wd}`,
-      `当日费用 ${fmtLabel(hit.value - prev)}`,
+      dayLabel,
       `${hit.kind === 'actual' ? '已出累计' : '预测累计'} ${fmtLabel(hit.value)}`,
     ]
     if (curve.target_line !== null) {
@@ -88,34 +89,58 @@ function CurveChart({ curve }: { curve: CostCurve }) {
 
   const todayPt = { x: xOf(curve.today_day), y: yOf(curve.month_to_date) }
   const endPt = { x: xOf(curve.month_days), y: yOf(curve.projected_month) }
-  // 曲线经过 5 天断点日的真实值（当天及以前）与预测值（当天以后），保证与小点位置一致
-  const breakDays = [...new Set([...segmentDays, curve.today_day])].sort((a, b) => a - b)
-  const chain = breakDays
-    .map((day) =>
-      day === curve.today_day
-        ? { day, date: curve.today, value: curve.month_to_date, kind: 'actual' as const }
-        : pointAt(day),
-    )
-    .filter((p): p is NonNullable<typeof p> => p !== null)
-  const actualChain = chain.filter((p) => p.day <= curve.today_day)
-  const forecastChain = chain.filter((p) => p.day >= curve.today_day)
+  const isLastDay = curve.today_day >= curve.month_days
+  // 曲线经过每日真实点与预测点，悬停任意一天热区都精确落在曲线上
+  const actualChain = ordered.filter((p) => p.day <= curve.today_day)
+  const forecastChain = isLastDay
+    ? curve.projected_month > curve.month_to_date + 1e-6
+      ? [
+          { day: curve.today_day, date: curve.today, value: curve.month_to_date, kind: 'actual' as const },
+          { day: curve.month_days, date: curve.today, value: curve.projected_month, kind: 'forecast' as const },
+        ]
+      : []
+    : [
+        { day: curve.today_day, date: curve.today, value: curve.month_to_date, kind: 'actual' as const },
+        ...ordered.filter((p) => p.day > curve.today_day),
+      ]
   const actualPath = actualChain
     .map((p) => `${xOf(p.day).toFixed(1)},${yOf(p.value).toFixed(1)}`)
     .join(' ')
   const forecastPath = forecastChain
     .map((p) => `${xOf(p.day).toFixed(1)},${yOf(p.value).toFixed(1)}`)
     .join(' ')
-  // 已出标签放左上角（曲线向右上走，左上最空），离左边界太近时改放点下方
-  const todayTooLeft = curve.today_day < curve.month_days * 0.16
+  // 已出标签放左上角（曲线向右上走，左上最空），离左边界太近时改放点下方；
+  // 月末临近预测标签（或月末最后一天）时，做二维边界碰撞检测，自动下移至曲线下方空白处防叠字
+  const estW = (s: string) =>
+    Array.from(s).reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 12.5 : 7.5), 0)
+  const todayText = `${curve.today_day}日 已出 ${fmtLabel(curve.month_to_date)}`
+  const endText = `预测 ${fmtLabel(curve.projected_month)}`
+  const todayW = estW(todayText)
+  const endW = estW(endText)
+  const todayTooLeft = todayPt.x - 9 - todayW < M.left
   const todayAnchor = todayTooLeft ? 'start' : 'end'
   const todayDX = todayTooLeft ? 8 : -9
-  const todayLabelY = todayTooLeft
-    ? todayPt.y + 20
-    : todayPt.y - 11 < 12
-      ? todayPt.y + 18
-      : todayPt.y - 11
-  // 预测标签置于月末点左上方，高出曲线，避免压线
+  const endLabelX = endPt.x + 10
   const endLabelY = endPt.y - 15 < 12 ? endPt.y + 18 : endPt.y - 15
+  let todayLabelY = isLastDay
+    ? Math.max(todayPt.y + 18, endLabelY + 18)
+    : todayTooLeft
+      ? todayPt.y + 20
+      : todayPt.y - 11 < 12
+        ? todayPt.y + 18
+        : todayPt.y - 11
+  const todayLeft = todayAnchor === 'end' ? todayPt.x + todayDX - todayW : todayPt.x + todayDX
+  const todayRight = todayAnchor === 'end' ? todayPt.x + todayDX : todayPt.x + todayDX + todayW
+  const endLeft = endLabelX - endW
+  const endRight = endLabelX
+  if (
+    !isLastDay &&
+    todayLeft < endRight + 10 &&
+    todayRight > endLeft - 10 &&
+    Math.abs(todayLabelY - endLabelY) < 18
+  ) {
+    todayLabelY = Math.min(M.top + plotH - 8, Math.max(todayPt.y + 18, endLabelY + 18))
+  }
 
   return (
     <div className="cost-curve-chart">
@@ -146,37 +171,18 @@ function CurveChart({ curve }: { curve: CostCurve }) {
             </g>
           )
         })}
-        {/* 横轴日期刻度（当天正好是 5 日断点时直接加粗该刻度） */}
-        {!todayOnTick && (
+        {/* 横轴日期刻度（固定按 5 的倍数取样，不额外插入非 5 倍数的当日刻度） */}
+        {xTicks.map((day) => (
           <text
-            x={todayPt.x}
-            y={todayTickY}
+            key={day}
+            x={xOf(day)}
+            y={H - M.bottom + 18}
             textAnchor="middle"
-            className="cost-curve-axis-label is-today"
+            className="cost-curve-axis-label"
           >
-            {curve.today_day}日
+            {day}日
           </text>
-        )}
-        {xTicks.map((day) => {
-          // 当天不在断点上且与某个断点挨着时，断点文字向外侧微移，避免叠字
-          const nudge =
-            !todayOnTick && Math.abs(day - curve.today_day) === 1
-              ? day > curve.today_day
-                ? 7
-                : -7
-              : 0
-          return (
-            <text
-              key={day}
-              x={xOf(day) + nudge}
-              y={H - M.bottom + 18}
-              textAnchor="middle"
-              className={`cost-curve-axis-label${day === curve.today_day ? ' is-today' : ''}`}
-            >
-              {day}日
-            </text>
-          )
-        })}
+        ))}
         {/* 目标上限参考线 */}
         {curve.target_line !== null && (
           <g>
@@ -264,17 +270,17 @@ function CurveChart({ curve }: { curve: CostCurve }) {
           textAnchor={todayAnchor}
           className="cost-curve-point-label"
         >
-          已出 {fmtLabel(curve.month_to_date)}
+          {todayText}
         </text>
         {/* 月末点：预测费用 */}
         <circle cx={endPt.x} cy={endPt.y} r={4.5} fill="var(--accent)" stroke="var(--panel-solid)" strokeWidth={2} />
         <text
-          x={endPt.x + 10}
+          x={endLabelX}
           y={endLabelY}
           textAnchor="end"
           className="cost-curve-point-label"
         >
-          预测 {fmtLabel(curve.projected_month)}
+          {endText}
         </text>
       </svg>
     </div>
@@ -352,9 +358,13 @@ export default function CostCurveDrawer({
               <span>本月已出</span>
               <strong className="tabular">{money2(curve.month_to_date)}</strong>
               <em>
-                {curve.today_billed
-                  ? `账本截至 ${clockText(curve.ledger_cutoff_hours)}`
-                  : `今日账单未出，从 ${clockText(curve.ledger_cutoff_hours)} 起算`}
+                {curve.unbilled_gap_days && curve.unbilled_gap_days > 0
+                  ? `含 ${curve.unbilled_gap_days} 天未拉取断档补算`
+                  : curve.today_billed
+                    ? curve.ledger_cutoff_hours > 0
+                      ? `账本截至 ${clockText(curve.ledger_cutoff_hours)}`
+                      : `今日已出 ${(curve.today_compute_hours ?? 0).toFixed(1)}h 计算`
+                    : '今日账单未出，按全天推算'}
               </em>
             </div>
             <div className="cost-curve-stat">
@@ -411,7 +421,7 @@ export default function CostCurveDrawer({
               )
             }
             return (
-              <div className="cost-curve-formula" title="按当前托管配置计算剩余开机/停机小时，乘以近 7 天平均单价">
+              <div className="cost-curve-formula" title={`按当前托管配置计算剩余开机/停机小时，乘以近 ${curve.price_days ?? 7} 天平均单价`}>
                 <span>预测 {money(curve.projected_month)}</span>
                 <span>=</span>
                 <span>{parts.join(' + ')}</span>

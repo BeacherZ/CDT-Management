@@ -345,7 +345,7 @@ export default function ShiftView({
                           </div>
                           <div className="slot-name">{server.label}</div>
                           <div className="slot-line">
-                            <Badge tone={statusTone(server.instance_status)}>
+                            <Badge tone={statusTone(server.instance_status)} pulse={server.instance_status === 'Running'}>
                               {statusLabel(server.instance_status, server.stopped_mode)}
                             </Badge>
                             <code>{server.instance_id ? mask.id(server.instance_id) : '未填实例'}</code>

@@ -187,7 +187,8 @@ SERVER_COLUMNS = (
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode, "
     "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
     "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, "
-    "net_mode, probe_token_hash, probe_token, probe_last_at, traffic_api_gb, traffic_probe_gb"
+    "net_mode, probe_token_hash, probe_token, probe_last_at, traffic_api_gb, traffic_probe_gb, "
+    "cpu_cores, memory_mb, disk_gb, bandwidth_mbps, bandwidth_type, bandwidth_package_id"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -448,6 +449,7 @@ def delete_server(server_id: int) -> None:
         conn.execute("DELETE FROM servers WHERE id=?", (server_id,))
         conn.execute("DELETE FROM keepalives WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM traffic_samples WHERE server_id=?", (server_id,))
+        conn.execute("DELETE FROM net_probe_state WHERE server_id=?", (server_id,))
         # 这台机器专属的一次性标记一并清掉。SQLite 的 AUTOINCREMENT 不复用 id，
         # 留着不会被新机器撞上，但也没人再去清 —— 只能等 90 天的兜底清理，白占表。
         conn.execute(
@@ -529,6 +531,12 @@ def update_server_runtime(
     stopped_mode: str | None = None,
     public_ip: str | None = None,
     region_id: str | None = None,
+    cpu_cores: int | None = None,
+    memory_mb: int | None = None,
+    disk_gb: int | None = None,
+    bandwidth_mbps: int | None = None,
+    bandwidth_type: str | None = None,
+    bandwidth_package_id: str | None = None,
 ) -> None:
     now = int(time.time())
     if traffic is not None:
@@ -591,6 +599,19 @@ def update_server_runtime(
                 "UPDATE servers SET region_id=?, quota_gb=?, threshold_gb=? WHERE id=?",
                 (region_id, quota, threshold, server_id),
             )
+    if cpu_cores and cpu_cores > 0:
+        db.execute("UPDATE servers SET cpu_cores=? WHERE id=?", (int(cpu_cores), server_id))
+    if memory_mb and memory_mb > 0:
+        db.execute("UPDATE servers SET memory_mb=? WHERE id=?", (int(memory_mb), server_id))
+    if disk_gb and disk_gb > 0:
+        db.execute("UPDATE servers SET disk_gb=? WHERE id=?", (int(disk_gb), server_id))
+    if bandwidth_mbps and bandwidth_mbps > 0:
+        db.execute("UPDATE servers SET bandwidth_mbps=? WHERE id=?", (int(bandwidth_mbps), server_id))
+    if bandwidth_type:
+        db.execute(
+            "UPDATE servers SET bandwidth_type=?, bandwidth_package_id=? WHERE id=?",
+            (str(bandwidth_type), str(bandwidth_package_id or ""), server_id),
+        )
 
 
 def add_sample(server_id: int, used: float, status: str, source: str = "api") -> None:
@@ -936,11 +957,21 @@ def set_dns_cloud(
     db.execute(f"UPDATE dns_records SET {', '.join(sets)} WHERE record=?", tuple(params))
 
 
-def set_dns_provider(record: str, provider: str) -> None:
-    db.execute(
-        "UPDATE dns_records SET provider=?, updated_at=? WHERE record=?",
-        (provider or "", int(time.time()), record),
-    )
+def set_dns_provider(record: str, provider: str, *, reset_cloud: bool = True) -> None:
+    """切换某条记录的 DNS 服务商。默认清掉旧服务商的云端标识与同步状态，防止跨家串用 ID/IP。"""
+    now = int(time.time())
+    if reset_cloud:
+        db.execute(
+            "UPDATE dns_records SET provider=?, zone_id='', cloud_record_id='', "
+            "last_ip='', last_status='', last_at=0, last_detail='', source='manual', updated_at=? "
+            "WHERE record=?",
+            (provider or "", now, record),
+        )
+    else:
+        db.execute(
+            "UPDATE dns_records SET provider=?, updated_at=? WHERE record=?",
+            (provider or "", now, record),
+        )
 
 
 def delete_dns_record(record: str) -> None:
@@ -1704,6 +1735,22 @@ def standby_ids(run: dict[str, Any]) -> list[int]:
 # events
 # --------------------------------------------------------------------------
 
+# 后台事件记录默认保留最新 50 条（进行中的 running 事件不裁掉）
+MAX_EVENTS_KEEP = 50
+
+
+def trim_events(keep: int = MAX_EVENTS_KEEP) -> None:
+    """裁剪超出上限的历史已完结事件，保留最新 keep 条（running 事件始终保留）。"""
+    if keep <= 0:
+        return
+    db.execute(
+        "DELETE FROM events WHERE status<>'running' AND id NOT IN ("
+        "  SELECT id FROM events WHERE status<>'running' ORDER BY id DESC LIMIT ?"
+        ")",
+        (int(keep),),
+    )
+
+
 def add_event(
     kind: str,
     title: str,
@@ -1750,6 +1797,8 @@ def add_event(
             text = line.strip().lstrip("·-").strip()
             if text:
                 add_event_progress(event_id, text)
+    if status != "running":
+        trim_events()
     return event_id
 
 
@@ -1931,7 +1980,7 @@ def running_events(group_id: int, kinds: tuple[str, ...]) -> list[dict[str, Any]
 
 
 def list_events(
-    limit: int = 200, kind: str = "", level: str = "", group_id: int = 0
+    limit: int = MAX_EVENTS_KEEP, kind: str = "", level: str = "", group_id: int = 0
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM events WHERE 1=1"
     params: list[Any] = []
@@ -2007,10 +2056,11 @@ def prune_events(days: int) -> None:
     # （长期欠费 / 长期无库存）时，事件可以合法地挂上十几天；按 ts 一刀切会把它
     # 在界面上凭空删掉，「已尝试 N 次」也从 1 重新数。
     db.execute("DELETE FROM events WHERE ts<? AND status<>'running'", (cutoff,))
+    trim_events()
     # flags 里既有 per-slot 的一次性去重键，也有「已让位」「已熔断」这类长期状态，
     # 统一按 90 天兜底清理，别跟着事件保留期一起删
     db.execute("DELETE FROM flags WHERE created_at<?", (now - max(days, 90) * 86400,))
     # shift_runs 必须留得比「最长班次」久：抢占恢复要靠上一轮 phase 判断，
     # 提前删掉会让重启后的当班被当成新班次，重复推一条换班完成
     db.execute("DELETE FROM shift_runs WHERE updated_at<?", (now - 30 * 86400,))
-    db.execute("DELETE FROM traffic_samples WHERE ts<?", (now - 7 * 86400,))
+    db.execute("DELETE FROM traffic_samples WHERE ts<?", (now - 31 * 86400,))

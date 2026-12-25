@@ -496,11 +496,17 @@ def _client(
 
 
 class InstanceInfo:
-    __slots__ = ("status", "stopped_mode", "public_ip", "region_id", "eip_id", "eip_detachable")
+    __slots__ = (
+        "status", "stopped_mode", "public_ip", "region_id",
+        "eip_id", "eip_detachable", "cpu", "memory_mb", "disk_gb",
+        "bandwidth_mbps", "bandwidth_type", "bandwidth_package_id",
+    )
 
     def __init__(
         self, status: str, stopped_mode: str, public_ip: str, region_id: str = "",
         eip_id: str = "", eip_detachable: bool = True,
+        cpu: int = 0, memory_mb: int = 0, disk_gb: int = 0,
+        bandwidth_mbps: int = 0, bandwidth_type: str = "", bandwidth_package_id: str = "",
     ) -> None:
         self.status = status
         self.stopped_mode = stopped_mode
@@ -508,13 +514,25 @@ class InstanceInfo:
         self.region_id = region_id
         self.eip_id = eip_id
         self.eip_detachable = eip_detachable
+        self.cpu = cpu
+        self.memory_mb = memory_mb
+        self.disk_gb = disk_gb
+        self.bandwidth_mbps = bandwidth_mbps
+        self.bandwidth_type = bandwidth_type
+        self.bandwidth_package_id = bandwidth_package_id
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "stopped_mode": self.stopped_mode,
             "public_ip": self.public_ip,
             "region_id": self.region_id,
+            "cpu": self.cpu,
+            "memory_mb": self.memory_mb,
+            "disk_gb": self.disk_gb,
+            "bandwidth_mbps": self.bandwidth_mbps,
+            "bandwidth_type": self.bandwidth_type,
+            "bandwidth_package_id": self.bandwidth_package_id,
         }
 
 
@@ -696,6 +714,13 @@ def get_instance(account: dict) -> InstanceInfo:
                 state["public_ip"],
                 str(account.get("region_id") or ""),
                 eip_id,
+                True,
+                2,
+                2048,
+                40,
+                200,
+                "eip",
+                "",
             )
     client = _client(account)
     request = DescribeInstancesRequest.DescribeInstancesRequest()
@@ -719,16 +744,104 @@ def get_instance(account: dict) -> InstanceInfo:
     status = str(instance.get("Status") or "")
     mode = str(instance.get("StoppedMode") or "")
     region = str(instance.get("RegionId") or instance.get("ZoneId") or "").strip()
+    try:
+        cpu = max(0, int(instance.get("Cpu") or 0))
+    except (TypeError, ValueError):
+        cpu = 0
+    try:
+        memory_mb = max(0, int(instance.get("Memory") or 0))
+    except (TypeError, ValueError):
+        memory_mb = 0
     eip = instance.get("EipAddress") or {}
+    eip_id = str(eip.get("AllocationId") or "")
+    bw_mbps = 0
+    bw_type = ""
     if eip.get("IpAddress"):
         public_ip = str(eip["IpAddress"])
+        bw_type = "eip"
+        try:
+            bw_mbps = max(0, int(eip.get("Bandwidth") or 0))
+        except (TypeError, ValueError):
+            bw_mbps = 0
     else:
         addresses = (instance.get("PublicIpAddress") or {}).get("IpAddress") or []
         public_ip = str(addresses[0]) if addresses else ""
+        try:
+            bw_mbps = max(0, int(instance.get("InternetMaxBandwidthOut") or 0))
+        except (TypeError, ValueError):
+            bw_mbps = 0
+        if public_ip or bw_mbps > 0:
+            bw_type = "public_ip"
     return InstanceInfo(
-        status, mode, public_ip, region, str(eip.get("AllocationId") or ""),
+        status, mode, public_ip, region, eip_id,
         str(eip.get("IsSupportUnassociate", True)).lower() != "false",
+        cpu, memory_mb, 0, bw_mbps, bw_type, "",
     )
+
+
+def get_instance_bandwidth(account: dict, info: InstanceInfo) -> tuple[int, str, str]:
+    """区分实例当前公网是共享带宽包、独立弹性 EIP 还是固定公网 IP，并返回有效峰值（Mbps）。"""
+    if settings.DRY_RUN:
+        if info.eip_id:
+            row = describe_eip(account, allocation_id=info.eip_id)
+            if row and row.get("BandwidthPackageId"):
+                pkg_id = str(row.get("BandwidthPackageId") or "")
+                try:
+                    mbps = int(row.get("BandwidthPackageBandwidth") or row.get("Bandwidth") or 200)
+                except (TypeError, ValueError):
+                    mbps = 200
+                return mbps, "shared_bw", pkg_id
+        return info.bandwidth_mbps or 200, info.bandwidth_type or "eip", ""
+    if info.eip_id:
+        try:
+            row = describe_eip(account, allocation_id=info.eip_id)
+            if row:
+                pkg_id = str(row.get("BandwidthPackageId") or "").strip()
+                if pkg_id:
+                    raw_bw = row.get("BandwidthPackageBandwidth") or row.get("Bandwidth") or info.bandwidth_mbps
+                    try:
+                        mbps = max(0, int(raw_bw or 0))
+                    except (TypeError, ValueError):
+                        mbps = info.bandwidth_mbps
+                    return mbps, "shared_bw", pkg_id
+                raw_bw = row.get("Bandwidth") or info.bandwidth_mbps
+                try:
+                    mbps = max(0, int(raw_bw or 0))
+                except (TypeError, ValueError):
+                    mbps = info.bandwidth_mbps
+                return mbps, "eip", ""
+        except Exception as exc:  # noqa: BLE001
+            log.debug("查询 EIP 带宽归属跳过 allocation=%s: %s", info.eip_id, exc)
+    return info.bandwidth_mbps, info.bandwidth_type, info.bandwidth_package_id
+
+
+def get_instance_disk_gb(account: dict, region: str = "") -> int:
+    """查询挂载到该 ECS 实例的所有云盘总容量（GiB）；依赖现有 ecs:DescribeDisks 权限，无权或失败返回 0。"""
+    if settings.DRY_RUN:
+        return 40
+    reg = (region or str(account.get("region_id") or "")).strip()
+    inst_id = str(account.get("instance_id") or "").strip()
+    if not reg or not inst_id:
+        return 0
+    try:
+        payload = _ecs_common_request(
+            account,
+            reg,
+            "DescribeDisks",
+            InstanceId=inst_id,
+            PageSize=50,
+        )
+        disks = (payload.get("Disks") or {}).get("Disk") or []
+        total = 0
+        for d in disks:
+            try:
+                total += max(0, int(d.get("Size") or 0))
+            except (TypeError, ValueError):
+                continue
+        return total
+    except Exception as exc:  # noqa: BLE001
+        log.debug("查询实例磁盘容量跳过 instance=%s: %s", inst_id, exc)
+        return 0
 
 
 def _error_code(exc: Exception) -> str:
@@ -1185,3 +1298,286 @@ def _mock_bandwidth_package_change(account: dict, package_id: str, allocation_id
         row["_package_until"] = time.time() + _mock_op_delay()
         _store_mock_eips(account, resources)
         _mock_eips(account)
+
+
+# --------------------------------------------------------------------------
+# 隐形扣费体检：按地域只读扫描 + 单项清理（ECS / VPC）
+# --------------------------------------------------------------------------
+
+def _ecs_common_request(
+    account: dict, region: str, action: str, *, timeout: int | None = None, **params: Any,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"auto_retry": False}
+    if timeout:
+        kwargs["timeout"] = timeout
+    client = _client(account, region, **kwargs)
+    request = CommonRequest()
+    request.set_domain(ecs_domain(region))
+    request.set_protocol_type("https")
+    request.set_version("2014-05-26")
+    request.set_action_name(action)
+    request.set_method("POST")
+    request.add_query_param("RegionId", region)
+    for key, value in params.items():
+        if value is not None and value != "":
+            request.add_query_param(key, value)
+    try:
+        return json.loads(client.do_action_with_exception(request).decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        code = _error_code(exc)
+        ak_tail = str(account.get("access_key_id") or "")[-4:] or "----"
+        if code in ("Forbidden.RAM", "Forbidden"):
+            raise AliyunError(
+                f"当前 RAM 凭据（AK 尾号 {ak_tail}）未获准执行 ecs:{action}",
+                kind="auth",
+            ) from exc
+        raise AliyunError(f"ECS 接口 {action} 调用失败：{brief_error(exc)}", kind=classify_error(exc)) from exc
+
+
+def list_region_instances(account: dict, region: str) -> list[dict[str, Any]]:
+    """按地域拉取账号下全部 ECS 实例（供隐形扣费体检识别 KeepCharging 普通停机）。"""
+    if settings.DRY_RUN:
+        iid = str(account.get("instance_id") or "i-demo-01")
+        if str(account.get("site") or "china") == "china":
+            return [
+                {
+                    "InstanceId": iid,
+                    "InstanceName": "cn-demo-keepcharging",
+                    "Status": "Stopped",
+                    "StoppedMode": "KeepCharging",
+                    "InstanceChargeType": "PostPaid",
+                    "SpotStrategy": "SpotAsPriceGo",
+                    "InstanceType": "ecs.e-c4m1.large",
+                    "CreationTime": "2026-10-01T08:00Z",
+                }
+            ]
+        return []
+    out: list[dict[str, Any]] = []
+    page = 1
+    while page <= 20:
+        payload = _ecs_common_request(
+            account, region, "DescribeInstances", PageNumber=page, PageSize=100,
+        )
+        rows = (payload.get("Instances") or {}).get("Instance") or []
+        if isinstance(rows, list):
+            out.extend(item for item in rows if isinstance(item, dict))
+        total = int(payload.get("TotalCount") or 0)
+        if not rows or len(out) >= total:
+            break
+        page += 1
+    return out
+
+
+def list_region_available_disks(account: dict, region: str) -> list[dict[str, Any]]:
+    """按地域拉取处于 Available（未挂载）状态的云盘。"""
+    if settings.DRY_RUN:
+        if str(account.get("site") or "china") == "international":
+            return [
+                {
+                    "DiskId": f"d-demo-orphan-{region[-2:]}",
+                    "DiskName": "data-orphan-40g",
+                    "Category": "cloud_auto",
+                    "Size": 40,
+                    "Type": "data",
+                    "Status": "Available",
+                    "InstanceId": "",
+                    "DiskChargeType": "PostPaid",
+                    "CreationTime": "2026-11-15T06:00:00Z",
+                }
+            ]
+        return []
+    out: list[dict[str, Any]] = []
+    page = 1
+    while page <= 20:
+        payload = _ecs_common_request(
+            account, region, "DescribeDisks", Status="Available", PageNumber=page, PageSize=100,
+        )
+        rows = (payload.get("Disks") or {}).get("Disk") or []
+        if isinstance(rows, list):
+            out.extend(item for item in rows if isinstance(item, dict))
+        total = int(payload.get("TotalCount") or 0)
+        if not rows or len(out) >= total:
+            break
+        page += 1
+    return out
+
+
+def list_region_snapshots(account: dict, region: str) -> list[dict[str, Any]]:
+    """按地域拉取快照列表。"""
+    if settings.DRY_RUN:
+        if str(account.get("site") or "china") == "china":
+            return [
+                {
+                    "SnapshotId": f"s-demo-orphan-{region[-2:]}",
+                    "SnapshotName": "manual-backup-old",
+                    "SourceDiskSize": "20",
+                    "Usage": "none",
+                    "Status": "accomplished",
+                    "CreationTime": "2026-11-20T03:00:00Z",
+                }
+            ]
+        return []
+    out: list[dict[str, Any]] = []
+    page = 1
+    while page <= 20:
+        payload = _ecs_common_request(
+            account, region, "DescribeSnapshots", PageNumber=page, PageSize=100,
+        )
+        rows = (payload.get("Snapshots") or {}).get("Snapshot") or []
+        if isinstance(rows, list):
+            out.extend(item for item in rows if isinstance(item, dict))
+        total = int(payload.get("TotalCount") or 0)
+        if not rows or len(out) >= total:
+            break
+        page += 1
+    return out
+
+
+def list_region_self_image_snapshots(account: dict, region: str) -> set[str]:
+    """按地域拉取自定义镜像引用的快照 ID 集合（防止误把镜像快照判成孤儿）。"""
+    if settings.DRY_RUN:
+        return set()
+    used: set[str] = set()
+    page = 1
+    while page <= 20:
+        payload = _ecs_common_request(
+            account, region, "DescribeImages", ImageOwnerAlias="self", PageNumber=page, PageSize=100,
+        )
+        images = (payload.get("Images") or {}).get("Image") or []
+        for img in images if isinstance(images, list) else []:
+            if not isinstance(img, dict):
+                continue
+            mappings = (img.get("DiskDeviceMappings") or {}).get("DiskDeviceMapping") or []
+            for m in mappings if isinstance(mappings, list) else []:
+                if isinstance(m, dict):
+                    sid = str(m.get("SnapshotId") or "").strip()
+                    if sid:
+                        used.add(sid)
+        total = int(payload.get("TotalCount") or 0)
+        if not images or len(images) < 100 or page * 100 >= total:
+            break
+        page += 1
+    return used
+
+
+def list_region_available_eips(account: dict, region: str) -> list[dict[str, Any]]:
+    """按地域拉取未绑定（Status=Available）的弹性公网 IP。"""
+    if settings.DRY_RUN:
+        if str(account.get("site") or "china") == "international":
+            return [
+                {
+                    "AllocationId": f"eip-demo-idle-{region[-2:]}",
+                    "IpAddress": "203.0.113.77",
+                    "Name": "idle-eip-demo",
+                    "Status": "Available",
+                    "InstanceId": "",
+                    "ChargeType": "PostPaid",
+                    "InternetChargeType": "PayByTraffic",
+                    "Bandwidth": "200",
+                    "BandwidthPackageId": "",
+                    "AllocationTime": "2026-12-10T10:00:00Z",
+                }
+            ]
+        return []
+    scoped = {**account, "region_id": region}
+    out: list[dict[str, Any]] = []
+    page = 1
+    while page <= 20:
+        payload = _vpc_eip_request(
+            scoped, "DescribeEipAddresses", Status="Available", PageNumber=page, PageSize=100,
+        )
+        rows = (payload.get("EipAddresses") or {}).get("EipAddress") or []
+        if isinstance(rows, list):
+            out.extend(item for item in rows if isinstance(item, dict))
+        total = int(payload.get("TotalCount") or 0)
+        if not rows or len(out) >= total:
+            break
+        page += 1
+    return out
+
+
+def delete_disk(account: dict, region: str, disk_id: str) -> None:
+    """删除未挂载云盘（仅允许 Status=Available 的按量云盘）。"""
+    if settings.DRY_RUN:
+        log.info("[dry-run] delete_disk %s in %s", disk_id, region)
+        return
+    payload = _ecs_common_request(
+        account, region, "DescribeDisks", DiskIds=json.dumps([disk_id]), PageSize=10,
+    )
+    disks = (payload.get("Disks") or {}).get("Disk") or []
+    if not disks:
+        return  # 已不存在，幂等成功
+    disk = disks[0]
+    if str(disk.get("Status") or "") != "Available":
+        raise AliyunError(f"云盘 {disk_id} 当前状态为 {disk.get('Status')}，仅支持删除未挂载（Available）云盘")
+    if str(disk.get("DiskChargeType") or "") == "PrePaid":
+        raise AliyunError(f"云盘 {disk_id} 为包年包月云盘，请前往阿里云控制台退订")
+    _ecs_common_request(account, region, "DeleteDisk", DiskId=disk_id)
+
+
+def delete_snapshot(account: dict, region: str, snapshot_id: str) -> None:
+    """删除非镜像孤儿快照（二次核验未被自定义镜像引用）。"""
+    if settings.DRY_RUN:
+        log.info("[dry-run] delete_snapshot %s in %s", snapshot_id, region)
+        return
+    image_snaps = list_region_self_image_snapshots(account, region)
+    if snapshot_id in image_snaps:
+        raise AliyunError(f"快照 {snapshot_id} 正被自定义镜像引用，禁止删除")
+    payload = _ecs_common_request(
+        account, region, "DescribeSnapshots", SnapshotIds=json.dumps([snapshot_id]), PageSize=10,
+    )
+    snaps = (payload.get("Snapshots") or {}).get("Snapshot") or []
+    if not snaps:
+        return  # 已不存在
+    usage = str(snaps[0].get("Usage") or "").lower()
+    if "image" in usage:
+        raise AliyunError(f"快照 {snapshot_id} 被镜像引用（Usage={usage}），禁止删除")
+    _ecs_common_request(account, region, "DeleteSnapshot", SnapshotId=snapshot_id, Force="false")
+
+
+def switch_instance_stop_charging(account: dict, region: str, instance_id: str) -> str:
+    """把处于 KeepCharging（普通停机）的按量实例切换为 StopCharging（节省停机）。
+
+    阿里云不允许对已停机实例直接改 StoppedMode，必须短暂 Start → 等 Running → Stop(StopCharging)。
+    """
+    scoped = {**account, "region_id": region, "instance_id": instance_id}
+    if settings.DRY_RUN:
+        log.info("[dry-run] switch_stop_charging %s in %s", instance_id, region)
+        return "已切换为节省停机（DRY RUN）"
+    payload = _ecs_common_request(
+        account, region, "DescribeInstances", InstanceIds=json.dumps([instance_id]),
+    )
+    insts = (payload.get("Instances") or {}).get("Instance") or []
+    if not insts:
+        raise AliyunError(f"实例 {instance_id} 不存在或已释放")
+    inst = insts[0]
+    if str(inst.get("InstanceChargeType") or "") != "PostPaid":
+        raise AliyunError("包年包月实例不支持节省停机（StopCharging）")
+    status = str(inst.get("Status") or "")
+    stopped_mode = str(inst.get("StoppedMode") or "")
+    if status == "Stopped" and stopped_mode == "StopCharging":
+        return "实例已处于节省停机状态，无需操作"
+    if status == "Stopped":
+        start_instance(scoped)
+        deadline = time.time() + 55.0
+        while time.time() < deadline:
+            time.sleep(3.0)
+            info = get_instance(scoped)
+            if info.status == "Running":
+                break
+        else:
+            raise AliyunError("等待实例开机超时（已下发开机指令，请稍后手动执行节省停机）")
+    elif status != "Running":
+        raise AliyunError(f"实例当前状态为 {status}，请待状态稳定后再试")
+    stop_instance(scoped, mode="StopCharging", fallback=False)
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        time.sleep(3.0)
+        info = get_instance(scoped)
+        if info.status == "Stopped":
+            if info.stopped_mode == "StopCharging":
+                return "已成功切换为节省停机（StopCharging）"
+            raise AliyunError(
+                f"实例已停机但阿里云返回模式为 {info.stopped_mode or 'KeepCharging'}，该规格可能不支持节省停机"
+            )
+    return "已下发节省停机指令（StopCharging），实例正在停机中"

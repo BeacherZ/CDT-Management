@@ -164,33 +164,43 @@ def add_record(name: str, config: dict[str, str], provider: str | None = None) -
 
 
 def set_provider(record: str, provider: str) -> None:
-    """切换某条记录的服务商（空串 = 回落默认服务商）。"""
+    """切换某条记录的服务商（空串 = 回落默认服务商）。服务商真变了会清掉旧家的云端标识与缓存状态。"""
     record = normalize(record)
-    if repo.get_dns_record(record) is None:
+    row = repo.get_dns_record(record)
+    if row is None:
         raise ValueError(f"{record} 不在记录名列表里")
     text = str(provider or "").strip()
     if text:
         norm = ddns.normalize_provider(text)
         if not norm:
             raise ValueError("不支持的服务商")
-        repo.set_dns_provider(record, norm)
     else:
-        repo.set_dns_provider(record, "")
+        norm = ""
+    config = repo.get_settings()
+    old_effective = provider_of(row, config)
+    new_effective = ddns.resolve_provider(config, norm)
+    changed = old_effective != new_effective
+    repo.set_dns_provider(record, norm, reset_cloud=changed)
+    if changed:
+        repo.clear_flag(f"dns_retry:{record}")
+        repo.clear_flags_like(f"dns_fail:{record}:")
 
 
-def remove_record(name: str, config: dict[str, str]) -> dict[str, Any]:
-    """面板里手动删除一条记录：同时删除云端 A 记录，并从账本里移除。
+def remove_record(name: str, config: dict[str, str], *, local_only: bool = False) -> dict[str, Any]:
+    """面板里手动删除一条记录：默认同时删除云端 A 记录，并从账本里移除。
 
     先校验本地配置可读（读不懂就拒绝，云端/绑定都不动）；再删云端 A 记录，
-    删失败会抛 ValueError 且保留本地记录，用户可以修好密钥/权限后重试。
-    从没同步过且没有云端记录 ID 的本地登记，直接移除即可。
+    删失败会抛 ValueError 且保留本地记录，用户可以修好密钥/权限后重试，或显式传
+    local_only=True 仅从面板移除。从没同步过且没有云端记录 ID 的本地登记直接移除。
     """
     name = normalize(name)
     names = [item for item in _editable_records(config) if item.lower() != name.lower()]
     row = repo.get_dns_record(name) or {}
     note = ""
     has_cloud = bool(row.get("last_ip") or row.get("cloud_record_id") or row.get("zone_id"))
-    if has_cloud:
+    if local_only:
+        note = "仅移除本地记录（未操作云端）"
+    elif has_cloud:
         provider = provider_of(row, config)
         if provider == "webhook":
             note = "Webhook 无删除接口，仅移除本地记录"

@@ -1,74 +1,52 @@
 import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  Cloud,
-  CloudOff,
-  Gauge,
+  ArrowRight,
+  BellRing,
+  Globe2,
   HeartPulse,
   Info,
-  Loader2,
   MapPin,
   Repeat,
   Scale,
   Server as ServerIcon,
-  ShieldAlert,
-  UserMinus,
-  UserPlus,
-  Wallet,
-  XCircle,
-  Zap,
 } from 'lucide-react'
-import { useState } from 'react'
-import type { EventItem, Overview } from '../types'
-import { clockText, timeAgo } from '../time'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api'
+import type { CostSnapshot, Overview, TrafficSummary } from '../types'
 import { regionLabel } from '../regions'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
 import { useMask } from '../privacy'
-import { Badge, Empty, Meter, OwnerIcon, Ring, money, statusLabel, statusTone } from './ui'
+import EventRow from './EventRow'
+import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
 
-const EVENT_ICON: Record<string, typeof Info> = {
-  shift_done: Zap,
-  // 空档期停机失败：唯一会记事件的空档情况，图标与「停机」同族
-  shift_gap: CloudOff,
-  shift_failover: AlertTriangle,
-  manual: Repeat,
-  group_new: UserPlus,
-  group_dissolve: UserMinus,
-  breaker: ShieldAlert,
-  limit_stop: ShieldAlert,
-  recovery: Activity,
-  keepalive: HeartPulse,
-  error: AlertTriangle,
-  daily_report: Gauge,
-  stop: CloudOff,
-  start: Cloud,
-  // 流量均衡的四类结论：正常轮换用天平，转移/异常/熔断沿用换班同族的告警形状
-  balance_switch: Scale,
-  balance_done: Scale,
-  balance_manual: Scale,
-  balance_new: UserPlus,
-  balance_recover: Activity,
-  balance_limit: ShieldAlert,
-  balance_failover: AlertTriangle,
-  balance_error: AlertTriangle,
-  balance_breaker: ShieldAlert,
-  balance_dissolve: UserMinus,
-  // 单机保活的窗口相关事件：暂停 / 恢复 / 计划内拉起，图标要与「抢占恢复」区分开
-  keepalive_pause: CloudOff,
-  keepalive_resume: Cloud,
-  keepalive_quiet: Cloud,
-  keepalive_rest_error: AlertTriangle,
-  // 费用分析：手动「重新分析」与每日定时重新分析的事件留痕
-  cost: Wallet,
-  // 巡检 / 费用这类「读不到数据但系统还在跑」的事件拿 warning 当形状，颜色看 level。
-  // 以前没有这条映射，会落到 Info 的圆圈图标，和 kind=error 的旧事件长得不一样。
-  warning: AlertTriangle,
+const RECENT_EVENT_LIMIT = 8
+const FALLBACK_USD_TO_CNY = 6.68
+const TOP_COLORS_LIGHT = ['#3B82F6', '#F43F5E', '#F59E0B', '#10B981']
+const TOP_COLORS_DARK = ['#60A5FA', '#FB7185', '#FBBF24', '#34D399']
+
+function smoothPath(pts: [number, number][]): string {
+  if (pts.length < 2) return ''
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i === 0 ? 0 : i - 1]
+    const p1 = pts[i]
+    const p2 = pts[i + 1]
+    const p3 = pts[i + 2 < pts.length ? i + 2 : pts.length - 1]
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6
+    d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`
+  }
+  return d
 }
 
-/** 事件列表默认露这么多条，点一次「显示更多事件」再加这么多（后端最多给 20 条） */
-const RECENT_EVENT_PAGE = 8
+function clockText(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return '--:--'
+  const total = Math.round(Math.max(0, Math.min(24, hours)) * 60)
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
 
 export default function DashboardView({
   overview,
@@ -76,148 +54,1155 @@ export default function DashboardView({
   onSelectServer,
 }: {
   overview: Overview
-  onNavigate: (view: 'servers' | 'keepalive' | 'shift' | 'balance') => void
+  onNavigate: (
+    view: 'servers' | 'keepalive' | 'shift' | 'balance' | 'dns' | 'notify' | 'cost',
+  ) => void
   onSelectServer: (server: Overview['servers'][number]) => void
 }) {
-  const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
+  const [chartRange, setChartRange] = useState<'24h' | '7d' | 'month'>('month')
+  const [trafficSummary, setTrafficSummary] = useState<TrafficSummary | null>(null)
+  const [costSnap, setCostSnap] = useState<CostSnapshot | null>(null)
+  const [convertUSD, setConvertUSD] = useState(false)
+  const [trafficHover, setTrafficHover] = useState<{ idx: number; svgX: number } | null>(null)
+  const [costHover, setCostHover] = useState<{ idx: number; svgX: number } | null>(null)
+  const trafficStageRef = useRef<HTMLDivElement>(null)
+  const costStageRef = useRef<HTMLDivElement>(null)
   const mask = useMask()
-  const running = overview.servers.filter((server) => server.instance_status === 'Running').length
-  const runningPct = overview.servers.length ? (running / overview.servers.length) * 100 : 0
-  const runningTone: 'health-good' | 'health-warn' | 'health-bad' =
-    runningPct >= 80 ? 'health-good' : runningPct >= 50 ? 'health-warn' : 'health-bad'
+
+  const isDark =
+    typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
+
+  useEffect(() => {
+    let cancelled = false
+    api<TrafficSummary>(`/api/v1/traffic/summary?range=${chartRange}`)
+      .then((res) => {
+        if (!cancelled) setTrafficSummary(res)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [chartRange, overview.now_ts])
+
+  useEffect(() => {
+    let cancelled = false
+    api<CostSnapshot>('/api/v1/cost')
+      .then((res) => {
+        if (!cancelled) setCostSnap(res)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [overview.now_ts])
+
+  const servers = overview.servers
+  const running = servers.filter((s) => s.instance_status === 'Running').length
   const balanceGroups = overview.balances ?? []
-  const activeBalances = balanceGroups.filter((group) => group.enabled)
-  const activeShifts = overview.groups.filter((group) => group.enabled).length
-  const recentEvents = overview.events.slice(0, eventCount)
-  const hiddenEvents = overview.events.length - recentEvents.length
+  const activeBalances = balanceGroups.filter((g) => g.enabled)
+  const activeShifts = overview.groups.filter((g) => g.enabled).length
+  const activeKeepalives = overview.keepalives.filter((k) => k.enabled).length
+  const recentEvents = overview.events.slice(0, RECENT_EVENT_LIMIT)
+
+  // ---- 流量全景数据（真实实例聚合，Top 4 + 其余聚合） ----
+  const totalTraffic = servers.reduce((s, srv) => s + (srv.traffic_used ?? 0), 0)
+  const totalQuota = servers.reduce((s, srv) => s + (srv.quota_gb || 200), 0)
+  const totalPctNum = totalQuota > 0 ? (totalTraffic / totalQuota) * 100 : 0
+  const totalPct = totalPctNum.toFixed(1)
+  const trafficNumColor =
+    totalPctNum > 80 ? 'var(--red)' : totalPctNum >= 60 ? 'var(--amber)' : 'var(--green)'
+
+  const peakServer = useMemo(() => {
+    if (servers.length === 0) return null
+    return [...servers].sort((a, b) => (b.traffic_used ?? 0) - (a.traffic_used ?? 0))[0]
+  }, [servers])
+
+  const peakUsed = peakServer?.traffic_used ?? 0
+  const peakThreshold = peakServer?.threshold_gb || 188
+  const peakBuffer = peakThreshold - peakUsed
+  const peakTone = peakBuffer <= 0 ? 'var(--red)' : peakBuffer < 20 ? 'var(--amber)' : 'var(--green)'
+
+  const usdToCny =
+    costSnap?.fx_rate?.usd_cny && costSnap.fx_rate.usd_cny >= 4 && costSnap.fx_rate.usd_cny <= 12
+      ? costSnap.fx_rate.usd_cny
+      : FALLBACK_USD_TO_CNY
+  const fxTitle = costSnap?.fx_rate?.updated_at
+    ? `实时汇率 1 USD = ¥${usdToCny.toFixed(4)}（来源 ${costSnap.fx_rate.source}，更新于 ${new Date(costSnap.fx_rate.updated_at * 1000).toLocaleString()}）\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
+    : `参考汇率 1 USD ≈ ¥${usdToCny.toFixed(2)}\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
+
+  const trafficChart = useMemo(() => {
+    const pal = isDark ? TOP_COLORS_DARK : TOP_COLORS_LIGHT
+    const restColor = isDark ? '#71717A' : '#94A3B8'
+    const fallbackLabels =
+      chartRange === '24h'
+        ? ['00:00', '03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00']
+        : chartRange === '7d'
+          ? ['D-6', 'D-5', 'D-4', 'D-3', 'D-2', '昨日', '今日']
+          : ['1日', '5日', '10日', '15日', '20日', '今日']
+    const labels = trafficSummary?.labels?.length ? trafficSummary.labels : fallbackLabels
+    const n = labels.length
+    const isDelta = trafficSummary?.mode === 'delta' || chartRange !== 'month'
+    const rawSeries =
+      trafficSummary?.series?.length
+        ? trafficSummary.series
+        : servers.map((s) => ({
+            server_id: s.id,
+            label: s.label,
+            used_gb: s.traffic_used ?? 0,
+            values: Array.from({ length: n }, (_, i) =>
+              !isDelta && i === n - 1 ? Number((s.traffic_used ?? 0).toFixed(3)) : 0,
+            ),
+          }))
+    const sorted = [...rawSeries].sort((a, b) => {
+      if (isDelta) {
+        const sumA = a.values.reduce((acc, v) => acc + v, 0)
+        const sumB = b.values.reduce((acc, v) => acc + v, 0)
+        return sumB - sumA || b.used_gb - a.used_gb
+      }
+      return b.used_gb - a.used_gb
+    })
+    const layers: { name: string; color: string; data: number[] }[] = []
+    if (sorted.length === 0) {
+      layers.push({ name: '暂无实例', color: restColor, data: new Array(n).fill(0) })
+    } else if (sorted.length <= 4) {
+      sorted.forEach((s, idx) =>
+        layers.push({ name: s.label, color: pal[idx % pal.length], data: s.values.slice(0, n) }),
+      )
+    } else {
+      sorted.slice(0, 4).forEach((s, idx) =>
+        layers.push({ name: s.label, color: pal[idx], data: s.values.slice(0, n) }),
+      )
+      const rest = sorted.slice(4)
+      const restData = new Array(n).fill(0)
+      rest.forEach((s) => s.values.slice(0, n).forEach((v, i) => (restData[i] += v)))
+      layers.push({ name: `其余 ${rest.length} 台汇总`, color: restColor, data: restData })
+    }
+    let rawMax = 0
+    for (let i = 0; i < n; i++) {
+      const sum = layers.reduce((acc, l) => acc + (l.data[i] ?? 0), 0)
+      if (sum > rawMax) rawMax = sum
+    }
+    const yUnit = !isDelta || rawMax >= 30 ? 50 : 5
+    const yStep = Math.max(yUnit, Math.ceil((rawMax * 1.12) / 3 / yUnit) * yUnit)
+    const maxVal = yStep * 3
+    const periodTotal =
+      trafficSummary?.period_total_gb !== undefined
+        ? trafficSummary.period_total_gb
+        : layers.reduce((acc, l) => acc + l.data.reduce((s, v) => s + v, 0), 0)
+    const hasHistory = trafficSummary ? trafficSummary.has_history !== false : true
+    return { labels, n, layers, maxVal, aggregated: sorted.length > 4, isDelta, periodTotal, hasHistory }
+  }, [trafficSummary, servers, chartRange, isDark])
+
+  // ---- 费用全景数据（严格遵循国际站 < $0.50 账号级免单逻辑） ----
+  const costData = useMemo(() => {
+    const accounts = costSnap?.accounts ?? []
+    const items = costSnap?.items ?? []
+    const hasCost = Boolean(costSnap?.has_data && accounts.length > 0)
+
+    let cnyActual = 0
+    let cnyPred = 0
+    let usdActual = 0
+    let usdPred = 0
+    let usdPayable = 0
+    let waivedAccounts = 0
+    let waivedUsdSaved = 0
+    let hasCNY = false
+    let hasUSD = false
+
+    if (hasCost) {
+      for (const acc of accounts) {
+        const cur = acc.currency || 'CNY'
+        const act = acc.month_to_date ?? 0
+        const pred = acc.projected_month ?? act
+        if (cur === 'USD') {
+          hasUSD = true
+          usdActual += act
+          usdPred += pred
+          const waived =
+            acc.waiver_threshold !== null &&
+            acc.waiver_threshold !== undefined &&
+            acc.projected_payable === 0 &&
+            pred > 0
+          if (waived) {
+            waivedAccounts += 1
+            waivedUsdSaved += pred
+          } else {
+            usdPayable += acc.projected_payable ?? pred
+          }
+        } else {
+          hasCNY = true
+          cnyActual += act
+          cnyPred += pred
+        }
+      }
+    } else {
+      for (const s of servers) {
+        const m = s.billing.monthly_cost ?? 0
+        if (s.billing.currency === 'USD') {
+          hasUSD = true
+          usdActual += m
+          usdPred += m
+          if (m > 0 && m < 0.5) {
+            waivedAccounts += 1
+            waivedUsdSaved += m
+          } else {
+            usdPayable += m
+          }
+        } else {
+          hasCNY = true
+          cnyActual += m
+          cnyPred += m
+        }
+      }
+    }
+
+    const cnCount = servers.filter((s) => s.site !== 'international').length
+    const intlCount = servers.filter((s) => s.site === 'international').length
+    const todayBilledItems = items.filter((it) => it.today_billed)
+    const maxCutoff = todayBilledItems.reduce((m, it) => Math.max(m, it.ledger_cutoff_hours ?? 0), 0)
+    const billingOff = costSnap?.billing_enabled === false
+    const cutoffBadge = billingOff
+      ? '费用分析已关闭'
+      : todayBilledItems.length > 0 && maxCutoff > 0
+        ? `今日截至 ${clockText(maxCutoff)}`
+        : hasCost
+          ? 'T+1 账单预测'
+          : '待分析账单'
+
+    const totalPayableCNY = cnyPred + usdPayable * usdToCny
+    const nowFallback = new Date()
+    const fallbackDay = Math.max(1, nowFallback.getDate())
+    const monthDays =
+      costSnap?.month_days ??
+      overview.month_days ??
+      new Date(nowFallback.getFullYear(), nowFallback.getMonth() + 1, 0).getDate()
+    const rawCurve = costSnap?.daily_curve ?? []
+    const todayDay =
+      costSnap?.today_day ??
+      (rawCurve.filter((p) => !p.is_forecast).slice(-1)[0]?.day || fallbackDay)
+    const remainDays = Math.max(0, monthDays - todayDay)
+    const monthPrefix =
+      rawCurve[0]?.date?.slice(0, 8) ||
+      `${nowFallback.getFullYear()}-${String(nowFallback.getMonth() + 1).padStart(2, '0')}-`
+    const fmtDayLabel = (d: number) => `${monthPrefix.slice(5)}${String(d).padStart(2, '0')}`
+    // 横坐标刻度：1 号 + 5 的倍数（距月末 < 3 天时不重复挤月末）+ 月末
+    const axisTickDays = new Set<number>([1, monthDays])
+    for (let d = 5; d < monthDays; d += 5) {
+      if (monthDays - d >= 3) axisTickDays.add(d)
+    }
+
+    let points: {
+      day: number
+      label: string
+      cn: number
+      us: number
+      totalCNY: number
+      isForecast: boolean
+      showTick: boolean
+    }[] = []
+    if (rawCurve.length >= 2) {
+      const sampleDays = new Set<number>(axisTickDays)
+      sampleDays.add(todayDay)
+      for (let d = 5; d <= monthDays; d += 5) sampleDays.add(d)
+      const byDay = new Map(rawCurve.map((p) => [p.day, p]))
+      const chosen = Array.from(sampleDays)
+        .filter((d) => byDay.has(d))
+        .sort((a, b) => a - b)
+        .map((d) => byDay.get(d)!)
+      points = (chosen.length >= 2 ? chosen : rawCurve).map((p) => {
+        const cn = p.by_currency.CNY ?? 0
+        const us = p.by_currency.USD ?? 0
+        return {
+          day: p.day,
+          label: p.date.slice(5),
+          cn,
+          us,
+          totalCNY: cn + us * usdToCny,
+          isForecast: p.is_forecast,
+          showTick: axisTickDays.has(p.day),
+        }
+      })
+    } else {
+      const fallbackDays = Array.from(new Set<number>([...axisTickDays, todayDay])).sort((a, b) => a - b)
+      points = fallbackDays.map((d) => {
+        const isForecast = d > todayDay
+        const ratio = isForecast
+          ? (d - todayDay) / Math.max(1, monthDays - todayDay)
+          : d / Math.max(1, todayDay)
+        const cn = isForecast ? cnyActual + (cnyPred - cnyActual) * ratio : cnyActual * ratio
+        const us = isForecast ? usdActual + (usdPred - usdActual) * ratio : usdActual * ratio
+        return {
+          day: d,
+          label: fmtDayLabel(d),
+          cn,
+          us,
+          totalCNY: cn + us * usdToCny,
+          isForecast,
+          showTick: axisTickDays.has(d),
+        }
+      })
+    }
+    const splitIdx = Math.max(
+      0,
+      points.reduce((last, p, i) => (!p.isForecast ? i : last), 0),
+    )
+    const rawCostMax = Math.max(...points.map((p) => p.totalCNY), 1)
+    const costStep = Math.max(5, Math.ceil((rawCostMax * 1.12) / 3 / 5) * 5)
+    const maxCurve = costStep * 3
+
+    return {
+      hasCost,
+      hasCNY,
+      hasUSD,
+      cnyActual,
+      cnyPred,
+      usdActual,
+      usdPred,
+      usdPayable,
+      waivedAccounts,
+      waivedUsdSaved,
+      cnCount,
+      intlCount,
+      cutoffBadge,
+      totalPayableCNY,
+      remainDays,
+      monthDays,
+      points,
+      splitIdx,
+      maxCurve,
+    }
+  }, [costSnap, servers, overview.month_days, usdToCny])
+
+  const formatCostMix = (cn: number, us: number) => {
+    if (convertUSD) return `¥${(cn + us * usdToCny).toFixed(2)}`
+    if (costData.hasCNY && costData.hasUSD) return `¥${cn.toFixed(2)} + $${us.toFixed(2)}`
+    if (costData.hasUSD) return `$${us.toFixed(2)}`
+    return `¥${cn.toFixed(2)}`
+  }
+  const formatUsdCell = (usd: number) =>
+    convertUSD ? `¥${(usd * usdToCny).toFixed(2)}` : `$${usd.toFixed(2)}`
+
+  // ---- 渲染左侧流量堆叠图 SVG ----
+  const renderTrafficSvg = () => {
+    const { labels, n, layers, maxVal } = trafficChart
+    const W = 680
+    const H = 128
+    const padL = 38
+    const padR = 12
+    const padT = 18
+    const padB = 20
+    const plotW = W - padL - padR
+    const plotH = H - padT - padB
+    const xPos = (i: number) => padL + (n <= 1 ? plotW / 2 : (i / (n - 1)) * plotW)
+    const yPos = (v: number) => padT + plotH - (v / maxVal) * plotH
+
+    // 从下往上堆叠：把排在后面的汇总/低用量层放底层，Top 1 放最顶层；
+    // 这样曲线从上到下的颜色顺序与悬停提示框从上到下的圆点顺序完全一一对应。
+    const cumulative = new Array(n).fill(0)
+    const builtLayers = [...layers].reverse().map((l) => {
+      const prev = [...cumulative]
+      const topPts: [number, number][] = []
+      const botPts: [number, number][] = []
+      for (let i = 0; i < n; i++) {
+        cumulative[i] += l.data[i] ?? 0
+        topPts.push([xPos(i), yPos(cumulative[i])])
+        botPts.push([xPos(i), yPos(prev[i])])
+      }
+      return { ...l, topPts, botPts }
+    })
+
+    const colW = plotW / Math.max(n - 1, 1)
+    return (
+      <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+        <defs>
+          {builtLayers.map((l, idx) => (
+            <linearGradient key={idx} id={`tr-grad-${idx}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={l.color} stopOpacity="0.24" />
+              <stop offset="100%" stopColor={l.color} stopOpacity="0.02" />
+            </linearGradient>
+          ))}
+        </defs>
+        {[0, 1, 2, 3].map((t) => {
+          const val = (maxVal / 3) * t
+          const y = yPos(val)
+          return (
+            <g key={t}>
+              <line
+                x1={padL}
+                y1={y}
+                x2={W - padR}
+                y2={y}
+                stroke="var(--border-hairline)"
+                strokeDasharray={t === 0 ? undefined : '3 4'}
+                strokeWidth={1}
+              />
+              <text
+                x={padL - 7}
+                y={y + 3.5}
+                textAnchor="end"
+                fill="var(--text-muted)"
+                fontSize={10.5}
+                className="mono"
+              >
+                {Math.round(val)}
+              </text>
+            </g>
+          )
+        })}
+        {builtLayers.map((layer, idx) => {
+          const topD = smoothPath(layer.topPts)
+          const botD = smoothPath([...layer.botPts].reverse()).replace(/^M/, 'L')
+          return (
+            <g key={idx}>
+              <path d={`${topD} ${botD} Z`} fill={`url(#tr-grad-${idx})`} />
+              <path
+                d={topD}
+                fill="none"
+                stroke={layer.color}
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </g>
+          )
+        })}
+        {labels.map((lb, idx) => (
+          <text
+            key={idx}
+            x={xPos(idx)}
+            y={H - 4}
+            textAnchor="middle"
+            fill="var(--text-muted)"
+            fontSize={10.5}
+            className="mono"
+          >
+            {lb}
+          </text>
+        ))}
+        {trafficHover && (
+          <g pointerEvents="none">
+            <line
+              x1={trafficHover.svgX}
+              y1={padT}
+              x2={trafficHover.svgX}
+              y2={padT + plotH}
+              stroke="var(--accent)"
+              strokeWidth={1.2}
+              strokeDasharray="3 3"
+            />
+            {builtLayers.map((layer, idx) => {
+              const pt = layer.topPts[trafficHover.idx]
+              if (!pt) return null
+              return (
+                <circle
+                  key={idx}
+                  cx={pt[0]}
+                  cy={pt[1]}
+                  r={3.5}
+                  fill={layer.color}
+                  stroke="var(--bg-surface)"
+                  strokeWidth={1.6}
+                />
+              )
+            })}
+          </g>
+        )}
+        {labels.map((_, idx) => {
+          const cx = xPos(idx)
+          const rx = Math.max(padL, cx - colW / 2)
+          const rw = Math.min(W - padR - rx, idx === 0 || idx === n - 1 ? colW / 2 : colW)
+          return (
+            <rect
+              key={idx}
+              x={rx}
+              y={padT}
+              width={Math.max(rw, 10)}
+              height={plotH}
+              fill="transparent"
+              onMouseEnter={() => setTrafficHover({ idx, svgX: cx })}
+              onMouseLeave={() => setTrafficHover(null)}
+            />
+          )
+        })}
+      </svg>
+    )
+  }
+
+  // ---- 渲染右侧费用预测图 SVG ----
+  const renderCostSvg = () => {
+    const { points, splitIdx, maxCurve, monthDays } = costData
+    const n = points.length
+    if (n < 2) return null
+    const W = 520
+    const H = 128
+    const padL = 42
+    const padR = 14
+    const padT = 18
+    const padB = 20
+    const plotW = W - padL - padR
+    const plotH = H - padT - padB
+    const xPos = (i: number) =>
+      padL + ((points[i].day - 1) / Math.max(1, monthDays - 1)) * plotW
+    const yPos = (v: number) => padT + plotH - (v / maxCurve) * plotH
+    const roseCol = isDark ? '#FDA4AF' : '#F43F5E'
+    const amberCol = isDark ? '#FBBF24' : '#F59E0B'
+
+    const actualPts: [number, number][] = points
+      .slice(0, splitIdx + 1)
+      .map((p, i) => [xPos(i), yPos(p.totalCNY)])
+    const forecastPts: [number, number][] = points
+      .slice(splitIdx)
+      .map((p, i) => [xPos(splitIdx + i), yPos(p.totalCNY)])
+
+    const actualLine = smoothPath(actualPts)
+    const actualArea =
+      actualPts.length >= 2
+        ? `${actualLine} L${actualPts[actualPts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${actualPts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+        : ''
+    const forecastLine = smoothPath(forecastPts)
+    const forecastArea =
+      forecastPts.length >= 2
+        ? `${forecastLine} L${forecastPts[forecastPts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${forecastPts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+        : ''
+
+    const splitX = xPos(splitIdx)
+    const splitY = yPos(points[splitIdx].totalCNY)
+    const endX = xPos(n - 1)
+    const endY = yPos(points[n - 1].totalCNY)
+    const estW = (s: string) =>
+      Array.from(s).reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 11 : 6.6), 0)
+    const splitText = `${points[splitIdx].day}日 已出 ${formatCostMix(points[splitIdx].cn, points[splitIdx].us)}`
+    const endText = `预测 ${formatCostMix(points[n - 1].cn, points[n - 1].us)}`
+    const splitW = estW(splitText)
+    const endW = estW(endText)
+    const hasEndLabel = n - 1 > splitIdx
+    const endLabelX = endX - 4
+    const endLabelY = Math.max(padT + 10, endY - 10)
+    const splitAnchor: 'start' | 'end' = splitX - 8 - splitW >= padL ? 'end' : 'start'
+    const splitLabelX = splitAnchor === 'end' ? splitX - 8 : splitX + 8
+    const splitLeft = splitAnchor === 'end' ? splitLabelX - splitW : splitLabelX
+    const splitRight = splitAnchor === 'end' ? splitLabelX : splitLabelX + splitW
+    const endLeft = endLabelX - endW
+    const endRight = endLabelX
+    let splitLabelY = Math.max(padT + 10, splitY - 10)
+    if (
+      hasEndLabel &&
+      splitLeft < endRight + 8 &&
+      splitRight > endLeft - 8 &&
+      Math.abs(splitLabelY - endLabelY) < 16
+    ) {
+      // 月末临近预测标签时自动下移到曲线下方空白处，彻底避免叠字
+      splitLabelY = Math.min(padT + plotH - 6, Math.max(splitY + 17, endLabelY + 17))
+    }
+
+    return (
+      <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="dash-cost-act" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={roseCol} stopOpacity="0.24" />
+            <stop offset="100%" stopColor={roseCol} stopOpacity="0.02" />
+          </linearGradient>
+          <linearGradient id="dash-cost-pred" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={amberCol} stopOpacity="0.20" />
+            <stop offset="100%" stopColor={amberCol} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        {[0, 1, 2, 3].map((t) => {
+          const val = (maxCurve / 3) * t
+          const y = yPos(val)
+          return (
+            <g key={t}>
+              <line
+                x1={padL}
+                y1={y}
+                x2={W - padR}
+                y2={y}
+                stroke="var(--border-hairline)"
+                strokeDasharray={t === 0 ? undefined : '3 4'}
+                strokeWidth={1}
+              />
+              <text
+                x={padL - 7}
+                y={y + 3.5}
+                textAnchor="end"
+                fill="var(--text-muted)"
+                fontSize={10.5}
+                className="mono"
+              >
+                ¥{Math.round(val)}
+              </text>
+            </g>
+          )
+        })}
+        {actualArea && <path d={actualArea} fill="url(#dash-cost-act)" />}
+        {forecastArea && <path d={forecastArea} fill="url(#dash-cost-pred)" />}
+        {actualLine && (
+          <path d={actualLine} fill="none" stroke={roseCol} strokeWidth={2.2} strokeLinecap="round" />
+        )}
+        {forecastLine && (
+          <path
+            d={forecastLine}
+            fill="none"
+            stroke={amberCol}
+            strokeWidth={2.2}
+            strokeDasharray="5 4"
+            strokeLinecap="round"
+          />
+        )}
+        <line
+          x1={splitX}
+          y1={padT}
+          x2={splitX}
+          y2={padT + plotH}
+          stroke="var(--border-strong)"
+          strokeDasharray="3 3"
+          strokeWidth={1.2}
+        />
+        <circle cx={splitX} cy={splitY} r={3.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={2.2} />
+        <g pointerEvents="none">
+          <text
+            x={splitLabelX}
+            y={splitLabelY}
+            textAnchor={splitAnchor}
+            fill={roseCol}
+            fontSize={10.5}
+            fontWeight={650}
+            className="mono"
+          >
+            {splitText}
+          </text>
+        </g>
+        {hasEndLabel && (
+          <>
+            <circle cx={endX} cy={endY} r={3.6} fill={amberCol} stroke="var(--bg-surface)" strokeWidth={1.8} />
+            <g pointerEvents="none">
+              <text
+                x={endLabelX}
+                y={endLabelY}
+                textAnchor="end"
+                fill={amberCol}
+                fontSize={10.5}
+                fontWeight={650}
+                className="mono"
+              >
+                {endText}
+              </text>
+            </g>
+          </>
+        )}
+        {points.map((p, idx) =>
+          p.showTick ? (
+            <text
+              key={p.day}
+              x={xPos(idx)}
+              y={H - 4}
+              textAnchor="middle"
+              fill={idx === n - 1 ? roseCol : 'var(--text-muted)'}
+              fontSize={10}
+              fontWeight={idx === n - 1 ? 600 : 400}
+              className="mono"
+            >
+              {p.day}日
+            </text>
+          ) : null,
+        )}
+        {costHover && (
+          <line
+            x1={costHover.svgX}
+            y1={padT}
+            x2={costHover.svgX}
+            y2={padT + plotH}
+            stroke={roseCol}
+            strokeWidth={1.2}
+            strokeDasharray="3 3"
+          />
+        )}
+        {points.map((p, idx) => {
+          const cx = xPos(idx)
+          const left = idx === 0 ? padL : (xPos(idx - 1) + cx) / 2
+          const right = idx === n - 1 ? W - padR : (cx + xPos(idx + 1)) / 2
+          return (
+            <rect
+              key={p.day}
+              x={left}
+              y={padT}
+              width={Math.max(right - left, 4)}
+              height={plotH}
+              fill="transparent"
+              onMouseEnter={() => setCostHover({ idx, svgX: cx })}
+              onMouseLeave={() => setCostHover(null)}
+            />
+          )
+        })}
+      </svg>
+    )
+  }
 
   return (
     <>
-      <div className="page-head">
-        <div>
+      <div className="page-head dash-page-head">
+        <div className="dash-head-inline">
           <h1>总览</h1>
-          <p className="page-time">
+          <span className="dash-head-time mono">
             当前 {overview.timezone} · {overview.now_label}
-          </p>
+          </span>
         </div>
         <div className="page-actions">
-          {overview.dns.enabled ? (
-            <Badge
-              tone={overview.dns.records.some((item) => item.state === 'error') ? 'amber' : 'green'}
-              dot
-            >
-              DNS {overview.dns.records.length} 条记录
-            </Badge>
-          ) : (
-            <Badge tone="gray" dot>
-              DNS 关闭
-            </Badge>
-          )}
-          {overview.notifications.channels.length > 0 ? (
-            <Badge tone="green" dot>
-              {overview.notifications.channels.join(' / ')}
-            </Badge>
-          ) : (
-            <Badge tone="gray" dot>
-              未配置通知
-            </Badge>
-          )}
+          <button
+            type="button"
+            className={`unified-pill${
+              !overview.dns.enabled
+                ? ' is-muted'
+                : overview.dns.records.some((r) => r.state === 'error')
+                  ? ' is-warn'
+                  : ''
+            }`}
+            onClick={() => onNavigate('dns')}
+            title="前往 DDNS 解析管理"
+          >
+            <Globe2 size={13} />
+            <span>
+              {overview.dns.enabled ? `DNS ${overview.dns.records.length} 条记录` : 'DNS 关闭'}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`unified-pill${overview.notifications.channels.length === 0 ? ' is-muted' : ''}`}
+            onClick={() => onNavigate('notify')}
+            title="前往事件报告与通知渠道"
+          >
+            <BellRing size={13} />
+            <span>
+              {overview.notifications.channels.length > 0
+                ? `${overview.notifications.channels.join(' / ')} 在线`
+                : '未配置通知'}
+            </span>
+          </button>
         </div>
       </div>
 
-      <div className="stat-grid">
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看实例列表"
-          onClick={() => onNavigate('servers')}
-        >
-          <div className="stat-main">
-            <span className="label">
-              <ServerIcon size={11} /> 实例
-            </span>
-            <span className="value">{overview.servers.length}</span>
-            <span className="sub">{running} 台运行中</span>
+      {/* 7:5 流量全景 & 费用分析（含免单说明）大卡片 */}
+      <section className="telemetry-grid">
+        <div className="card deck-card">
+          <div className="deck-top">
+            <div>
+              <div className="deck-title-row">
+                <span className="deck-title">流量全景</span>
+                <span className="chip-subtle mono">{totalPct}% 已用</span>
+                {trafficChart.isDelta ? (
+                  <span className="chip-subtle mono hide-mobile">
+                    {trafficChart.hasHistory
+                      ? `${chartRange === '24h' ? '24H' : '近7天'} +${trafficChart.periodTotal.toFixed(2)}G`
+                      : '采样积累中'}
+                  </span>
+                ) : (
+                  trafficChart.aggregated && (
+                    <span className="hide-mobile" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Top 4 + 其余聚合
+                    </span>
+                  )
+                )}
+              </div>
+              <div className="hero-metric-line">
+                <span className="hero-num mono" style={{ color: trafficNumColor }}>
+                  {totalTraffic.toFixed(2)}
+                  <span className="hero-unit">GB</span>
+                </span>
+                <span className="hero-quota mono">
+                  / {totalQuota} GB<span className="hide-xs"> 总额度（{servers.length} 台实例）</span>
+                </span>
+              </div>
+            </div>
+            <div className="deck-controls">
+              <div className="deck-seg" role="tablist" aria-label="流量时间跨度">
+                {(
+                  [
+                    ['24h', '24H'],
+                    ['7d', '7天'],
+                    ['month', '本月'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    aria-selected={chartRange === k}
+                    className={`deck-seg-btn${chartRange === k ? ' active' : ''}`}
+                    onClick={() => setChartRange(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
-          <Ring percent={runningPct} tone={runningTone} />
-        </button>
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看单机保活"
-          onClick={() => onNavigate('keepalive')}
-        >
-          <div className="stat-main">
-            <span className="label violet">
-              <HeartPulse size={11} /> 单机保活
-            </span>
-            <span className="value">{overview.keepalives.length}</span>
-            <span className="sub">
-              {overview.keepalives.filter((item) => item.enabled).length} 个运行中
-            </span>
-          </div>
-          <Ring
-            percent={
-              overview.keepalives.length
-                ? (overview.keepalives.filter((item) => item.enabled).length /
-                    overview.keepalives.length) *
-                  100
-                : 0
-            }
-            tone="violet"
-          />
-        </button>
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看联合换班"
-          onClick={() => onNavigate('shift')}
-        >
-          <div className="stat-main">
-            <span className="label">
-              <Repeat size={11} /> 联合换班
-            </span>
-            <span className="value">{overview.groups.length}</span>
-            <span className="sub">{activeShifts} 组启用</span>
-          </div>
-          <Ring
-            percent={
-              overview.groups.length ? (activeShifts / overview.groups.length) * 100 : 0
-            }
-            tone="accent"
-          />
-        </button>
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看流量均衡"
-          onClick={() => onNavigate('balance')}
-        >
-          <div className="stat-main">
-            <span className="label blue">
-              <Scale size={11} /> 流量均衡
-            </span>
-            <span className="value">{balanceGroups.length}</span>
-            <span className="sub">{activeBalances.length} 组启用</span>
-          </div>
-          <Ring
-            percent={
-              balanceGroups.length ? (activeBalances.length / balanceGroups.length) * 100 : 0
-            }
-            tone="blue"
-          />
-        </button>
-      </div>
 
-      {/* 实例状态：一台实例一行（列表形态），横向把 状态/名称/地域/IP/归属/费用/流量
-          全部摊在一条基线上，比卡片网格更好横向对比。配色沿用概览的绿调：
-          运行中的行左侧铺一层浅绿渐层 + 绿描边徽章，停机行保持中性。 */}
+          <div className="chart-stage" ref={trafficStageRef}>
+            {peakServer && (
+              <div className="chart-safety-tag mono">
+                <span className="chart-dot" style={{ background: peakTone }} />
+                <span>
+                  单台最高 {peakServer.label} {peakUsed.toFixed(1)}G ·{' '}
+                  {peakBuffer >= 0
+                    ? `距 ${peakThreshold}G 余 ${peakBuffer.toFixed(1)}G`
+                    : `已超阈值 ${(-peakBuffer).toFixed(1)}G`}
+                </span>
+              </div>
+            )}
+            {renderTrafficSvg()}
+            {trafficHover && (
+              <div
+                className="chart-tooltip"
+                style={{
+                  top: 10,
+                  left: Math.max(
+                    8,
+                    (trafficHover.svgX / 680 > 0.56
+                      ? (trafficHover.svgX / 680) * (trafficStageRef.current?.clientWidth ?? 560) - 210
+                      : (trafficHover.svgX / 680) * (trafficStageRef.current?.clientWidth ?? 560) + 12),
+                  ),
+                }}
+              >
+                <div className="tooltip-time">
+                  <span>
+                    {trafficChart.labels[trafficHover.idx]}
+                    {trafficChart.isDelta ? ' · 区间增量' : ' · 月度累计'}
+                  </span>
+                  <span className="mono" style={{ color: 'var(--accent)' }}>
+                    {trafficChart.isDelta ? '+' : '合计 '}
+                    {trafficChart.layers
+                      .reduce((s, l) => s + (l.data[trafficHover.idx] ?? 0), 0)
+                      .toFixed(2)}{' '}
+                    GB
+                  </span>
+                </div>
+                {trafficChart.layers.map((l, idx) => (
+                  <div className="tooltip-row" key={idx}>
+                    <span className="tooltip-name">
+                      <span className="chart-dot" style={{ background: l.color }} />
+                      {l.name}
+                    </span>
+                    <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {(l.data[trafficHover.idx] ?? 0).toFixed(2)} GB
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="tray-wrapper">
+            <div className="host-mini-grid">
+              <button
+                type="button"
+                className="host-mini-card"
+                style={{ '--hc-color': 'var(--accent)' } as React.CSSProperties}
+                title="前往实例管理"
+                onClick={() => onNavigate('servers')}
+              >
+                <div className="host-mini-top">
+                  <span className="host-mini-label">所有实例</span>
+                  <span className="host-mini-ico">
+                    <ServerIcon size={13} />
+                  </span>
+                </div>
+                <div className="host-mini-bottom">
+                  <span className="host-mini-val mono">
+                    {servers.length}
+                    <span className="host-mini-unit">台</span>
+                  </span>
+                  <span className="host-mini-sub">
+                    {running} 运行 · {servers.length - running} 停机
+                  </span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="host-mini-card"
+                style={{ '--hc-color': 'var(--violet)' } as React.CSSProperties}
+                title="前往单机保活"
+                onClick={() => onNavigate('keepalive')}
+              >
+                <div className="host-mini-top">
+                  <span className="host-mini-label">单机保活</span>
+                  <span className="host-mini-ico">
+                    <HeartPulse size={13} />
+                  </span>
+                </div>
+                <div className="host-mini-bottom">
+                  <span className="host-mini-val mono">
+                    {overview.keepalives.length}
+                    <span className="host-mini-unit">台</span>
+                  </span>
+                  <span className="host-mini-sub">
+                    {overview.keepalives.length ? `${activeKeepalives} 个运行中` : '未配置'}
+                  </span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="host-mini-card"
+                style={{ '--hc-color': 'var(--green)' } as React.CSSProperties}
+                title="前往联合换班"
+                onClick={() => onNavigate('shift')}
+              >
+                <div className="host-mini-top">
+                  <span className="host-mini-label">联合换班</span>
+                  <span className="host-mini-ico">
+                    <Repeat size={13} />
+                  </span>
+                </div>
+                <div className="host-mini-bottom">
+                  <span className="host-mini-val mono">
+                    {overview.groups.length}
+                    <span className="host-mini-unit">组</span>
+                  </span>
+                  <span className="host-mini-sub">
+                    {overview.groups.length ? `${activeShifts} 组启用` : '未配置'}
+                  </span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="host-mini-card"
+                style={{ '--hc-color': 'var(--blue)' } as React.CSSProperties}
+                title="前往流量均衡"
+                onClick={() => onNavigate('balance')}
+              >
+                <div className="host-mini-top">
+                  <span className="host-mini-label">流量均衡</span>
+                  <span className="host-mini-ico">
+                    <Scale size={13} />
+                  </span>
+                </div>
+                <div className="host-mini-bottom">
+                  <span className="host-mini-val mono">
+                    {balanceGroups.length}
+                    <span className="host-mini-unit">组</span>
+                  </span>
+                  <span className="host-mini-sub">
+                    {balanceGroups.length ? `${activeBalances.length} 组启用` : '未配置'}
+                  </span>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="card deck-card">
+          <div className="deck-top">
+            <div>
+              <div className="deck-title-row">
+                <span className="deck-title">费用预测</span>
+                <span className="chip-subtle mono">{costData.cutoffBadge}</span>
+              </div>
+              <div className="hero-metric-line">
+                <span className="hero-num is-rose mono">
+                  {convertUSD
+                    ? `¥${costData.totalPayableCNY.toFixed(2)}`
+                    : costData.hasCNY && costData.usdPayable > 0
+                      ? `¥${costData.cnyPred.toFixed(2)} + $${costData.usdPayable.toFixed(2)}`
+                      : costData.hasCNY
+                        ? `¥${costData.cnyPred.toFixed(2)}`
+                        : costData.hasUSD
+                          ? `$${costData.usdPayable.toFixed(2)}`
+                          : '¥0.00'}
+                </span>
+                <span className="hero-quota">（预测本月实付）</span>
+              </div>
+              <div className="hero-sub-lines mono">
+                <span>
+                  已出 {formatCostMix(costData.cnyActual, costData.usdActual)}
+                  <span className="hide-xs"> · 余 {costData.remainDays} 天</span>
+                  {costData.waivedAccounts > 0 && (
+                    <span className="hero-sub-waiver">
+                      {' '}· 国际站 {formatUsdCell(costData.waivedUsdSaved)} 免单
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+            <div className="deck-controls">
+              {costData.hasUSD ? (
+                <>
+                  <span className="deck-fx-tag mono" title={fxTitle}>
+                    1$ = ¥{usdToCny.toFixed(2)}
+                  </span>
+                  <button
+                    type="button"
+                    className={`deck-toggle-btn${convertUSD ? ' active' : ''}`}
+                    onClick={() => setConvertUSD((v) => !v)}
+                    title={fxTitle}
+                  >
+                    {convertUSD ? '✓ 折合 ¥' : '折合 ¥'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="deck-toggle-btn"
+                  onClick={() => onNavigate('cost')}
+                >
+                  详情 ↗
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="chart-stage" ref={costStageRef}>
+            {renderCostSvg()}
+            {costHover && costData.points[costHover.idx] && (
+              <div
+                className="chart-tooltip"
+                style={{
+                  top: 10,
+                  left: Math.max(
+                    8,
+                    (costHover.svgX / 520 > 0.52
+                      ? (costHover.svgX / 520) * (costStageRef.current?.clientWidth ?? 420) - 210
+                      : (costHover.svgX / 520) * (costStageRef.current?.clientWidth ?? 420) + 12),
+                  ),
+                }}
+              >
+                <div className="tooltip-time">
+                  <span>
+                    {costData.points[costHover.idx].label} ·{' '}
+                    {costData.points[costHover.idx].isForecast ? '月末预测' : '账单已出'}
+                  </span>
+                  <span className="mono" style={{ color: 'var(--craft-rose)' }}>
+                    {formatCostMix(costData.points[costHover.idx].cn, costData.points[costHover.idx].us)}
+                  </span>
+                </div>
+                {costData.hasCNY && (
+                  <div className="tooltip-row">
+                    <span className="tooltip-name">
+                      <span className="chart-dot" style={{ background: 'var(--green)' }} />
+                      中国站（{costData.cnCount} 台）
+                    </span>
+                    <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      ¥{costData.points[costHover.idx].cn.toFixed(2)}
+                    </span>
+                  </div>
+                )}
+                {costData.hasUSD && (
+                  <div className="tooltip-row">
+                    <span className="tooltip-name">
+                      <span className="chart-dot" style={{ background: 'var(--craft-sky)' }} />
+                      国际站（{costData.intlCount} 台
+                      {costData.waivedAccounts > 0
+                        ? costData.usdPayable > 0
+                          ? ' · 部分免单'
+                          : ' · 免单'
+                        : ''}
+                      ）
+                    </span>
+                    <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {convertUSD
+                        ? `¥${(costData.points[costHover.idx].us * usdToCny).toFixed(2)} ($${costData.points[costHover.idx].us.toFixed(2)})`
+                        : `$${costData.points[costHover.idx].us.toFixed(2)}`}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="tray-wrapper">
+            <div className="cost-strip-tray">
+              <button
+                type="button"
+                className="cost-strip"
+                onClick={() => onNavigate('cost')}
+                title="点击进入费用分析详情"
+              >
+                <div className="cost-strip-top">
+                  <span className="cost-strip-name">
+                    <span className="chart-dot" style={{ background: 'var(--green)' }} />
+                    <span>中国站<span className="hide-xs"> (CNY)</span></span>
+                  </span>
+                  <span className="cost-strip-act mono">
+                    {costData.hasCNY ? `已出 ¥${costData.cnyActual.toFixed(2)}` : '无实例'}
+                  </span>
+                </div>
+                <div className="cost-strip-nums mono">
+                  <span className="cost-strip-pred">
+                    {costData.hasCNY ? `预测 ¥${costData.cnyPred.toFixed(2)}` : '—'}
+                  </span>
+                  <span className="cost-strip-act">按量实付</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="cost-strip"
+                onClick={() => onNavigate('cost')}
+                title="国际站单账号整月账单 < $0.50 免收，点击查看详情"
+              >
+                <div className="cost-strip-top">
+                  <span className="cost-strip-name">
+                    <span className="chart-dot" style={{ background: 'var(--craft-sky)' }} />
+                    <span>国际站<span className="hide-xs"> ({convertUSD ? 'CNY' : 'USD'})</span></span>
+                  </span>
+                  <span className="cost-strip-act mono">
+                    {costData.hasUSD ? `已出 ${formatUsdCell(costData.usdActual)}` : '无实例'}
+                  </span>
+                </div>
+                <div className="cost-strip-nums mono">
+                  <span className="cost-strip-pred">
+                    {costData.hasUSD ? `预测 ${formatUsdCell(costData.usdPred)}` : '—'}
+                  </span>
+                  {costData.hasUSD && costData.waivedAccounts > 0 && costData.usdPayable === 0 ? (
+                    <span
+                      className="cost-strip-act is-waiver"
+                      title="国际站全部账号整月预测低于 $0.50 免收"
+                    >
+                      全部免单
+                    </span>
+                  ) : costData.hasUSD && costData.waivedAccounts > 0 && costData.usdPayable > 0 ? (
+                    <span
+                      className="cost-strip-act is-partial"
+                      title={`部分国际站账号超过 $0.50 免单线，预测实付 ${formatUsdCell(costData.usdPayable)}（另 ${costData.waivedAccounts} 个账号免单）`}
+                    >
+                      部分免单
+                    </span>
+                  ) : costData.hasUSD && costData.usdPayable > 0 ? (
+                    <span
+                      className="cost-strip-act is-partial"
+                      title="国际站账号整月预测已超过 $0.50 免单线，需按量实付"
+                    >
+                      按量实付
+                    </span>
+                  ) : (
+                    <span className="cost-strip-act">按量实付</span>
+                  )}
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 实例状态表格 */}
       <div className="section">
-        <div className="section-head">
-          <h2>实例状态</h2>
-          <span className="section-desc">全部实例的在线状态、归属、费用与流量（点击任意行查看详情）</span>
+        <div className="dash-section-head">
+          <div className="dash-section-left">
+            <span className="dash-section-dot is-instances" />
+            <span className="dash-section-title">实例状态</span>
+            <span className="dash-section-desc">
+              全部 {servers.length} 台实例的在线状态、归属、费用与流量（点击查看详情）
+            </span>
+          </div>
+          <button
+            type="button"
+            className="dash-section-link"
+            title="前往实例管理"
+            onClick={() => onNavigate('servers')}
+          >
+            <span>实例管理</span>
+            <ArrowRight size={13} />
+          </button>
         </div>
-        {overview.servers.length === 0 ? (
+
+        {servers.length === 0 ? (
           <div className="card">
             <Empty icon={<ServerIcon size={20} />} title="还没有实例">
               去「实例管理」添加阿里云账号与 ECS 实例后，这里会展示每台的状态。
@@ -227,11 +1212,6 @@ export default function DashboardView({
           <div className="card inst-list">
             <table className="inst-table">
               <colgroup>
-                {/* 归属列要同时放「图标 + 换班组「港新联合保活」 + 当班胶囊」，
-                    最长那行实测 12px 字号下要 188px（含内边距 212px），13% 会截成省略号。
-                    实例列实际只用 103px、冗余最多，从这里再借 3% 给归属。
-                    19% 是照着最长那行量出来的：1440 档给到 143px 文字位，
-                    「换班组「港新联合保活」」132px 刚好放得下，不再省略 */}
                 <col style={{ width: '12%' }} />
                 <col style={{ width: '15%' }} />
                 <col style={{ width: '13%' }} />
@@ -252,30 +1232,22 @@ export default function DashboardView({
                 </tr>
               </thead>
               <tbody>
-                {overview.servers.map((server) => {
-                  const running = server.instance_status === 'Running'
+                {servers.map((server) => {
+                  const isRun = server.instance_status === 'Running'
                   const owner = server.managed ?? null
-                  // 换班组 / 均衡组里此刻当班的那台，保留一个「当班」标记。
-                  // 两者用不同颜色：换班是绿的，均衡是蓝的，扫一眼就知道归哪套逻辑管
-                  const dutyOf = overview.groups.find(
-                    (group) => group.duty_server_id === server.id,
-                  )
-                  const dutyBalance = (overview.balances ?? []).find(
-                    (group) => group.duty_server_id === server.id,
-                  )
+                  const dutyOf = overview.groups.find((g) => g.duty_server_id === server.id)
+                  const dutyBalance = balanceGroups.find((g) => g.duty_server_id === server.id)
                   return (
                     <tr
                       key={server.id}
-                      className={`is-clickable${running ? ' is-live' : ''}`}
+                      className={`is-clickable${isRun ? ' is-live' : ''}`}
                       onClick={() => onSelectServer(server)}
                     >
                       <td data-label="状态">
-                        <Badge tone={statusTone(server.instance_status)} pulse={running}>
+                        <Badge tone={statusTone(server.instance_status)} pulse={isRun}>
                           {statusLabel(server.instance_status)}
                         </Badge>
                       </td>
-                      {/* 别名下面是实例 ID 胶囊：改名之后还能一眼对上是哪台机器，
-                          ID 比别名长，交给省略号收尾，完整值放 title */}
                       <td data-label="实例">
                         <div className="inst-main">
                           <div className="inst-name-line">
@@ -288,8 +1260,6 @@ export default function DashboardView({
                           </span>
                         </div>
                       </td>
-                      {/* 这一格只留地域：站点（中国站 / 国际站）在「实例管理」里看得到，
-                          概览要的是「这台在哪个机房」——少一个胶囊，这一列干净很多 */}
                       <td data-label="地域">
                         <span className="inst-region" title={server.region_id}>
                           <MapPin size={11} />
@@ -301,12 +1271,8 @@ export default function DashboardView({
                           {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
                         </span>
                       </td>
-                      {/* 「当班」跟在归属后面：它描述的是这台机器在换班组里的角色，
-                          挂在别名后面反而像实例名的一部分 */}
                       <td data-label="归属">
                         <div className="inst-owner-line">
-                          {/* 归属前面带同款图标：换班绿 / 均衡蓝 / 保活紫 / 闲散灰，
-                              和实例管理、DNS 记录卡是同一套 OwnerIcon，扫列时先认色再认字 */}
                           <span
                             className={`inst-owner${owner ? '' : ' is-idle'}`}
                             title={ownerLabel(owner)}
@@ -335,7 +1301,6 @@ export default function DashboardView({
                       </td>
                       <td data-label="流量">
                         <div className="inst-flow">
-                          {/* 概览只看判定值：读数来源（API / vnstat）只在实例管理里看 */}
                           <Meter
                             used={server.traffic_used}
                             quota={server.quota_gb}
@@ -354,10 +1319,23 @@ export default function DashboardView({
         )}
       </div>
 
+      {/* 最近事件 */}
       <div className="section">
-        <div className="section-head">
-          <h2>最近事件</h2>
-          <span className="section-desc">换班、故障转移、熔断、保活与手动操作</span>
+        <div className="dash-section-head">
+          <div className="dash-section-left">
+            <span className="dash-section-dot is-events" />
+            <span className="dash-section-title">最近事件</span>
+            <span className="dash-section-desc">换班、故障转移、熔断、保活与手动操作（点击查看详情）</span>
+          </div>
+          <button
+            type="button"
+            className="dash-section-link"
+            title="前往事件报告"
+            onClick={() => onNavigate('notify')}
+          >
+            <span>全部事件</span>
+            <ArrowRight size={13} />
+          </button>
         </div>
         <div className="card card-pad">
           {recentEvents.length === 0 ? (
@@ -369,109 +1347,14 @@ export default function DashboardView({
               <p>第一轮同步完成后，这里会出现换班与状态变化的记录。</p>
             </div>
           ) : (
-            <>
-              <div className="events">
-                {recentEvents.map((event) => (
-                  <EventRow key={event.id} event={event} />
-                ))}
-              </div>
-              {hiddenEvents > 0 && (
-                <button
-                  type="button"
-                  className="btn ghost events-more"
-                  onClick={() => setEventCount((current) => current + RECENT_EVENT_PAGE)}
-                >
-                  <ChevronDown size={14} />
-                  显示更多事件（还有 {hiddenEvents} 条）
-                </button>
-              )}
-            </>
+            <div className="events">
+              {recentEvents.map((event) => (
+                <EventRow key={event.id} event={event} />
+              ))}
+            </div>
           )}
         </div>
       </div>
     </>
-  )
-}
-
-function EventRow({ event }: { event: EventItem }) {
-  const [open, setOpen] = useState(false)
-  const Icon = EVENT_ICON[event.kind] ?? Info
-  const level = event.level === 'error' ? 'error' : event.level === 'warning' ? 'warning' : 'info'
-  const running = event.status === 'running'
-  const failed = event.status === 'error'
-  // 进度按写入顺序（就是发生时刻）显示：回退 / 释放中途会推一条「等待恢复」报告，
-  // 以前把通知类统统沉到末尾，那条 14:29 的报告就跟 14:30 的完成通知挤在一起了。
-  const steps = event.progress ?? []
-  const hasProgress = steps.length > 0
-  const finishedAt = event.finished_at || 0
-
-  return (
-    <div className={`event ${open ? 'is-open' : ''}`}>
-      <button type="button" className="event-main" onClick={() => setOpen((v) => !v)}>
-        <div className={`event-icon ${level} ${running ? 'spinning' : ''}`}>
-          {running ? (
-            <Loader2 size={13} className="spin" />
-          ) : failed ? (
-            <XCircle size={13} />
-          ) : (
-            <Icon size={13} />
-          )}
-        </div>
-        <div className="event-body">
-          <div className="event-title-line">
-            <strong>{event.title}</strong>
-            {running ? (
-              <span className="event-status running">
-                <Loader2 size={10} className="spin" /> 进行中
-              </span>
-            ) : failed ? (
-              <span className="event-status failed">
-                <XCircle size={10} /> 失败
-              </span>
-            ) : (
-              <span className="event-status done">
-                <CheckCircle2 size={10} /> 完成
-              </span>
-            )}
-          </div>
-          {event.detail && !open && <p>{event.detail}</p>}
-        </div>
-        <span className="event-time">{timeAgo(event.ts)}</span>
-        <ChevronDown size={14} className={`event-chevron ${open ? 'open' : ''}`} />
-      </button>
-
-      {open && (
-        <div className="event-detail">
-          {event.detail && <p className="event-detail-summary">{event.detail}</p>}
-
-          {hasProgress && (
-            <ol className="event-progress">
-              {steps.map((step, index) => (
-                <li key={index}>
-                  <span className="event-progress-time">{clockText(step.ts)}</span>
-                  <span className="event-progress-dot" />
-                  <span className="event-progress-text">{step.text}</span>
-                </li>
-              ))}
-            </ol>
-          )}
-
-          {!running && finishedAt > 0 && (
-            <div className="event-finished">
-              {failed ? '失败于' : '完成于'} {clockText(finishedAt)} · 全程{' '}
-              {Math.max(0, finishedAt - event.ts) >= 60
-                ? `${Math.round((finishedAt - event.ts) / 60)} 分钟`
-                : `${Math.max(0, finishedAt - event.ts)} 秒`}
-            </div>
-          )}
-
-          {running && (
-            <div className="event-finished running-hint">
-              <Loader2 size={11} className="spin" /> 等待确认状态中，完成后自动更新
-            </div>
-          )}
-        </div>
-      )}
-    </div>
   )
 }

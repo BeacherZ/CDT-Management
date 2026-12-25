@@ -381,22 +381,33 @@ def _resolve_zone_id(headers: dict[str, str], config: dict[str, str], record: st
     return best["id"]
 
 
+def _safe_json(response: requests.Response) -> dict[str, Any]:
+    """安全解析响应 JSON；网关返回 HTML 502/503 时回退空字典，由外层 HTTP 状态码统一报错。"""
+    if not response.content:
+        return {}
+    try:
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
 def _find_record(
     headers: dict[str, str], zone_id: str, record: str, *, unique: bool = False,
 ) -> tuple[str, str] | None:
-    """查询记录，返回 (记录 ID, 当前指向的 IP)。"""
+    """查询记录，返回 (记录 ID, 当前指向的 IP)。查询失败抛错，不返回 None 误导上层新建重复记录。"""
     response = requests.get(
         f"{API}/zones/{zone_id}/dns_records",
         headers=headers,
         params={"name": record, "type": "A"},
         timeout=settings.HTTP_TIMEOUT,
     )
-    if response.status_code != 200:
+    payload = _safe_json(response)
+    if response.status_code != 200 or not payload.get("success"):
         log.warning("查询 DNS 记录失败 HTTP %s", response.status_code)
-        return None
-    payload = response.json()
-    if payload.get("success") and payload.get("result"):
-        items = payload["result"]
+        raise ProviderError(f"查询 Cloudflare DNS 失败（HTTP {response.status_code}）")
+    items = payload.get("result") or []
+    if items:
         # unique：换 IP 时必须确认只有一条 A 记录，多条时不能瞎挑一条改
         if unique and (len(items) != 1 or (payload.get("result_info") or {}).get("total_count", 1) != 1):
             raise ValueError(f"{record} 有多条 A 记录，无法安全切换 IP")
@@ -475,7 +486,7 @@ def _cf_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify:
                     json={"type": "A", "name": name, "content": ip, "ttl": ttl, "proxied": proxied},
                     timeout=settings.HTTP_TIMEOUT,
                 )
-                payload = response.json() if response.content else {}
+                payload = _safe_json(response)
                 if response.status_code == 200 and payload.get("success"):
                     log.info("DDNS 创建记录成功 %s -> %s", name, ip)
                     created_id = str((payload.get("result") or {}).get("id") or "")
@@ -504,7 +515,7 @@ def _cf_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify:
                 json={"type": "A", "name": name, "content": ip, "ttl": ttl, "proxied": proxied},
                 timeout=settings.HTTP_TIMEOUT,
             )
-            payload = response.json() if response.content else {}
+            payload = _safe_json(response)
             if response.status_code == 200 and payload.get("success"):
                 log.info("DDNS 更新成功 %s -> %s", name, ip)
                 return DDNSResult(
@@ -605,7 +616,11 @@ def _ali_call(config: dict[str, str], action: str, **extra: object) -> dict:
             params[key] = str(value)
     params["Signature"] = _ali_signature(params, sk)
     query = "&".join(f"{_percent_encode(key)}={_percent_encode(params[key])}" for key in sorted(params))
-    response = requests.get(f"{ALI_API}?{query}", timeout=settings.HTTP_TIMEOUT)
+    try:
+        response = requests.get(f"{ALI_API}?{query}", timeout=settings.HTTP_TIMEOUT)
+    except requests.RequestException as exc:
+        # requests 异常会携带完整签名 URL（含 AccessKeyId 与 Signature），绝不原样外抛
+        raise ProviderError(f"无法连接阿里云 DNS（{exc.__class__.__name__}）", "NetworkError") from exc
     try:
         payload = response.json()
     except Exception:  # noqa: BLE001
@@ -696,15 +711,19 @@ def _ali_move(config: dict[str, str], record: dict[str, str], previous: str, ip:
     raise ValueError(f"无法确认 {record['name']} 的 DNS 已更新（{last_error or '仍指向先前的 IP'}）")
 
 
+def _ali_is_auth_error(exc: ProviderError) -> bool:
+    code = (exc.code or "").lower()
+    return any(
+        token in code
+        for token in ("invalidaccesskey", "signaturedoesnotmatch", "forbidden", "unauthorized", "accessdenied")
+    )
+
+
 def _ali_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify: bool) -> DDNSResult:
     try:
         _ali_credentials(config)
-        records = _ali_records(config, name)
     except ValueError as exc:
         return DDNSResult(STATUS_ERROR, str(exc), ip=ip)
-    except Exception as exc:  # noqa: BLE001 - 网络异常
-        log.warning("DDNS 初始化失败: %s", exc)
-        return DDNSResult(STATUS_ERROR, f"无法连接阿里云 DNS：{exc}", ip=ip)
 
     last_error = ""
     attempts = 3
@@ -721,12 +740,21 @@ def _ali_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify
                     return DDNSResult(
                         STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, **meta,
                     )
-                _ali_call(
-                    config, "UpdateDomainRecord",
-                    RecordId=records[0].get("RecordId"),
-                    RR=records[0].get("RR") or "@",
-                    Type="A", Value=ip, TTL=_ali_ttl_value(records[0], config),
-                )
+                try:
+                    _ali_call(
+                        config, "UpdateDomainRecord",
+                        RecordId=records[0].get("RecordId"),
+                        RR=records[0].get("RR") or "@",
+                        Type="A", Value=ip, TTL=_ali_ttl_value(records[0], config),
+                    )
+                except ProviderError as exc:
+                    # 阿里云在记录值与 TTL 完全未变化时返回 DomainRecordDuplicate（例如手动 force=True 强制同步）
+                    if (exc.code or "").lower() == "domainrecordduplicate" and current == ip:
+                        log.info("DDNS 已是最新 %s -> %s（阿里云 DomainRecordDuplicate）", name, ip)
+                        return DDNSResult(
+                            STATUS_UNCHANGED, "IP 未变化", changed=False, ip=ip, previous=current, **meta,
+                        )
+                    raise
                 log.info("DDNS 更新成功 %s -> %s（阿里云）", name, ip)
                 return DDNSResult(
                     STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous=current, **meta,
@@ -741,6 +769,11 @@ def _ali_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify
                 STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous="",
                 zone_id=zone, record_id=str((created or {}).get("RecordId") or ""), created=True,
             )
+        except ProviderError as exc:
+            if _ali_is_auth_error(exc):
+                return DDNSResult(STATUS_ERROR, str(exc), ip=ip)
+            last_error = str(exc)
+            log.warning("DDNS 第 %s 次更新异常: %s", attempt, exc)
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
             log.warning("DDNS 第 %s 次更新异常: %s", attempt, exc)
@@ -856,7 +889,18 @@ def _dnspod_sub(zone: str, name: str) -> str:
 
 
 def _dnspod_records(config: dict[str, str], zone: str, sub: str) -> list[dict]:
-    body = _tc3_post(config, "DescribeRecordList", {"Domain": zone, "Limit": 3000, "Offset": 0})
+    try:
+        body = _tc3_post(
+            config,
+            "DescribeRecordList",
+            {"Domain": zone, "Subdomain": sub, "RecordType": "A", "Limit": 3000, "Offset": 0},
+        )
+    except ProviderError as exc:
+        # DNSPod 在子域名尚无任何 A 记录时会返回 ResourceNotFound.NoDataOfRecord，
+        # 这不是错误，而是「还没有记录，可以自动新建」
+        if "nodataofrecord" in (exc.code or "").lower():
+            return []
+        raise
     items = body.get("RecordList") or []
     target = sub.lower()
     return [
@@ -927,7 +971,6 @@ def _dnspod_sync(ip: str, name: str, config: dict[str, str], *, force: bool, ver
     try:
         _dnspod_credentials(config)
         zone, sub = _dnspod_zone(config, name)
-        records = _dnspod_records(config, zone, sub)
     except ValueError as exc:
         return DDNSResult(STATUS_ERROR, str(exc), ip=ip)
     except Exception as exc:  # noqa: BLE001 - 网络异常
@@ -949,15 +992,23 @@ def _dnspod_sync(ip: str, name: str, config: dict[str, str], *, force: bool, ver
                     return DDNSResult(
                         STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, **meta,
                     )
-                _tc3_post(config, "ModifyRecord", {
-                    "Domain": zone,
-                    "SubDomain": sub,
-                    "RecordId": int(records[0].get("RecordId") or 0),
-                    "RecordType": "A",
-                    "RecordLine": _dnspod_line(records[0]),
-                    "Value": ip,
-                    "TTL": int(records[0].get("TTL") or ttl_of(config, "dnspod")),
-                })
+                try:
+                    _tc3_post(config, "ModifyRecord", {
+                        "Domain": zone,
+                        "SubDomain": sub,
+                        "RecordId": int(records[0].get("RecordId") or 0),
+                        "RecordType": "A",
+                        "RecordLine": _dnspod_line(records[0]),
+                        "Value": ip,
+                        "TTL": int(records[0].get("TTL") or ttl_of(config, "dnspod")),
+                    })
+                except ProviderError as exc:
+                    low = (exc.code or "").lower()
+                    if current == ip and ("exist" in low or "duplicate" in low):
+                        return DDNSResult(
+                            STATUS_UNCHANGED, "IP 未变化", changed=False, ip=ip, previous=current, **meta,
+                        )
+                    raise
                 log.info("DDNS 更新成功 %s -> %s（DNSPod）", name, ip)
                 return DDNSResult(
                     STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous=current, **meta,
@@ -1141,7 +1192,7 @@ def _cf_delete(
         headers=headers,
         timeout=settings.HTTP_TIMEOUT,
     )
-    payload = response.json() if response.content else {}
+    payload = _safe_json(response)
     if response.status_code == 404:
         return DDNSResult(STATUS_UNCHANGED, f"{name} 云端记录已不存在", ip="")
     if response.status_code == 200 and payload.get("success"):
@@ -1178,6 +1229,10 @@ def _dnspod_delete(
     _dnspod_credentials(config)
     zone = (zone_id or "").strip()
     rid = (record_id or "").strip()
+    # 切换服务商或历史数据可能残留非数字 ID（如 Cloudflare 十六进制 ID），直接忽略重查
+    if rid and not rid.isdigit():
+        rid = ""
+        zone = ""
     if not rid:
         zone, sub = _dnspod_zone(config, name)
         records = _dnspod_records(config, zone, sub)

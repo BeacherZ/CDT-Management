@@ -13,6 +13,7 @@ import {
   LogOut,
   Moon,
   MoreHorizontal,
+  Radio,
   RefreshCw,
   Repeat,
   Scale,
@@ -50,6 +51,7 @@ import SettingsView from './components/SettingsView'
 import ConfirmDialog from './components/ConfirmDialog'
 import DNSView from './components/DNSView'
 import CostView from './components/CostView'
+import NetProbeView from './components/NetProbeView'
 import CommandPalette from './components/CommandPalette'
 import NodeDetailModal from './components/NodeDetailModal'
 import { Badge, Modal, OwnerIcon } from './components/ui'
@@ -62,7 +64,7 @@ import { PrivacyProvider } from './privacy'
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
 type View = 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings'
 type AutoTab = 'keepalive' | 'shift' | 'balance'
-type ModuleTab = 'ddns' | 'notify' | 'cost'
+type ModuleTab = 'ddns' | 'notify' | 'cost' | 'netprobe'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
 
 type ConfirmRequest = {
@@ -81,7 +83,7 @@ const NAV_MAIN: { key: Exclude<View, 'settings'>; label: string; hint: string; i
   { key: 'dashboard', label: '总览', hint: '运行状态与事件', icon: Gauge },
   { key: 'servers', label: '实例', hint: '全部实例与流量', icon: ServerIcon },
   { key: 'automation', label: '托管', hint: '单机保活 / 联合换班 / 流量均衡', icon: Zap },
-  { key: 'modules', label: '模块', hint: 'DDNS / 事件报告 / 费用分析', icon: Blocks },
+  { key: 'modules', label: '模块', hint: 'DDNS / 事件报告 / 费用分析 / 反向探针', icon: Blocks },
 ]
 
 function ownerMap(overview: Overview): Map<number, Managed> {
@@ -225,7 +227,12 @@ export default function App() {
   }, [overview])
 
   useEffect(() => {
-    const mode = phase === 'ready' ? settings?.theme : 'light'
+    if (phase !== 'ready') {
+      const domDark = document.documentElement.dataset.theme === 'dark'
+      setResolvedDark(domDark)
+      return
+    }
+    const mode = settings?.theme ?? 'system'
     const resolved = resolveTheme(mode)
     applyTheme(mode)
     setResolvedDark(resolved === 'dark')
@@ -875,9 +882,10 @@ export default function App() {
   }
 
   const keepaliveIds = new Set(overview.keepalives.map((item) => item.server_id))
-  const groupedIds = new Set(
-    overview.groups.flatMap((group) => group.members.map((member) => member.server_id)),
-  )
+  const groupedIds = new Set([
+    ...overview.groups.flatMap((group) => group.members.map((member) => member.server_id)),
+    ...(overview.balances ?? []).flatMap((group) => group.members.map((member) => member.server_id)),
+  ])
   const owners = ownerMap(overview)
   const detailServer =
     detailServerId !== null ? overview.servers.find((s) => s.id === detailServerId) ?? null : null
@@ -915,7 +923,7 @@ export default function App() {
   const moduleItems: {
     key: ModuleTab
     label: string
-    tone: 'ddns' | 'notify' | 'cost'
+    tone: 'ddns' | 'notify' | 'cost' | 'netprobe'
     icon: typeof Globe2
     count: number
   }[] = [
@@ -940,11 +948,24 @@ export default function App() {
       icon: Wallet,
       count: 0,
     },
+    {
+      key: 'netprobe',
+      label: '反向探针',
+      tone: 'netprobe',
+      icon: Radio,
+      count: 0,
+    },
   ]
 
-  function goFromDashboard(target: 'servers' | 'keepalive' | 'shift' | 'balance') {
+  function goFromDashboard(
+    target: 'servers' | 'keepalive' | 'shift' | 'balance' | 'dns' | 'notify' | 'cost',
+  ) {
     if (target === 'servers') {
       goTo('servers')
+    } else if (target === 'dns') {
+      goTo('modules', undefined, 'ddns')
+    } else if (target === 'notify' || target === 'cost') {
+      goTo('modules', undefined, target)
     } else {
       goTo('automation', target)
     }
@@ -1090,7 +1111,7 @@ export default function App() {
             <div className="ab-mobile-more-wrap" ref={mobileToolsRef}>
               <button
                 type="button"
-                className={`ab-icon-btn ab-mobile-more-btn${mobileToolsOpen || privacyMode ? ' on' : ''}`}
+                className="ab-icon-btn ab-mobile-more-btn"
                 title="更多工具"
                 aria-haspopup="menu"
                 aria-expanded={mobileToolsOpen}
@@ -1272,6 +1293,8 @@ export default function App() {
         )}
 
         {view === 'modules' && moduleTab === 'cost' && <CostView />}
+
+        {view === 'modules' && moduleTab === 'netprobe' && <NetProbeView />}
 
         {view === 'modules' && moduleTab === 'ddns' && (
           <DNSView
@@ -1492,7 +1515,7 @@ export default function App() {
           onClose={() => setKeepalivePicker(false)}
           footer={
             <>
-              <span className="foot-note">已加入单机保活或换班组的机器不可重复选择</span>
+              <span className="foot-note">已加入单机保活、换班组或均衡组的机器不可重复选择</span>
               <span className="spacer" />
               <button className="btn" onClick={() => setKeepalivePicker(false)}>
                 关闭
@@ -1501,7 +1524,7 @@ export default function App() {
           }
         >
           {overview.servers.length === 0 ? (
-            <div className="hint">还没有实例，先去「实例」页添加</div>
+            <div className="hint">还没有实例，先去「实例管理」页添加</div>
           ) : (
             <div className="server-pick-list">
               {overview.servers.map((server) => {

@@ -70,7 +70,10 @@ export default function Auth({ mode, brand, onDone }: Props) {
         </div>
 
         <div>
-          <h1>{isSetup ? '设置管理员账号' : '登录面板'}</h1>
+          <h1 className="auth-heading">
+            <span className="title-bar" aria-hidden="true" />
+            <span>{isSetup ? '设置管理员账号' : '登录面板'}</span>
+          </h1>
           <p className="lede">
             {isSetup
               ? '首次使用，先创建管理员。密码用于登录面板，不会发送到任何第三方；AccessKey 等凭据会另外用本机主密钥加密存储。'

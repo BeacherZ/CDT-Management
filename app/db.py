@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS servers (
     billing_cycle       TEXT    NOT NULL DEFAULT '',
     billing_updated_at  INTEGER NOT NULL DEFAULT 0,
     billing_error       TEXT    NOT NULL DEFAULT '',
+    cpu_cores           INTEGER NOT NULL DEFAULT 0,
+    memory_mb           INTEGER NOT NULL DEFAULT 0,
+    disk_gb             INTEGER NOT NULL DEFAULT 0,
+    bandwidth_mbps      INTEGER NOT NULL DEFAULT 0,
+    bandwidth_type      TEXT    NOT NULL DEFAULT '',
+    bandwidth_package_id TEXT   NOT NULL DEFAULT '',
     created_at          INTEGER NOT NULL DEFAULT 0,
     -- 服务器在「服务器」页的手动排序权重，小的排前面；等于 id 时按添加顺序
     sort_order          INTEGER NOT NULL DEFAULT 0
@@ -327,6 +333,8 @@ CREATE TABLE IF NOT EXISTS bill_daily (
     instance_id         TEXT NOT NULL DEFAULT '',
     billing_item        TEXT NOT NULL DEFAULT '',
     billing_item_code   TEXT NOT NULL DEFAULT '',
+    product_code        TEXT NOT NULL DEFAULT '',
+    product_name        TEXT NOT NULL DEFAULT '',
     item_name           TEXT NOT NULL DEFAULT '',
     service_seconds     REAL NOT NULL DEFAULT 0,
     usage               REAL NOT NULL DEFAULT 0,
@@ -360,6 +368,26 @@ CREATE TABLE IF NOT EXISTS cost_accounts (
     error_at    INTEGER NOT NULL DEFAULT 0,
     owner_id    TEXT NOT NULL DEFAULT ''
 );
+
+-- 反向探针：每台实例的独立开关（默认关闭）、实时延迟、逐级阻断确认计数与自动处置熔断记录。
+CREATE TABLE IF NOT EXISTS net_probe_state (
+    server_id        INTEGER PRIMARY KEY,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    auto_heal        INTEGER NOT NULL DEFAULT 1,
+    state            TEXT    NOT NULL DEFAULT 'idle',
+    fail_streak      INTEGER NOT NULL DEFAULT 0,
+    first_fail_at    INTEGER NOT NULL DEFAULT 0,
+    intl_ok          INTEGER NOT NULL DEFAULT 1,
+    results_json     TEXT    NOT NULL DEFAULT '[]',
+    checked_at       INTEGER NOT NULL DEFAULT 0,
+    last_alert_at    INTEGER NOT NULL DEFAULT 0,
+    last_action_at   INTEGER NOT NULL DEFAULT 0,
+    last_action_note TEXT    NOT NULL DEFAULT '',
+    daily_eip_day    TEXT    NOT NULL DEFAULT '',
+    daily_eip_count  INTEGER NOT NULL DEFAULT 0,
+    script_cap       INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL DEFAULT 0
+);
 """
 
 DEFAULTS: dict[str, str] = {
@@ -388,14 +416,33 @@ DEFAULTS: dict[str, str] = {
     # 费用分析全局参数：国际站 / 国内站目标上限（国内站留空 = 不设；国际站默认 $0.50 免单线）
     "cost_target_intl": "",
     "cost_target_cn": "",
+    # 预付费账户低余额预警水位（留空 = 不提醒；低于水位按账号提醒一次，充值回升后重置）
+    "cost_balance_alert_intl": "",
+    "cost_balance_alert_cn": "",
     # 每日自动拉取全套账单重新分析的时刻（HH:MM）
     "cost_refresh_time": "06:00",
     # 单价参考天数（3/7/14/30）：预测与建议按最近 N 天账单算开机 / 停机小时费
     "cost_price_days": "7",
     # 内部记录：上一次自动重新分析的本地日期（YYYY-MM-DD），保证每天只跑一次
     "cost_last_auto_day": "",
+    # 反向三网探活：默认关闭，默认上海三网节点（Zstatic CDN），默认仅告警不自动换 IP
+    "netprobe_enabled": "0",
+    "netprobe_targets": (
+        '[{"id":"sh-ct","label":"上海电信","host":"sh-ct-v4.ip.zstaticcdn.com","port":80},'
+        '{"id":"sh-cu","label":"上海联通","host":"sh-cu-v4.ip.zstaticcdn.com","port":80},'
+        '{"id":"sh-cm","label":"上海移动","host":"sh-cm-v4.ip.zstaticcdn.com","port":80}]'
+    ),
+    "netprobe_intl_target": "1.1.1.1:443",
+    "netprobe_timeout": "3",
+    "netprobe_confirm_rounds": "3",
+    "netprobe_action": "alert",
+    "netprobe_cooldown_min": "60",
+    "netprobe_daily_eip_cap": "1",
+    "netprobe_keep_old_eip": "0",
     "daily_report_enabled": "1",
     "daily_report_time": "23:58",
+    # 事件报告模块总开关：默认开启；关闭后暂停一切渠道推送（事件仍正常落库）
+    "notify_enabled": "1",
     "notify_on_shift": "1",
     "notify_on_failover": "1",
     "notify_on_balance": "1",
@@ -502,6 +549,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "probe_last_at": "INTEGER NOT NULL DEFAULT 0",
             "traffic_api_gb": "REAL",
             "traffic_probe_gb": "REAL",
+            "cpu_cores": "INTEGER NOT NULL DEFAULT 0",
+            "memory_mb": "INTEGER NOT NULL DEFAULT 0",
+            "disk_gb": "INTEGER NOT NULL DEFAULT 0",
+            "bandwidth_mbps": "INTEGER NOT NULL DEFAULT 0",
+            "bandwidth_type": "TEXT NOT NULL DEFAULT ''",
+            "bandwidth_package_id": "TEXT NOT NULL DEFAULT ''",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",
@@ -566,9 +619,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "bill_daily": {
             # 计费项稳定标识（BillingItemCode），不受账单语言影响；老数据补空串由名称兜底
             "billing_item_code": "TEXT NOT NULL DEFAULT ''",
+            # 产品代码与产品名（ecs / eip / snapshot / oss / cdt 等），供扣费体检识别 OSS 等隐形扣费产品
+            "product_code": "TEXT NOT NULL DEFAULT ''",
+            "product_name": "TEXT NOT NULL DEFAULT ''",
         },
         "traffic_samples": {
             "source": "TEXT NOT NULL DEFAULT 'api'",
+        },
+        "net_probe_state": {
+            "enabled": "INTEGER NOT NULL DEFAULT 0",
+            "script_cap": "INTEGER NOT NULL DEFAULT 0",
         },
     }
     for table, columns in additions.items():

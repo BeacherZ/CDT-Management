@@ -1251,6 +1251,13 @@ printf '%s' "$CDT_BASE"  > "$STATE_DIR/base"
 printf '%s' "$IFACE_CSV" > "$STATE_DIR/iface"
 chmod 600 "$STATE_DIR/token" "$STATE_DIR/base" "$STATE_DIR/iface" "$STATE_DIR/own_vnstat"
 
+# 同步保存面板下发的反向三网探活目标配置（后续每次上报回执会自动热更新）
+NP_CFG="$(printf '%s' "$cfg" | jq -c '.net_probe // empty' 2>/dev/null || true)"
+if [ -n "$NP_CFG" ]; then
+  printf '%s\n' "$NP_CFG" > "/var/lib/cdt-probe/targets.json"
+  chmod 600 "/var/lib/cdt-probe/targets.json"
+fi
+
 if [ "$DO_RESET" -eq 1 ]; then
   rm -f "$STATE_FILE"
 fi
@@ -1297,6 +1304,7 @@ set -eu
 
 STATE_DIR=/etc/cdt-probe
 STATE_FILE=/var/lib/cdt-probe/state.json
+TARGETS_FILE=/var/lib/cdt-probe/targets.json
 LOCK_DIR=/var/lib/cdt-probe/.lock
 
 read_file() { [ -f "$1" ] && cat "$1" || echo ""; }
@@ -1462,13 +1470,106 @@ if [ "$V_OK" -eq 0 ]; then
   echo "vnstat 不健康：${V_WHY}；本次带 vnstat_ok=false 上报" >&2
 fi
 
+# ---------------------------------------------------------------------------
+# 反向三网 TCP 探活（按面板动态下发的 targets.json 执行，零额外依赖）
+# ---------------------------------------------------------------------------
+# 用 curl 测纯 TCP 三次握手耗时（time_connect）：只要不是 DNS 失败(6) / 拒绝(7) /
+# 连接超时(28) 且 time_connect > 0，即证明 TCP 握手已成功（0/52/56 均为握手后响应）。
+# 若本轮全部国内节点失败，等 5 秒立刻做二次复核并测海外基准节点，排除瞬断与本机断网。
+tcp_probe_one() {
+  _h="$1"; _p="$2"; _to="$3"
+  _rc=0
+  _tc="$(curl -4 -sS -o /dev/null --connect-timeout "$_to" --max-time "$_to" \
+    -w '%{time_connect}' "http://${_h}:${_p}/" 2>/dev/null)" || _rc=$?
+  _ok=0
+  case "$_rc" in
+    6|7) _ok=0 ;;
+    *)
+      # 即使 HTTP 响应超时(28)或非 HTTP 协议(52/56)，只要 time_connect > 0 即说明 TCP 三次握手已成功
+      if awk -v t="${_tc:-0}" 'BEGIN{exit !(t > 0)}'; then _ok=1; fi
+      ;;
+  esac
+  if [ "$_ok" -eq 1 ]; then
+    _ms="$(awk -v t="${_tc:-0}" 'BEGIN{printf "%d", t * 1000 + 0.5}')"
+    printf '1 %s\n' "$_ms"
+  else
+    printf '0 -1\n'
+  fi
+}
+
+probe_targets_pass() {
+  _tjson="$1"; _to="$2"; _dir="$3"
+  printf '%s' "$_tjson" | jq -r '.[] | "\(.id // "")\t\(.label // "")\t\(.host)\t\(.port // 80)"' 2>/dev/null | {
+    _idx=0
+    while IFS="$(printf '\t')" read -r _id _lbl _host _port; do
+      [ -n "$_host" ] || continue
+      _idx=$((_idx + 1))
+      (
+        read -r _ok _ms <<EOF
+$(tcp_probe_one "$_host" "$_port" "$_to")
+EOF
+        if [ "$_ok" = "1" ]; then
+          jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
+            --argjson port "$_port" --argjson rtt "$_ms" \
+            '{id:$id, label:$label, host:$host, port:$port, ok:true, rtt_ms:$rtt}' > "$_dir/$(printf '%02d' "$_idx").json"
+        else
+          jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
+            --argjson port "$_port" \
+            '{id:$id, label:$label, host:$host, port:$port, ok:false, rtt_ms:null}' > "$_dir/$(printf '%02d' "$_idx").json"
+        fi
+      ) &
+    done
+    wait
+  }
+  jq -s '.' "$_dir"/*.json 2>/dev/null || echo '[]'
+}
+
+NET_PROBE_JSON="null"
+if [ -f "$TARGETS_FILE" ]; then
+  NP_ON="$(jq -r '.enabled // false' "$TARGETS_FILE" 2>/dev/null || echo false)"
+  if [ "$NP_ON" = "true" ]; then
+    NP_TO="$(jq -r '.timeout // 3' "$TARGETS_FILE" 2>/dev/null || echo 3)"
+    case "$NP_TO" in ''|*[!0-9]*) NP_TO=3 ;; esac
+    NP_TARGETS="$(jq -c '.targets // []' "$TARGETS_FILE" 2>/dev/null || echo '[]')"
+    NP_CNT="$(printf '%s' "$NP_TARGETS" | jq 'length' 2>/dev/null || echo 0)"
+    if [ "${NP_CNT:-0}" -gt 0 ]; then
+      NP_DIR="$(mktemp -d)"
+      NP_RES="$(probe_targets_pass "$NP_TARGETS" "$NP_TO" "$NP_DIR")"
+      rm -rf "$NP_DIR"
+      NP_OK_CNT="$(printf '%s' "$NP_RES" | jq '[.[] | select(.ok == true)] | length' 2>/dev/null || echo 0)"
+      NP_RECHECKED="false"
+      NP_INTL_OK="true"
+      if [ "${NP_OK_CNT:-0}" -eq 0 ]; then
+        # Stage-1 当轮复核：等 5 秒重测全部国内目标 + 探测海外基准，排除瞬断与本机断网
+        sleep 5
+        NP_DIR2="$(mktemp -d)"
+        NP_RES="$(probe_targets_pass "$NP_TARGETS" "$NP_TO" "$NP_DIR2")"
+        rm -rf "$NP_DIR2"
+        NP_RECHECKED="true"
+        NP_INTL_H="$(jq -r '.intl_target.host // "1.1.1.1"' "$TARGETS_FILE" 2>/dev/null || echo "1.1.1.1")"
+        NP_INTL_P="$(jq -r '.intl_target.port // 443' "$TARGETS_FILE" 2>/dev/null || echo "443")"
+        read -r _iok _ims <<EOF
+$(tcp_probe_one "$NP_INTL_H" "$NP_INTL_P" "$NP_TO")
+EOF
+        [ "$_iok" = "1" ] && NP_INTL_OK="true" || NP_INTL_OK="false"
+      fi
+      NET_PROBE_JSON="$(jq -n --argjson targets "$NP_RES" \
+        --argjson intl_ok "$NP_INTL_OK" --argjson rechecked "$NP_RECHECKED" \
+        --argjson ts "$(date +%s)" \
+        '{targets:$targets, intl_ok:$intl_ok, rechecked:$rechecked, ts:$ts}' 2>/dev/null || echo "null")"
+    fi
+  fi
+fi
+
 BODY="$(jq -n \
   --arg iface "$(echo $IFACES | tr ' ' ',')" \
   --argjson rx "$RX" --argjson tx "$TX" \
   --argjson offset "$OFFSET" --argjson peak "$PEAK" \
   --arg month "$MONTH" \
   --argjson vok "$(if [ "$V_OK" -eq 1 ]; then echo true; else echo false; fi)" \
-  '{iface:$iface, rx:$rx, tx:$tx, offset_gb:$offset, peak_gb:$peak, month:$month, vnstat_ok:$vok}')"
+  --argjson np "$NET_PROBE_JSON" \
+  'if $np == null then {iface:$iface, rx:$rx, tx:$tx, offset_gb:$offset, peak_gb:$peak, month:$month, vnstat_ok:$vok, net_probe_v:1}
+   else {iface:$iface, rx:$rx, tx:$tx, offset_gb:$offset, peak_gb:$peak, month:$month, vnstat_ok:$vok, net_probe_v:1, net_probe:$np} end')"
 
 # 不用 -f：4xx/5xx 也要把响应体读回来，否则「令牌失效」和「网络不通」
 # 在日志里长得一模一样，排查时只能靠猜。
@@ -1485,6 +1586,18 @@ if [ "$CODE" != "200" ]; then
   # 恢复后账本记着一堆没送出去的值，取大时反而抬高判定。
   echo "上报失败：HTTP $CODE ${RESP}" >&2
   exit 1
+fi
+
+# 每次 200 回执都热更新反向三网探活目标配置（即使 vnstat 流量被节流也同步更新）
+NEW_NP="$(printf '%s' "$RESP" | jq -c '.net_probe // empty' 2>/dev/null || true)"
+if [ -n "$NEW_NP" ]; then
+  NP_TMP="$TARGETS_FILE.tmp.$$"
+  if printf '%s\n' "$NEW_NP" > "$NP_TMP" 2>/dev/null; then
+    chmod 600 "$NP_TMP" 2>/dev/null || true
+    mv -f "$NP_TMP" "$TARGETS_FILE"
+  else
+    rm -f "$NP_TMP"
+  fi
 fi
 
 # 限速要在「成功」之前判：面板回的是 ok=true + throttled=true，读数是真的

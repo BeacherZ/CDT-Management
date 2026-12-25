@@ -43,10 +43,10 @@ function intervalLabel(minutes: number): string {
 function phaseBadge(group: BalanceGroup): { text: string; tone: 'blue' | 'green' | 'red' | 'gray'; pulse: boolean } {
   if (!group.enabled) return { text: '已停用', tone: 'gray', pulse: false }
   if (group.phase === 'starting' || group.phase === 'switching')
-    return { text: '均衡中', tone: 'blue', pulse: false }
+    return { text: '均衡中', tone: 'blue', pulse: true }
   if (group.phase === 'settling')
     // 域名已经切完，正在等成员停机到位：这段时间不发报告，界面上说清楚在等什么
-    return { text: '等待到位', tone: 'blue', pulse: false }
+    return { text: '等待到位', tone: 'blue', pulse: true }
   if (group.phase === 'exhausted')
     // 熔断有两种来路：全员到阈值（停了整组），或关着故障转移时只停了当班。
     // 一律写「全员到阈值」会和下面那行原因自相矛盾，按开关分开说。
@@ -55,7 +55,7 @@ function phaseBadge(group: BalanceGroup): { text: string; tone: 'blue' | 'green'
       : { text: '当班超限已停机', tone: 'red', pulse: false }
   if (group.phase === 'error') return { text: '切换异常', tone: 'red', pulse: false }
   if (!group.duty_server_id) return { text: '待指派', tone: 'gray', pulse: false }
-  return { text: '平稳运行', tone: 'green', pulse: false }
+  return { text: '平稳运行', tone: 'green', pulse: true }
 }
 
 export default function BalanceView({
@@ -204,7 +204,7 @@ export default function BalanceView({
                         </div>
                         <div className="slot-name">{member.label || `#${member.server_id}`}</div>
                         <div className="slot-line">
-                          <Badge tone={statusTone(member.instance_status)}>
+                          <Badge tone={statusTone(member.instance_status)} pulse={member.instance_status === 'Running'}>
                             {statusLabel(member.instance_status, '')}
                           </Badge>
                           <code>{member.instance_id ? mask.id(member.instance_id) : '未填实例'}</code>
@@ -235,19 +235,23 @@ export default function BalanceView({
                     fontSize: 12,
                     color: 'var(--muted-soft)',
                     display: 'flex',
-                    alignItems: 'center',
+                    flexWrap: 'nowrap',
+                    alignItems: 'flex-start',
                     gap: 5,
+                    lineHeight: 1.5,
                   }}
                 >
-                  <ArrowRight size={11} />
-                  下班动作：{' '}
-                  {group.members
-                    .filter((member) => member.enabled)
-                    .map(
-                      (member) =>
-                        `${member.label || '?'}(${member.off_action === 'stop' ? '停机' : '保持运行'})`,
-                    )
-                    .join('、')}
+                  <ArrowRight size={11} style={{ flexShrink: 0, marginTop: 3 }} />
+                  <span style={{ minWidth: 0 }}>
+                    下班动作：{' '}
+                    {group.members
+                      .filter((member) => member.enabled)
+                      .map(
+                        (member) =>
+                          `${member.label || '?'}(${member.off_action === 'stop' ? '停机' : '保持运行'})`,
+                      )
+                      .join('、')}
+                  </span>
                 </div>
               </div>
             )

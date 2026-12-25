@@ -5,6 +5,7 @@ import {
   Globe2,
   HeartPulse,
   Moon,
+  Radio,
   RefreshCw,
   Repeat,
   Scale,
@@ -43,7 +44,7 @@ export default function CommandPalette({
   onNavigate: (
     view: 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings',
     autoTab?: 'shift' | 'balance' | 'keepalive',
-    moduleTab?: 'ddns' | 'notify' | 'cost',
+    moduleTab?: 'ddns' | 'notify' | 'cost' | 'netprobe',
   ) => void
   onSelectServer: (server: Server) => void
   onReconcile: () => void
@@ -68,9 +69,10 @@ export default function CommandPalette({
       { id: 'nav-keepalive', group: '导航', label: '托管 · 单机保活', sub: `${overview.keepalives.length} 台`, icon: HeartPulse, run: () => onNavigate('automation', 'keepalive') },
       { id: 'nav-shift', group: '导航', label: '托管 · 联合换班', sub: `${overview.groups.length} 组`, icon: Repeat, run: () => onNavigate('automation', 'shift') },
       { id: 'nav-balance', group: '导航', label: '托管 · 流量均衡', sub: `${overview.balances.length} 组`, icon: Scale, run: () => onNavigate('automation', 'balance') },
-      { id: 'nav-cost', group: '导航', label: '模块 · 费用分析', sub: '月账单预测与小时成本', icon: Wallet, run: () => onNavigate('modules', undefined, 'cost') },
       { id: 'nav-dns', group: '导航', label: '模块 · DDNS', sub: `${overview.dns.records.length} 条记录`, icon: Globe2, run: () => onNavigate('modules', undefined, 'ddns') },
-      { id: 'nav-notify', group: '导航', label: '模块 · 事件报告', sub: '通知渠道与推送类别', icon: BellRing, run: () => onNavigate('modules', undefined, 'notify') },
+      { id: 'nav-notify', group: '导航', label: '模块 · 事件报告', sub: '事件列表、通知渠道与推送类别', icon: BellRing, run: () => onNavigate('modules', undefined, 'notify') },
+      { id: 'nav-cost', group: '导航', label: '模块 · 费用分析', sub: '月账单预测与费用排雷', icon: Wallet, run: () => onNavigate('modules', undefined, 'cost') },
+      { id: 'nav-netprobe', group: '导航', label: '模块 · 反向探针', sub: '国内三网反向 TCP 探活与处置', icon: Radio, run: () => onNavigate('modules', undefined, 'netprobe') },
       { id: 'nav-settings', group: '导航', label: '系统设置', sub: '常规 / 安全 / 备份 / 关于', icon: SettingsIcon, run: () => onNavigate('settings') },
       { id: 'act-sync', group: '快捷操作', label: '立即触发一轮同步', sub: 'Reconcile', icon: RefreshCw, run: onReconcile },
       {

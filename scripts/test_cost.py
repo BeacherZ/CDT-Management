@@ -1015,6 +1015,86 @@ class CostTest(unittest.TestCase):
         )
         self.assertAlmostEqual(full_member["recommended_month_hours"], expected_month_hours, places=2)
 
+    def test_fixed_seconds_ignores_cdt_partial_traffic_on_complete_day(self) -> None:
+        """历史完整日里 CDT 流量行 ServicePeriod < 86400，不应把整天误判为部分日。"""
+        yday = (TODAY - dt.timedelta(days=1)).isoformat()
+        rows = [
+            {"billing_date": yday, "billing_item": "系统盘", "billing_item_code": "SystemDiskSize", "service_seconds": 86400.0, "subscription_type": "PayAsYouGo"},
+            {"billing_date": yday, "billing_item": "弹性公网IP出方向流量费", "billing_item_code": "Eip_Out_Bytes", "service_seconds": 61200.0, "subscription_type": "PayAsYouGo"},
+            {"billing_date": TODAY.isoformat(), "billing_item": "系统盘", "billing_item_code": "SystemDiskSize", "service_seconds": 43200.0, "subscription_type": "PayAsYouGo"},
+            {"billing_date": TODAY.isoformat(), "billing_item": "弹性公网IP出方向流量费", "billing_item_code": "Eip_Out_Bytes", "service_seconds": 14400.0, "subscription_type": "PayAsYouGo"},
+        ]
+        res = cost._fixed_seconds_by_day(rows)
+        self.assertEqual(res[yday], 86400.0)
+        self.assertEqual(res[TODAY.isoformat()], 43200.0)
+
+    def test_max_daily_hours_on_last_day_of_month_respects_budget(self) -> None:
+        """月末最后一天（future_days=0）仍应按 budget / unit_sum 限制可开机时长。"""
+        self.assertAlmostEqual(cost._max_daily_hours(0.01, 0.002, 24.0, 0), 5.0, places=6)
+        self.assertAlmostEqual(cost._max_daily_hours(0.01, 0.002, 3.0, 0), 3.0, places=6)
+
+    def test_today_compute_only_does_not_double_count_compute_or_drop_disk(self) -> None:
+        """当日仅出计算项、固定项尚未入账时：已出计算小时不重复算，固定项仍按 24h 补足。"""
+        sid = _server("COMP", "international", "i-comp", ak="LTAI5tComputeOnlyToday")
+        base_rows: list[dict] = []
+        for offset in range(1, 8):
+            day = (TODAY - dt.timedelta(days=offset)).isoformat()
+            base_rows.extend(
+                [
+                    _raw(day, "i-comp", "云服务器配置", 16 * 3600, 0.016),
+                    _raw(day, "i-comp", "系统盘大小", 86400, 0.048),
+                ]
+            )
+        today_compute_only = [
+            _raw(TODAY.isoformat(), "i-comp", "云服务器配置", 6 * 3600, 0.006),
+        ]
+        repo.add_keepalive(sid, True, start_time="08:00", end_time="00:00")
+        _seed_account(repo.get_server(sid), base_rows + today_compute_only, site="international", currency="USD")
+        item = _item(cost.snapshot(), sid)
+        future_days = MONTH_DAYS - TODAY.day
+        self.assertTrue(item["today_billed"])
+        self.assertEqual(item["today_compute_hours"], 6.0)
+        self.assertEqual(item["ledger_status"], "today_partial")
+        # 今天窗口 16h 已出 6h → 剩 10h 开机；盘未出 → 剩 24h 固定
+        self.assertAlmostEqual(item["remaining_open_hours"], 10.0 + future_days * 16.0, places=2)
+        self.assertAlmostEqual(
+            item["remaining_open_hours"] + item["remaining_idle_hours"],
+            24.0 + future_days * 24.0,
+            places=2,
+        )
+
+    def test_unbilled_gap_days_included_in_projection_and_curve(self) -> None:
+        """面板离线漏拉前 2 天时，缺失的完整日应补入预测与曲线且标为 stale_gap。"""
+        if TODAY.day <= 3:
+            self.skipTest("月初前 3 天不足以构造同月 2 天断档")
+        sid = _server("GAP", "international", "i-gap", ak="LTAI5tGapDays")
+        base_rows: list[dict] = []
+        for offset in range(3, 10):
+            day = (TODAY - dt.timedelta(days=offset)).isoformat()
+            base_rows.extend(
+                [
+                    _raw(day, "i-gap", "云服务器配置", 12 * 3600, 0.012),
+                    _raw(day, "i-gap", "系统盘大小", 86400, 0.024),
+                ]
+            )
+        repo.add_keepalive(sid, True, start_time="08:00", end_time="20:00")
+        _seed_account(repo.get_server(sid), base_rows, site="international", currency="USD")
+        item = _item(cost.snapshot(), sid)
+        future_days = MONTH_DAYS - TODAY.day
+        self.assertEqual(item["unbilled_gap_days"], 2)
+        self.assertEqual(item["ledger_status"], "stale_gap")
+        # 2 天断档 + 今天 + 未来天
+        self.assertAlmostEqual(item["remaining_open_hours"], (2 + 1 + future_days) * 12.0, places=2)
+        self.assertAlmostEqual(
+            item["remaining_open_hours"] + item["remaining_idle_hours"],
+            (2 + 1 + future_days) * 24.0,
+            places=2,
+        )
+        curve = cost.item_curve(sid)
+        self.assertEqual(curve["unbilled_gap_days"], 2)
+        self.assertEqual(curve["ledger_status"], "stale_gap")
+        self.assertAlmostEqual(curve["forecast"][-1]["value"], item["projected_month"], places=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

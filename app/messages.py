@@ -561,11 +561,15 @@ def shift_failover(
     两者共用同一个状态机和同一条事件类型，只是原因和「被接管账号」的叫法不同：
     起不来的机器谈不上「超限」，还写「超限账号」会把人往流量方向带偏。
     """
-    stall = reason == "stall"
-    # 起不来的原因不可穷举（库存不足、竞价失败、被回收没及时回来都长得一样），
-    # 所以写「疑被抢占」而不是断言「被抢占」——把话留一点，别让通知替阿里云下结论。
-    cause = "当班实例疑被抢占，保活超时" if stall else "当班实例流量超限"
-    taken_label = "离线账号" if stall else "超限账号"
+    if reason == "stall":
+        cause = "当班实例疑被抢占，保活超时"
+        taken_label = "离线账号"
+    elif reason == "netprobe":
+        cause = "当班实例三网阻断"
+        taken_label = "阻断账号"
+    else:
+        cause = "当班实例流量超限"
+        taken_label = "超限账号"
     parts = [running_block("接替账号", duty, ddns_status)]
     parts += [stopped_block(taken_label, s, _status(s)) for s in over]
     parts += [stopped_block("停止账号", s, _status(s)) for s in standby]
@@ -660,11 +664,15 @@ def balance_failover(
     **正文照故障转移报告写**（`shift_failover`）：当班账号 → 超限账号（起不来时写
     离线账号）→ 其余每台「待机账号」，只有标题和概览那行不同。
     """
-    stall = reason == "stall"
-    # 起因措辞与换班的故障转移逐字对齐：同一类事故在两份报告里该说同一句话，
-    # 只有「已交给谁」不同（均衡组没有时刻表，交的是用量最少的成员）。
-    cause = "当班实例疑被抢占，多次拉起未成功" if stall else "当班实例流量超限"
-    taken_label = "离线账号" if stall else "超限账号"
+    if reason == "stall":
+        cause = "当班实例疑被抢占，多次拉起未成功"
+        taken_label = "离线账号"
+    elif reason == "netprobe":
+        cause = "当班实例三网阻断"
+        taken_label = "阻断账号"
+    else:
+        cause = "当班实例流量超限"
+        taken_label = "超限账号"
     parts = [running_block("当班账号", duty, ddns_status, _status(duty), _state_icon(duty))]
     seen = {_member_id(duty)}
     for server in over:
@@ -904,6 +912,131 @@ def over_limit(server: dict[str, Any], scope: str, mode: str | None = None) -> n
                 SEP,
             ]
         ),
+    )
+
+
+def _netprobe_targets_text(targets: list[dict[str, Any]]) -> str:
+    """把三网探测明细拼成一行：`上海电信 38ms · 上海联通 42ms · 上海移动 ✗`。"""
+    parts: list[str] = []
+    for item in targets or []:
+        name = html_lib.escape(str(item.get("label") or item.get("host") or "节点"))
+        if item.get("ok"):
+            rtt = item.get("rtt_ms")
+            parts.append(f"{name} {rtt}ms" if rtt is not None else f"{name} ✓")
+        else:
+            parts.append(f"{name} ✗")
+    return " · ".join(parts) if parts else "—"
+
+
+def netprobe_blocked(
+    server: dict[str, Any],
+    targets: list[dict[str, Any]],
+    *,
+    streak: int,
+    action_note: str,
+    group_name: str = "",
+    scope: str = SCOPE_IDLE,
+    ddns_status: str = "",
+) -> notify.Message:
+    """🚨 三网阻断报告：版式、图标行与超限停机 / 抢占恢复逐行对齐。"""
+    total = len(targets)
+    headline = f"连续 {streak} 轮全部 {total} 个国内节点 TCP 不可达（海外基准正常），{action_note}。"
+    lines = [
+        headline,
+        "如有需要，可在管理后台「模块 → 反向探针」查看详情或手动处置。",
+        "",
+        f"🖥 {_label(server)}",
+        f"┃ 📦 实例：<code>{_instance(server)}</code>",
+        f"┃ 🌐 ＩＰ：{_ip(server)}",
+    ]
+    if ddns_status:
+        lines.append(f"┃ ☁️ DDNS：{html_lib.escape(ddns_status)}")
+    lines += [
+        f"┃ 📍 地域：{_region(server)}",
+        _used_line(server),
+        f"┃ 📡 三网：{_netprobe_targets_text(targets)}",
+        f"┃ 🧭 处置：{html_lib.escape(action_note)}",
+        f"┃ {_state_icon(server)} 状态：{_status(server)}",
+        SEP,
+    ]
+    return _titled(
+        "netprobe_blocked",
+        "🚨",
+        title_of("三网阻断", group_name, scope=scope),
+        "\n".join(lines),
+    )
+
+
+def netprobe_recovered(
+    server: dict[str, Any],
+    targets: list[dict[str, Any]],
+    *,
+    group_name: str = "",
+    scope: str = SCOPE_IDLE,
+    ddns_status: str = "",
+) -> notify.Message:
+    """🟢 三网恢复报告：与抢占恢复 / 超限停机同一套图标行版式。"""
+    lines = [
+        "国内三网节点已恢复联通，连续阻断计数已自动清零。",
+        "",
+        f"🖥 {_label(server)}",
+        f"┃ 📦 实例：<code>{_instance(server)}</code>",
+        f"┃ 🌐 ＩＰ：{_ip(server)}",
+    ]
+    if ddns_status:
+        lines.append(f"┃ ☁️ DDNS：{html_lib.escape(ddns_status)}")
+    lines += [
+        f"┃ 📍 地域：{_region(server)}",
+        _used_line(server),
+        f"┃ 📡 三网：{_netprobe_targets_text(targets)}",
+        f"┃ {_state_icon(server)} 状态：{_status(server)}",
+        SEP,
+    ]
+    return _titled(
+        "netprobe_recovered",
+        "🟢",
+        title_of("三网恢复", group_name, scope=scope),
+        "\n".join(lines),
+    )
+
+
+def low_balance(
+    server: dict[str, Any],
+    *,
+    balance: float,
+    threshold: float,
+    currency: str,
+    site: str,
+    ddns_status: str = "",
+) -> notify.Message:
+    """💰 账户低余额预警报告：版式与图标行与超限停机 / 抢占恢复一致。"""
+    sign = {"CNY": "¥", "USD": "$", "HKD": "HK$", "JPY": "JP¥", "EUR": "€", "GBP": "£"}.get(
+        currency, f"{currency} "
+    )
+    site_label = "国际站" if site == "international" else "中国站"
+    bal_txt = f"{sign}{balance:.2f}"
+    thr_txt = f"{sign}{threshold:.2f}"
+    lines = [
+        f"账户可用余额 {bal_txt} 已低于设定预警水位 {thr_txt}，请及时充值以防按量实例欠费停机。",
+        "充值回升到水位以上后，下次跌破时才会再次提醒。",
+        "",
+        f"🖥 {_label(server)}",
+        f"┃ 📦 实例：<code>{_instance(server)}</code>",
+        f"┃ 🌐 ＩＰ：{_ip(server)}",
+    ]
+    if ddns_status:
+        lines.append(f"┃ ☁️ DDNS：{html_lib.escape(ddns_status)}")
+    lines += [
+        f"┃ 📍 地域：{_region(server)}",
+        f"┃ 💰 余额：{bal_txt}（水位 {thr_txt}）",
+        f"┃ {_state_icon(server)} 状态：{_status(server)}",
+        SEP,
+    ]
+    return _titled(
+        "low_balance",
+        "💰",
+        f"CDT 余额预警报告（{site_label}）",
+        "\n".join(lines),
     )
 
 

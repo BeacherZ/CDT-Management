@@ -20,7 +20,7 @@ import re
 import time
 from typing import Any
 
-from . import aliyun, messages, repo, settings
+from . import aliyun, messages, notify, owners, repo, settings
 
 log = logging.getLogger("cdt-management.billing")
 
@@ -174,6 +174,9 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
         error=error_text,
     )
     _mark_transition(server, error_text, _bill_ttl(config))
+    if balance is not None:
+        effective_site = detected_site or configured_site
+        _check_low_balance(server, balance, currency or ("USD" if effective_site == "international" else "CNY"), effective_site, config)
     return {
         "monthly_cost": cost,
         "balance": balance,
@@ -181,6 +184,105 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
         "cycle": cycle,
         "error": error_text,
     }
+
+
+def _check_low_balance(
+    server: dict[str, Any],
+    balance: float,
+    currency: str,
+    site: str,
+    config: dict[str, str],
+) -> None:
+    """预付费账户余额低于设定水位时按账号推送提醒一次；充值回升后自动复位。"""
+    import hashlib
+
+    key_name = "cost_balance_alert_intl" if site == "international" else "cost_balance_alert_cn"
+    raw_thr = str(config.get(key_name) or "").strip()
+    if not raw_thr:
+        return
+    try:
+        threshold = float(raw_thr)
+    except (TypeError, ValueError):
+        return
+    if threshold <= 0:
+        return
+
+    acct_fp = hashlib.sha256(f"{server.get('access_key_id') or ''}|{site}".encode("utf-8")).hexdigest()[:16]
+    flag_key = f"low_balance:{acct_fp}"
+
+    if balance < threshold:
+        if repo.get_flag(flag_key):
+            return
+        repo.set_flag(flag_key)
+        sign = {"CNY": "¥", "USD": "$", "HKD": "HK$", "JPY": "JP¥", "EUR": "€", "GBP": "£"}.get(
+            currency, f"{currency} "
+        )
+        label = str(server.get("label") or f"#{server.get('id')}")
+        event_id = repo.add_event(
+            "billing",
+            messages.ev("账户余额低于预警水位", messages.obj_server(label)),
+            f"已预警 / 余额 {sign}{balance:.2f} < 水位 {sign}{threshold:.2f}",
+            server_id=int(server["id"]),
+            level="warning",
+        )
+        repo.add_event_progress(
+            event_id,
+            f"账户可用余额 {sign}{balance:.2f}，低于设定预警水位 {sign}{threshold:.2f}",
+        )
+        if config.get("notify_enabled", "1") == "1" and config.get("notify_on_error", "1") == "1":
+            try:
+                ddns_text = ""
+                try:
+                    sid = int(server["id"])
+                    owner = owners.managed_map().get(sid)
+                    recs = [
+                        str(r.get("record") or "").strip()
+                        for r in repo.list_dns_records()
+                        if str(r.get("record") or "").strip()
+                        and (
+                            (r.get("target_kind") == "server" and int(r.get("target_id") or 0) == sid)
+                            or (
+                                owner
+                                and r.get("target_kind") == owner.get("kind")
+                                and int(r.get("target_id") or 0) == int(owner.get("group_id") or 0)
+                            )
+                        )
+                    ]
+                    ddns_text = "、".join(dict.fromkeys(recs))
+                except Exception:  # noqa: BLE001
+                    ddns_text = ""
+                msg = messages.low_balance(
+                    server,
+                    balance=balance,
+                    threshold=threshold,
+                    currency=currency,
+                    site=site,
+                    ddns_status=ddns_text,
+                )
+                results = notify.send_all(config, msg)
+                notify.note_notify(event_id, results)
+            except Exception:  # noqa: BLE001
+                log.exception("低余额预警通知发送失败")
+        repo.finish_event(event_id, "done")
+    else:
+        if repo.get_flag(flag_key):
+            repo.clear_flag(flag_key)
+            sign = {"CNY": "¥", "USD": "$", "HKD": "HK$", "JPY": "JP¥", "EUR": "€", "GBP": "£"}.get(
+                currency, f"{currency} "
+            )
+            label = str(server.get("label") or f"#{server.get('id')}")
+            ev_id = repo.add_event(
+                "billing",
+                messages.ev("账户余额已回升", messages.obj_server(label)),
+                f"已恢复 / 余额 {sign}{balance:.2f} ≥ 水位 {sign}{threshold:.2f}",
+                server_id=int(server["id"]),
+                level="info",
+            )
+            repo.add_event_progress(
+                ev_id,
+                f"账户可用余额回升至 {sign}{balance:.2f}，已高于预警水位 {sign}{threshold:.2f}",
+            )
+            repo.finish_event(ev_id, "done")
 
 
 def close_orphan_billing_errors(monitored: set[int]) -> None:

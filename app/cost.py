@@ -50,6 +50,7 @@ import logging
 import math
 import threading
 import time
+import urllib.request
 from collections import defaultdict
 from typing import Any
 
@@ -65,6 +66,17 @@ DEFAULT_REFRESH_TTL = 10 * 60
 DEFAULT_REFRESH_TIME = "06:00"
 TARGETS_KEY = "cost_targets"
 INSTANCE_TARGETS_KEY = "cost_instance_targets"
+FX_RATE_KEY = "cost_usd_cny_rate"
+FX_UPDATED_KEY = "cost_usd_cny_updated_at"
+FX_SOURCE_KEY = "cost_usd_cny_source"
+DEFAULT_USD_CNY = 6.68
+_FX_PROVIDERS: tuple[tuple[str, str], ...] = (
+    ("open.er-api.com", "https://open.er-api.com/v6/latest/USD"),
+    ("frankfurter.app", "https://api.frankfurter.app/latest?from=USD&to=CNY"),
+    ("currency-api", "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json"),
+)
+_fx_boot_lock = threading.Lock()
+_fx_last_attempt = 0.0
 # 计算项在 BSS 日明细里的 BillingItem 名称：
 # 国内站是「云服务器配置」，国际站是英文「Cloud server configuration」。
 # 名称语言跟账号的账单语言设置走，中英文都可能出现；而 BillingItemCode 固定是
@@ -259,22 +271,26 @@ def _price_days(config: dict[str, str]) -> int:
 
 
 def global_params(config: dict[str, str] | None = None) -> dict[str, Any]:
-    """费用分析全局参数：国际站 / 国内站目标上限、每日重新分析时刻、单价参考天数。
+    """费用分析全局参数：目标上限、低余额预警水位、每日重新分析时刻、单价参考天数。
 
-    目标上限留空 = 不限制（返回 None）；两站默认均为空，不设目标。
+    目标上限与低余额预警水位留空 = 不限制 / 不提醒（返回 None）。
     """
     config = config if config is not None else repo.get_settings()
     return {
         "target_intl": _parse_positive(config.get("cost_target_intl")),
         "target_cn": _parse_positive(config.get("cost_target_cn")),
+        "balance_alert_intl": _parse_positive(config.get("cost_balance_alert_intl")),
+        "balance_alert_cn": _parse_positive(config.get("cost_balance_alert_cn")),
         "refresh_time": _refresh_time(config),
         "price_days": _price_days(config),
     }
 
 
 def save_params(payload: dict[str, Any]) -> dict[str, Any]:
-    """保存费用分析全局参数（费用分析页「全局参数设置」）。"""
+    """保存费用分析全局参数（含模块总开关 billing_enabled、目标上限、低余额水位等）。"""
     updates: dict[str, str] = {}
+    if "billing_enabled" in payload and payload.get("billing_enabled") is not None:
+        updates["billing_enabled"] = "1" if bool(payload.get("billing_enabled")) else "0"
     if "target_intl" in payload:
         raw = payload.get("target_intl")
         text = "" if raw is None else str(raw).strip()
@@ -296,6 +312,26 @@ def save_params(payload: dict[str, Any]) -> dict[str, Any]:
             updates["cost_target_cn"] = str(number)
         else:
             updates["cost_target_cn"] = ""
+    if "balance_alert_intl" in payload:
+        raw = payload.get("balance_alert_intl")
+        text = "" if raw is None else str(raw).strip()
+        if text:
+            number = _parse_positive(text)
+            if number is None:
+                raise ValueError("国际站低余额预警水位必须是大于 0 的数字")
+            updates["cost_balance_alert_intl"] = str(number)
+        else:
+            updates["cost_balance_alert_intl"] = ""
+    if "balance_alert_cn" in payload:
+        raw = payload.get("balance_alert_cn")
+        text = "" if raw is None else str(raw).strip()
+        if text:
+            number = _parse_positive(text)
+            if number is None:
+                raise ValueError("国内站低余额预警水位必须是大于 0 的数字")
+            updates["cost_balance_alert_cn"] = str(number)
+        else:
+            updates["cost_balance_alert_cn"] = ""
     if "refresh_time" in payload:
         text = str(payload.get("refresh_time") or "").strip()
         if not repo.is_hhmm(text):
@@ -423,12 +459,16 @@ def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         instance_id = str(item.get("InstanceID") or item.get("InstanceId") or "").strip()
         billing_item = str(item.get("BillingItem") or item.get("BillingItemName") or "").strip()
         billing_item_code = str(item.get("BillingItemCode") or item.get("billing_item_code") or "").strip()
+        product_code = str(item.get("ProductCode") or item.get("product_code") or "").strip().lower()
+        product_name = str(item.get("ProductName") or item.get("product_name") or "").strip()
         slot = merged.setdefault(
             (instance_id, billing_item, item_name),
             {
                 "instance_id": instance_id,
                 "billing_item": billing_item,
                 "billing_item_code": billing_item_code,
+                "product_code": product_code,
+                "product_name": product_name,
                 "item_name": item_name,
                 "service_seconds": 0.0,
                 "usage": 0.0,
@@ -439,6 +479,8 @@ def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "subscription_type": "",
             },
         )
+        slot["product_code"] = slot["product_code"] or product_code
+        slot["product_name"] = slot["product_name"] or product_name
         slot["service_seconds"] += _f(item.get("ServicePeriod"))
         slot["usage"] += _f(item.get("Usage"))
         slot["usage_unit"] = slot["usage_unit"] or str(item.get("UsageUnit") or "")
@@ -460,15 +502,17 @@ def _store_day(key: str, day: str, rows: list[dict[str, Any]], now: int) -> None
         for row in rows:
             conn.execute(
                 "INSERT INTO bill_daily(account_key, billing_date, instance_id, billing_item, "
-                "billing_item_code, item_name, service_seconds, usage, usage_unit, pretax_amount, "
+                "billing_item_code, product_code, product_name, item_name, service_seconds, usage, usage_unit, pretax_amount, "
                 "pretax_gross_amount, currency, subscription_type, fetched_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     day,
                     row["instance_id"],
                     row["billing_item"],
                     row.get("billing_item_code") or "",
+                    row.get("product_code") or "",
+                    row.get("product_name") or "",
                     row["item_name"],
                     row["service_seconds"],
                     row["usage"],
@@ -637,11 +681,18 @@ def refresh_account(
     return {"account": key, "fetched": fetched, "error": error} if error else {"account": key, "fetched": fetched}
 
 
-def refresh_due(now_ts: float | None = None) -> int:
-    """调度线程调用：每天到「全局参数设置」里的时刻自动拉一次全套账单重新分析。
+_auto_fail_ts = 0.0
+_AUTO_RETRY_COOLDOWN = 1800  # 定时分析全部失败后 30 分钟再重试，避免每分钟连打接口
 
-    每天只跑一次（内部用 cost_last_auto_day 记本地日期）；关闭费用查询时直接跳过。
+
+def refresh_due(now_ts: float | None = None) -> int:
+    """调度线程调用：每天到「全局参数设置」里的时刻自动在后台线程拉一次全套账单。
+
+    - 后台线程异步执行，不阻塞 60 秒主对账循环；
+    - 与手动「重新分析」共用运行互斥，避免并发写库冲突；
+    - 全部账号失败时不写 cost_last_auto_day，冷却 30 分钟后重试。
     """
+    global _auto_fail_ts
     config = repo.get_settings()
     if not billing.enabled(config):
         return 0
@@ -654,9 +705,40 @@ def refresh_due(now_ts: float | None = None) -> int:
     today = local.date().isoformat()
     if (repo.get_setting("cost_last_auto_day", "") or "") == today:
         return 0
-    result = refresh_all(force=True, now_ts=now, source="auto")
-    repo.set_settings({"cost_last_auto_day": today})
-    return int(result.get("accounts") or 0)
+    if _auto_fail_ts and now - _auto_fail_ts < _AUTO_RETRY_COOLDOWN:
+        return 0
+    with _refresh_lock:
+        if _refresh_state.get("pending"):
+            return 0
+        _refresh_state.update(
+            {"pending": True, "steps": [], "done": False, "error": False, "detail": ""}
+        )
+
+    def _run_auto() -> None:
+        global _auto_fail_ts
+        try:
+            result = refresh_all(force=True, now_ts=now, source="auto")
+            total = int(result.get("accounts") or 0)
+            failed = int(result.get("failed_accounts") or 0)
+            errs = result.get("errors") or []
+            if total == 0 or failed < total:
+                repo.set_settings({"cost_last_auto_day": today})
+                _auto_fail_ts = 0.0
+            else:
+                _auto_fail_ts = time.time()
+                log.warning(
+                    "费用分析定时刷新全部账号失败，将在 30 分钟后重试：%s",
+                    errs[0] if errs else "未知错误",
+                )
+        except Exception:  # noqa: BLE001
+            _auto_fail_ts = time.time()
+            log.exception("费用分析定时后台任务异常")
+        finally:
+            with _refresh_lock:
+                _refresh_state["pending"] = False
+
+    threading.Thread(target=_run_auto, name="cost-refresh-auto", daemon=True).start()
+    return 1
 
 
 _refresh_lock = threading.Lock()
@@ -730,6 +812,81 @@ def refresh_status() -> dict[str, Any]:
     return {"pending": pending, "event": event}
 
 
+def _parse_fx_payload(source: str, payload: dict[str, Any]) -> float | None:
+    rate: Any = None
+    if source in ("open.er-api.com", "frankfurter.app"):
+        rates = payload.get("rates")
+        if isinstance(rates, dict):
+            rate = rates.get("CNY")
+    elif source == "currency-api":
+        usd = payload.get("usd")
+        if isinstance(usd, dict):
+            rate = usd.get("cny")
+    val = _f(rate)
+    if 4.0 <= val <= 12.0:
+        return round(val, 4)
+    return None
+
+
+def refresh_fx_rate(timeout: float = 5.0) -> dict[str, Any]:
+    """从公开免密钥汇率接口同步实时 USD→CNY 汇率并缓存到 SQLite。"""
+    global _fx_last_attempt
+    if settings.DRY_RUN:
+        cached = get_fx_rate(repo.get_settings(), lazy_fetch=False)
+        return {**cached, "ok": False}
+    _fx_last_attempt = time.time()
+    for source, url in _FX_PROVIDERS:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "CDT-Management/1.8"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                rate = _parse_fx_payload(source, data)
+                if rate is not None:
+                    now_i = int(time.time())
+                    repo.set_settings(
+                        {
+                            FX_RATE_KEY: f"{rate:.4f}",
+                            FX_UPDATED_KEY: str(now_i),
+                            FX_SOURCE_KEY: source,
+                        }
+                    )
+                    log.info("已同步实时美元汇率: 1 USD = %.4f CNY (%s)", rate, source)
+                    return {"usd_cny": rate, "updated_at": now_i, "source": source, "ok": True}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("汇率接口 %s 请求失败: %s", source, exc)
+    cached = get_fx_rate(repo.get_settings(), lazy_fetch=False)
+    return {**cached, "ok": False}
+
+
+def get_fx_rate(config: dict[str, Any] | None = None, *, lazy_fetch: bool = True) -> dict[str, Any]:
+    """读取已缓存的 USD→CNY 汇率；首次使用或超 24h 时异步拉取一次，不阻塞请求。"""
+    global _fx_last_attempt
+    cfg = config if config is not None else repo.get_settings()
+    rate = _f(cfg.get(FX_RATE_KEY))
+    updated_at = int(_f(cfg.get(FX_UPDATED_KEY)))
+    source = str(cfg.get(FX_SOURCE_KEY) or "")
+    valid = 4.0 <= rate <= 12.0
+    now = time.time()
+    if lazy_fetch and not settings.DRY_RUN and (not valid or updated_at <= 0 or now - updated_at > 86400):
+        with _fx_boot_lock:
+            if now - _fx_last_attempt >= 600:
+                _fx_last_attempt = now
+                threading.Thread(
+                    target=refresh_fx_rate,
+                    name="cost-fx-refresh",
+                    daemon=True,
+                ).start()
+    return {
+        "usd_cny": round(rate, 4) if valid else DEFAULT_USD_CNY,
+        "updated_at": updated_at if valid else 0,
+        "source": source if valid else "fallback",
+    }
+
+
 def refresh_all(
     *,
     force: bool = True,
@@ -774,7 +931,12 @@ def refresh_all(
             except Exception as exc:  # noqa: BLE001
                 log.exception("费用分析重新分析失败 account=%s", key)
                 errors.append(str(exc))
-        result = {"accounts": len(accounts), "fetched_days": fetched_days, "errors": errors[:3]}
+        result = {
+            "accounts": len(accounts),
+            "failed_accounts": len(errors),
+            "fetched_days": fetched_days,
+            "errors": errors[:3],
+        }
         if accounts:
             if errors:
                 _step(
@@ -786,13 +948,23 @@ def refresh_all(
                     f"拉取成功：{len(accounts)} 个账号 · "
                     f"近 {WINDOW_DAYS} 天账单，截取最近 {price_days} 天分析"
                 )
+        fx_res = refresh_fx_rate()
+        if fx_res.get("ok"):
+            _step(
+                f"已同步实时汇率：1 USD = ¥{fx_res['usd_cny']:.2f}（{fx_res['source']}）"
+            )
         _step("分析中…")
         try:
             snapshot()
         except Exception:  # noqa: BLE001
             log.exception("费用画像分析失败")
             errors.append("画像分析失败")
-            result = {"accounts": len(accounts), "fetched_days": fetched_days, "errors": errors[:3]}
+            result = {
+            "accounts": len(accounts),
+            "failed_accounts": len(errors),
+            "fetched_days": fetched_days,
+            "errors": errors[:3],
+        }
         _step("分析完毕")
         if errors:
             _step(f"失败 {len(errors)} 个账号：{errors[0]}")
@@ -882,6 +1054,9 @@ def _empty_profile() -> dict[str, Any]:
         "remaining_idle_hours": None,
         "ledger_cutoff_hours": None,
         "today_billed": False,
+        "today_compute_hours": 0.0,
+        "unbilled_gap_days": 0,
+        "ledger_status": "no_data",
         "remaining_days": 0,
         "hosting_mode": "none",
         "hosting_window_hours": 24.0,
@@ -1205,20 +1380,56 @@ def _hosting_plan(
 
 
 def _fixed_seconds_by_day(rows: list[dict[str, Any]]) -> dict[str, float]:
-    """每个账单日非计算项已计费秒数（近似账本截至时刻）。部分日有满 24h 项和按小时累计项时取未满 24h 的最大值。"""
-    vals: dict[str, list[float]] = defaultdict(list)
+    """每个账单日非计算项已计费秒数（近似账本截至时刻）。
+
+    取按量（PayAsYouGo）非计算项的最大 ServicePeriod：
+    - 完整历史日：系统盘/快照等持续计费项恒为 86400，不会被 CDT 流量行（仅记录有流量时段，
+      例如 46800s/61200s）误判成部分日；
+    - 当天部分日：系统盘/镜像按小时累计到账本截至时刻（如 43200s/46800s），最大值即截至时刻；
+    - 优先按量行，避免包年包月（Subscription）整天标 86400 盖掉当天部分日。
+    """
+    payg: dict[str, list[float]] = defaultdict(list)
+    other: dict[str, list[float]] = defaultdict(list)
     for row in rows:
         if is_compute(row):
             continue
         seconds = _f(row.get("service_seconds"))
-        if seconds > 0:
-            day = str(row.get("billing_date") or "")
-            if day:
-                vals[day].append(seconds)
+        if seconds <= 0:
+            continue
+        day = str(row.get("billing_date") or "")
+        if not day:
+            continue
+        sub = str(row.get("subscription_type") or "").strip().lower()
+        if sub in ("", "payasyougo"):
+            payg[day].append(seconds)
+        else:
+            other[day].append(seconds)
     out: dict[str, float] = {}
-    for day, values in vals.items():
-        partial = [value for value in values if value < 86340.0]
-        out[day] = max(partial) if partial else max(values)
+    for day in set(payg) | set(other):
+        values = payg.get(day) or other.get(day)
+        if values:
+            out[day] = max(values)
+    return out
+
+
+def _unbilled_gap_day_nums(last_observed_s: str, today: dt.date) -> list[int]:
+    """返回本月 1 号到昨天之间、晚于最近账单日且整天缺失的日期号列表。
+
+    只补 last_observed 之后到今天之前的断档天（例如面板离线或拉账失败导致缺 1-2 天，
+    或跨月后尚未拉取本月前几天）；不会错误回填新购实例创建前的日子。
+    """
+    if not last_observed_s or last_observed_s >= today.isoformat():
+        return []
+    try:
+        last_d = dt.date.fromisoformat(last_observed_s)
+    except ValueError:
+        return []
+    month_start = dt.date(today.year, today.month, 1)
+    cur = max(month_start, last_d + dt.timedelta(days=1))
+    out: list[int] = []
+    while cur < today:
+        out.append(cur.day)
+        cur += dt.timedelta(days=1)
     return out
 
 
@@ -1381,7 +1592,7 @@ def _profile(
     compute_mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows if is_compute(row))
     fixed_mtd = mtd - compute_mtd
 
-    # ---- 剩余小时（从账本截至时刻起算，天然兼容任意刷新时刻/跨 0 点未刷新） ----
+    # ---- 剩余小时（从账本截至时刻起算，天然兼容任意刷新时刻/跨 0 点未刷新/漏拉断档天） ----
     segments_by_day = hosting.get("segments_by_day") or {}
     if not segments_by_day:
         wh = max(0.0, min(24.0, float(hosting.get("window_hours") or 24.0)))
@@ -1394,6 +1605,22 @@ def _profile(
     def _remaining_in_segments(segs: list[tuple[float, float]], cutoff: float) -> float:
         return sum(max(0.0, float(b) - max(float(a), cutoff)) for a, b in segs)
 
+    # 当天费用边界：优先由固定项 ServicePeriod 反推账本截至时刻；
+    # 若今天仅有计算项已出账而磁盘等固定项尚未入账，仍标记 today_billed=True，
+    # 且扣减已出计算小时防止重复计费，同时固定项仍按整天 24h 补足。
+    today_rows_info = daily.get(today_s) or {}
+    today_sp = float(today_rows_info.get("fixed_seconds") or 0.0)
+    today_compute_h = max(0.0, min(24.0, float(today_rows_info.get("hours") or 0.0)))
+    if today_s in daily and today_sp > 0:
+        today_billed = True
+        ledger_cutoff = max(0.0, min(24.0, today_sp / 3600.0))
+    elif today_s in daily and today_compute_h > 0:
+        today_billed = True
+        ledger_cutoff = 0.0
+    else:
+        today_billed = False
+        ledger_cutoff = 0.0
+
     remaining_open = 0.0
     remaining_fixed = 0.0
     for day_key in sorted(daily):
@@ -1402,12 +1629,31 @@ def _profile(
         if day_key < today_s and _is_complete_day(day_key):
             continue
         info = daily[day_key]
-        if day_key < today_s and has_fixed_history and float(info.get("fixed_seconds") or 0.0) <= 0:
-            cutoff = 0.0
+        day_segs = _segs_for(int(day_key[8:10]))
+        sp = float(info.get("fixed_seconds") or 0.0)
+        billed_compute_h = max(0.0, min(24.0, float(info.get("hours") or 0.0)))
+        if sp > 0:
+            cutoff = max(0.0, min(24.0, sp / 3600.0))
+            day_rem_fixed = max(0.0, 24.0 - cutoff)
+            day_rem_open = min(
+                _remaining_in_segments(day_segs, cutoff),
+                max(0.0, 24.0 - billed_compute_h),
+                day_rem_fixed,
+            )
         else:
-            cutoff = max(0.0, min(24.0, _elapsed_hours(day_key)))
-        remaining_open += _remaining_in_segments(_segs_for(int(day_key[8:10])), cutoff)
-        remaining_fixed += max(0.0, 24.0 - cutoff)
+            # 固定项尚未入账（如当天仅出计算项，或某部分日缺固定项行）：
+            # 固定项按整天 24h 补足，计算项扣除已入账小时防重复
+            day_rem_fixed = 24.0
+            day_rem_open = max(0.0, _seg_hours(day_segs) - billed_compute_h)
+        remaining_open += day_rem_open
+        remaining_fixed += day_rem_fixed
+
+    last_day_s = max(daily) if daily else ""
+    gap_day_nums = _unbilled_gap_day_nums(last_day_s, today)
+    for day_num in gap_day_nums:
+        remaining_open += _seg_hours(_segs_for(day_num))
+        remaining_fixed += 24.0
+
     if today_s not in daily:
         remaining_open += _seg_hours(_segs_for(today.day))
         remaining_fixed += 24.0
@@ -1418,15 +1664,12 @@ def _profile(
     remaining_total_hours = remaining_fixed
     display_open = min(remaining_open, remaining_total_hours)
     display_idle = max(0.0, remaining_total_hours - display_open)
-    # 当天费用边界：今日账单已出到几点（由固定项 ServicePeriod 反推）；今日尚无账本则按当前时刻
-    today_billed = False
-    today_rows_info = daily.get(today_s) or {}
-    today_sp = float(today_rows_info.get("fixed_seconds") or 0.0)
-    if today_s in daily and today_sp > 0:
-        today_billed = True
-        ledger_cutoff = max(0.0, min(24.0, today_sp / 3600.0))
+    if gap_day_nums:
+        ledger_status = "stale_gap"
+    elif today_billed:
+        ledger_status = "today_complete" if ledger_cutoff >= 23.95 else "today_partial"
     else:
-        ledger_cutoff = max(0.0, min(24.0, float(now_hours if now_hours is not None else 24.0)))
+        ledger_status = "today_unbilled"
     # 预测与费用页两列单价一一对应：
     # 已出 + 剩余「开机」小时 × 正常开机单价(open_hourly) + 剩余「停机」小时 × 停机单价(idle_hourly)。
     # open_hourly 已含固定项摊销、idle_hourly 为停机小时费，因此两种停机模式同一公式。
@@ -1452,12 +1695,15 @@ def _profile(
         "price_fallback": fallback,
         "open_days_used": len(open_days),
         "idle_days_used": len(stop_segment_days),
-        "last_day": max(daily) if daily else "",
+        "last_day": last_day_s,
         "source": "measured",
         "remaining_open_hours": round(display_open, 2),
         "remaining_idle_hours": round(display_idle, 2),
         "ledger_cutoff_hours": round(ledger_cutoff, 4),
         "today_billed": today_billed,
+        "today_compute_hours": round(today_compute_h, 2),
+        "unbilled_gap_days": len(gap_day_nums),
+        "ledger_status": ledger_status,
         "remaining_days": remaining_days,
         "hosting_mode": str(hosting.get("mode") or "none"),
         "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
@@ -1489,14 +1735,28 @@ def _account_summary(
     items = _unique_member_items(member_items)
     daily_total: dict[str, float] = defaultdict(float)
     daily_orphan: dict[str, float] = defaultdict(float)
-    # 有计算项（云服务器）的 instance_id：据此把 EIP/带宽包/快照等「非云服务器资源」识别为组外残留，
-    # 换 IP 后残留的已释放 EIP 保有费这类历史账单不再计入「已出」和预测；未监控的云服务器实例照常计入。
+    daily_unmonitored_ecs: dict[str, float] = defaultdict(float)
+    monitored_ids = {str(s.get("instance_id") or "") for s in servers if s.get("instance_id")}
     compute_inst_ids = {str(r.get("instance_id") or "") for r in rows if is_compute(r)}
+    # 已知云服务器集合：有计算项的 ECS ∪ 面板已纳管的实例（长期节省停机的纳管实例不会误算为孤儿）
+    ecs_ids = compute_inst_ids | monitored_ids
     # 单独设了实例目标上限的实例：它的费用由实例目标单独管，不计入跟随全局目标的账号预算池
     targeted_ids = {
         str(item.get("instance_id") or "")
         for item in items
         if item.get("target_source") == "instance" and item.get("instance_id")
+    }
+    # 找出最近一个账单日仍有扣费的非 ECS 孤儿资源，只把「仍在持续扣费」的孤儿推算到月底，
+    # 避免月初已释放的旧 EIP 保有费继续拉高未来预测
+    all_bill_days = sorted({str(r.get("billing_date") or "") for r in rows if r.get("billing_date")})
+    latest_bill_day = all_bill_days[-1] if all_bill_days else ""
+    active_orphan_ids = {
+        str(r.get("instance_id") or "")
+        for r in rows
+        if str(r.get("billing_date") or "") == latest_bill_day
+        and str(r.get("instance_id") or "")
+        and str(r.get("instance_id") or "") not in ecs_ids
+        and _f(r.get("pretax_amount")) > 1e-9
     }
     mtd = 0.0
     pool_mtd = 0.0
@@ -1504,15 +1764,16 @@ def _account_summary(
         day = str(row["billing_date"])
         pay = _f(row.get("pretax_amount"))
         inst = str(row.get("instance_id") or "")
-        if inst and inst not in compute_inst_ids:
-            # 非云服务器资源（换 IP 残留的已释放 EIP、带宽包、快照等）只记 orphan 不进入已出
-            daily_orphan[day] += pay
-            continue
         daily_total[day] += pay
         if day.startswith(cycle):
             mtd += pay
             if inst not in targeted_ids:
                 pool_mtd += pay
+        if inst and inst not in ecs_ids:
+            if inst in active_orphan_ids:
+                daily_orphan[day] += pay
+        elif inst and inst not in monitored_ids:
+            daily_unmonitored_ecs[day] += pay
     observed = len(daily_total)
     remaining_days = max(0, month_days - today.day + 1)
     member_remaining = 0.0
@@ -1536,18 +1797,25 @@ def _account_summary(
     ]
     rate_source = complete_days if complete_days else all_days
     recent_days = rate_source[-max(1, price_days):]
-    orphan_avg = sum(daily_orphan[d] for d in recent_days) / len(recent_days) if recent_days else 0.0
+    extra_daily_avg = (
+        sum(daily_orphan[d] + daily_unmonitored_ecs[d] for d in recent_days) / len(recent_days)
+        if recent_days
+        else 0.0
+    )
     future_days = max(0, month_days - today.day)
+    acct_gap_days = len(_unbilled_gap_day_nums(latest_bill_day, today))
+    acct_today_billed = False
     if today_s in daily_total:
         sp = float(fixed_seconds.get(today_s) or 0.0)
-        cutoff = sp / 3600.0 if sp > 0 else float(now_hours if now_hours is not None else 24.0)
+        acct_today_billed = sp > 0
+        cutoff = sp / 3600.0 if sp > 0 else 0.0
         cutoff = max(0.0, min(24.0, cutoff))
         today_units = (24.0 - cutoff) / 24.0
     else:
         today_units = 1.0
-    remaining_day_units = future_days + today_units
-    projected = mtd + member_remaining + orphan_avg * remaining_day_units if observed else None
-    pool_projected = pool_mtd + pool_member_remaining + orphan_avg * remaining_day_units if observed else None
+    remaining_day_units = future_days + today_units + acct_gap_days
+    projected = mtd + member_remaining + extra_daily_avg * remaining_day_units if observed else None
+    pool_projected = pool_mtd + pool_member_remaining + extra_daily_avg * remaining_day_units if observed else None
     target_line = target_line_for(key, site, currency, targets)
     info = state or {}
     unique_instances = {
@@ -1575,6 +1843,8 @@ def _account_summary(
         "global_pool_projected": round(pool_projected, 6) if pool_projected is not None else None,
         "days_observed": observed,
         "last_day": max(daily_total) if observed else "",
+        "today_billed": acct_today_billed,
+        "unbilled_gap_days": acct_gap_days,
         "updated_at": int(info.get("fetched_at") or 0),
         "error": str(info.get("error") or ""),
         "error_at": int(info.get("error_at") or 0),
@@ -1691,23 +1961,49 @@ def item_curve(server_id: int) -> dict[str, Any]:
     open_rate = profile.get("open_hourly")
     idle_rate = float(profile.get("idle_hourly") or 0.0)
     raw_cutoff = profile.get("ledger_cutoff_hours")
-    cutoff = max(0.0, min(24.0, float(raw_cutoff if raw_cutoff is not None else now_hours)))
+    cutoff = max(0.0, min(24.0, float(raw_cutoff if raw_cutoff is not None else 0.0)))
 
-    def _inc(segs: list[tuple[float, float]], start_h: float) -> float:
-        open_h = sum(max(0.0, float(b) - max(float(a), start_h)) for a, b in segs)
-        fixed_h = max(0.0, 24.0 - start_h)
+    def _inc(segs: list[tuple[float, float]], start_h: float, *, billed_compute_h: float = 0.0, compute_only: bool = False) -> float:
+        if compute_only:
+            fixed_h = 24.0
+            open_h = max(0.0, _seg_hours(segs) - billed_compute_h)
+        else:
+            fixed_h = max(0.0, 24.0 - start_h)
+            open_h = min(
+                sum(max(0.0, float(b) - max(float(a), start_h)) for a, b in segs),
+                max(0.0, 24.0 - billed_compute_h),
+                fixed_h,
+            )
         idle_h = max(0.0, fixed_h - open_h)
         if open_rate is not None:
             return open_h * float(open_rate) + idle_h * idle_rate
         return fixed_h * idle_rate
 
+    today_compute_h = float(profile.get("today_compute_hours") or 0.0)
+    today_compute_only = bool(profile.get("today_billed")) and cutoff <= 1e-6 and today_compute_h > 0
+    today_inc = _inc(
+        segs_by_day.get(today.day) or [],
+        cutoff,
+        billed_compute_h=today_compute_h,
+        compute_only=today_compute_only,
+    )
+    future_inc = sum(
+        _inc(segs_by_day.get(day) or [], 0.0) for day in range(today.day + 1, month_days + 1)
+    )
+    # 昨日未出全或历史断档天的待补账差额：在今日起平滑计入预测起点，避免月末最后一天突刺
+    prior_unbilled_cost = max(0.0, projected - mtd - today_inc - future_inc)
+
     forecast: list[dict[str, Any]] = [{"day": today.day, "date": today_s, "value": round(mtd, 6)}]
-    cum = mtd + _inc(segs_by_day.get(today.day) or [], cutoff)
-    for day in range(today.day + 1, month_days + 1):
-        cum += _inc(segs_by_day.get(day) or [], 0.0)
-        forecast.append({"day": day, "date": f"{cycle}-{day:02d}", "value": round(cum, 6)})
-    if len(forecast) > 1:
-        forecast[-1]["value"] = round(projected, 6)
+    if today.day >= month_days:
+        if projected > mtd + 1e-6:
+            forecast.append({"day": month_days, "date": today_s, "value": round(projected, 6)})
+    else:
+        cum = mtd + prior_unbilled_cost + today_inc
+        for day in range(today.day + 1, month_days + 1):
+            cum += _inc(segs_by_day.get(day) or [], 0.0)
+            forecast.append({"day": day, "date": f"{cycle}-{day:02d}", "value": round(cum, 6)})
+        if len(forecast) > 1:
+            forecast[-1]["value"] = round(projected, 6)
 
     return {
         "server_id": int(server["id"]),
@@ -1722,12 +2018,16 @@ def item_curve(server_id: int) -> dict[str, Any]:
         "projected_month": round(projected, 6),
         "ledger_cutoff_hours": cutoff,
         "today_billed": bool(profile.get("today_billed")),
+        "today_compute_hours": round(today_compute_h, 2),
+        "unbilled_gap_days": int(profile.get("unbilled_gap_days") or 0),
+        "ledger_status": str(profile.get("ledger_status") or "no_data"),
         "remaining_open_hours": profile.get("remaining_open_hours"),
         "remaining_idle_hours": profile.get("remaining_idle_hours"),
         "target_line": target_line,
         "target_source": target_source,
         "open_hourly": profile.get("open_hourly"),
         "idle_hourly": profile.get("idle_hourly"),
+        "price_days": price_days,
         "actual": actual,
         "forecast": forecast,
     }
@@ -1896,11 +2196,64 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
     # 列表顺序跟随「实例管理」里的手动排序（server 已按 sort_order 排好）
     items.sort(key=lambda it: server_pos.get(int(it["server_id"]), 1 << 30))
     last_refresh_at = max((int(acct.get("updated_at") or 0) for acct in account_items), default=0)
+
+    # 聚合当月按日累计曲线（按币种）：1..today 用真实账单累计，today+1..month_days 按预测线性递进到月末预测
+    daily_by_cur: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    for ident, bucket in buckets.items():
+        if ident not in summary_by_ident:
+            continue
+        cur = str(bucket.get("currency") or "CNY")
+        for row in bucket.get("rows") or []:
+            day_s = str(row.get("billing_date") or "")
+            if not day_s.startswith(cycle) or day_s > today.isoformat():
+                continue
+            try:
+                dnum = int(day_s[8:10])
+            except ValueError:
+                continue
+            daily_by_cur[cur][dnum] += _f(row.get("pretax_amount"))
+    cur_mtd: dict[str, float] = defaultdict(float)
+    cur_proj: dict[str, float] = defaultdict(float)
+    for acct in account_items:
+        cur = str(acct.get("currency") or "CNY")
+        if acct.get("month_to_date") is not None:
+            cur_mtd[cur] += float(acct["month_to_date"])
+        if acct.get("projected_month") is not None:
+            cur_proj[cur] += float(acct["projected_month"])
+    all_curs = sorted(set(daily_by_cur) | set(cur_mtd) | set(cur_proj))
+    cum_cur: dict[str, float] = {c: 0.0 for c in all_curs}
+    daily_curve: list[dict[str, Any]] = []
+    future_span = max(1, month_days - today.day)
+    for dnum in range(1, month_days + 1):
+        is_fc = dnum > today.day
+        vals: dict[str, float] = {}
+        for c in all_curs:
+            if not is_fc:
+                if dnum == today.day:
+                    cum_cur[c] = cur_mtd.get(c, cum_cur[c] + daily_by_cur[c].get(dnum, 0.0))
+                else:
+                    cum_cur[c] += daily_by_cur[c].get(dnum, 0.0)
+                vals[c] = round(cum_cur[c], 4)
+            else:
+                ratio = (dnum - today.day) / future_span
+                base_v = cur_mtd.get(c, cum_cur[c])
+                end_v = cur_proj.get(c, base_v)
+                vals[c] = round(base_v + (end_v - base_v) * ratio, 4)
+        daily_curve.append(
+            {
+                "day": dnum,
+                "date": f"{cycle}-{dnum:02d}",
+                "is_forecast": is_fc,
+                "by_currency": vals,
+            }
+        )
+
     return {
         "now_ts": int(now_ts or time.time()),
         "today": today.isoformat(),
         "cycle": cycle,
         "month_days": month_days,
+        "today_day": today.day,
         "target_line": None,
         "last_refresh_at": last_refresh_at,
         "billing_enabled": billing.enabled(config),
@@ -1908,6 +2261,8 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
         "targets": targets,
         "items": items,
         "accounts": account_items,
+        "daily_curve": daily_curve,
+        "fx_rate": get_fx_rate(config),
         "has_data": any(int(item.get("days_observed") or 0) > 0 for item in items),
     }
 
@@ -1932,7 +2287,7 @@ def _max_daily_hours(budget_for_open: float, unit_sum: float, rem_today: float, 
     if budget_for_open <= 0 or unit_sum <= 0:
         return 0.0
     if future_days <= 0:
-        return max(0.0, min(24.0, rem_today))
+        return max(0.0, min(24.0, rem_today, budget_for_open / unit_sum))
     x_small = budget_for_open / (unit_sum * (future_days + 1.0))
     if x_small <= rem_today:
         return max(0.0, min(24.0, x_small))
@@ -2174,17 +2529,29 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         if today_sp > 0:
             cutoff = max(0.0, min(24.0, today_sp / 3600.0))
         else:
-            cutoff = max(0.0, min(24.0, float(now_hours)))
+            cutoff = 0.0
         rem_today = max(0.0, 24.0 - cutoff)
         future_days = max(0, month_days - today.day)
-        rem_equiv_days = future_days + rem_today / 24.0
+        # 昨日部分未出账 / 历史断档天的待补账天数只计入不可改变的保底地板，不扭曲今天起每日时长
+        prior_unbilled_days = float(len(_unbilled_gap_day_nums(observed_days[-1] if observed_days else "", today)))
+        for day_s in observed_days:
+            if day_s.startswith(cycle) and day_s < today_iso and has_fixed:
+                sp_prior = float(fixed_seconds_map.get(day_s) or 0.0)
+                if 0 < sp_prior < 86340.0:
+                    prior_unbilled_days += max(0.0, 86400.0 - sp_prior) / 86400.0
+        rem_equiv_days = future_days + rem_today / 24.0 + prior_unbilled_days
         rem_total_hours = rem_today + 24.0 * future_days
+        own_inst_ids = {
+            str(s.get("instance_id") or "") for s, _p, _l in own if s.get("instance_id")
+        }
+        all_known_ecs_ids = compute_inst_ids | inst_ids
         month_mtd = sum(
             _f(row.get("pretax_amount"))
             for row in rows
             if str(row["billing_date"]).startswith(cycle)
             and str(row["billing_date"]) <= today_iso
-            and (not str(row.get("instance_id") or "") or str(row.get("instance_id") or "") in compute_inst_ids)
+            and str(row.get("instance_id") or "") not in own_inst_ids
+            and (not str(row.get("instance_id") or "") or str(row.get("instance_id") or "") in all_known_ecs_ids)
         )
 
         # 混合目标：实例目标成员的费用由它自己的目标管，账号里它们的固定项不再计入全局预算池地板

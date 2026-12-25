@@ -13,8 +13,8 @@ import type { ThemeMode } from './types'
 export type ResolvedTheme = 'light' | 'dark'
 
 const THEME_COLOR: Record<ResolvedTheme, string> = {
-  light: '#eceff3',
-  dark: '#080b0f',
+  light: '#F2F3F7',
+  dark: '#121214',
 }
 
 const MQ = '(prefers-color-scheme: dark)'
@@ -34,10 +34,22 @@ export function resolveTheme(mode: ThemeMode | undefined): ResolvedTheme {
 export function applyTheme(mode: ThemeMode | undefined): ResolvedTheme {
   const resolved = resolveTheme(mode)
   const root = document.documentElement
+  const prevDark = root.dataset.theme === 'dark'
+  const changed = prevDark !== (resolved === 'dark')
+  if (changed) {
+    // 切换深浅模式时冻结一帧过渡，避免带 transition 的卡片边框与内嵌小卡片滞后闪白
+    root.classList.add('theme-switching')
+  }
   if (resolved === 'dark') {
     root.dataset.theme = 'dark'
   } else {
     delete root.dataset.theme
+  }
+  if (changed) {
+    void root.offsetWidth
+    window.requestAnimationFrame(() => {
+      root.classList.remove('theme-switching')
+    })
   }
   document
     .querySelector('meta[name="color-scheme"]')

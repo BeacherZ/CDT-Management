@@ -88,10 +88,125 @@ export default function NodeDetailModal({
   const probeModeLabel =
     probe?.net_mode === 'shared_bw' ? '出入取大' : '出方向'
 
+  const cpuText = server.cpu_cores && server.cpu_cores > 0 ? `${server.cpu_cores} vCPU` : '—'
+  const memText =
+    server.memory_mb && server.memory_mb > 0
+      ? server.memory_mb >= 1024
+        ? `${Number((server.memory_mb / 1024).toFixed(1))} GiB`
+        : `${server.memory_mb} MiB`
+      : '—'
+  const diskText = server.disk_gb && server.disk_gb > 0 ? `${server.disk_gb} GiB` : '—'
+  const bwTypeLabel =
+    server.bandwidth_type === 'shared_bw'
+      ? '共享带宽'
+      : server.bandwidth_type === 'eip'
+        ? '弹性 IP'
+        : server.bandwidth_type === 'public_ip'
+          ? '固定公网'
+          : ''
+  const bwText =
+    server.bandwidth_mbps && server.bandwidth_mbps > 0
+      ? `${server.bandwidth_mbps} Mbps`
+      : bwTypeLabel
+        ? '已绑定'
+        : '—'
+  const bwTitle =
+    server.bandwidth_type === 'shared_bw'
+      ? `公网走共享带宽包${server.bandwidth_package_id ? `（${mask.id(server.bandwidth_package_id)}）` : ''} · 峰值 ${bwText}`
+      : server.bandwidth_type === 'eip'
+        ? `公网走独立弹性 IP（EIP）· 峰值 ${bwText}`
+        : server.bandwidth_type === 'public_ip'
+          ? `公网走 ECS 固定公网 IP · 出方向峰值 ${bwText}`
+          : '暂无公网带宽信息，点击右上角「刷新」同步'
+
+  const np = server.net_probe
+  const npStatus: { text: string; color: string; title: string } = !probeEnabled
+    ? { text: '未安装', color: 'var(--text-muted)', title: '尚未安装 vnstat 探针，无法启用反向探针' }
+    : !np?.enabled
+      ? { text: '未启用', color: 'var(--text-muted)', title: '反向探针全局总开关未开启' }
+      : !np.server_enabled
+        ? { text: '未启用', color: 'var(--text-muted)', title: '该实例未单独开启反向探针（可在模块 → 反向探针中开启）' }
+        : np.state === 'ok'
+          ? {
+              text: '正常',
+              color: 'var(--green)',
+              title:
+                np.targets.length > 0
+                  ? np.targets.map((t) => `${t.label} ${t.ok ? (t.rtt_ms !== null ? `${t.rtt_ms}ms` : '通') : '超时'}`).join(' · ')
+                  : '国内三网探活正常',
+            }
+          : np.state === 'degraded'
+            ? {
+                text: '部分异常',
+                color: 'var(--amber)',
+                title:
+                  np.targets.length > 0
+                    ? np.targets.map((t) => `${t.label} ${t.ok ? (t.rtt_ms !== null ? `${t.rtt_ms}ms` : '通') : '超时'}`).join(' · ')
+                    : '部分国内运营商探测超时',
+              }
+            : np.state === 'blocked'
+              ? { text: '三网阻断', color: 'var(--red)', title: '国内三网连续多轮不可达' }
+              : np.state === 'suspected'
+                ? {
+                    text: `复核中 ${np.fail_streak}/${np.confirm_rounds}`,
+                    color: 'var(--amber)',
+                    title: '三网全部超时，正在逐级复核防误判',
+                  }
+                : np.state === 'local_down'
+                  ? { text: '本机外网异常', color: 'var(--amber)', title: '海外基准节点同时不通，判定为本机网络异常' }
+                  : np.state === 'stale'
+                    ? { text: '上报超时', color: 'var(--amber)', title: '超过 5 分钟未收到反向探针心跳' }
+                    : np.state === 'idle'
+                      ? { text: '未运行', color: 'var(--text-muted)', title: '实例未运行，暂停反向探测' }
+                      : np.state === 'upgrade_needed' || np.upgrade_needed
+                        ? { text: '待重装探针', color: 'var(--amber)', title: '当前为旧版 vnstat 探针，请在「编辑配置 → 流量探针」重跑安装命令即可无损升级' }
+                        : { text: '等待上报', color: 'var(--accent)', title: '已开启反向探针，等待下一次心跳上报' }
+
+  const costWaived = Boolean(
+    server.billing.waiver_threshold != null &&
+      server.billing.projected_payable === 0 &&
+      (server.billing.projected_cost ?? 0) > 0,
+  )
+
+  const usedGb = server.traffic_used ?? server.traffic_api_gb ?? null
+  const thresholdRemain = usedGb !== null ? server.threshold_gb - usedGb : null
+  const nowDate = new Date()
+  const curDay = Math.max(1, nowDate.getDate())
+  const totalMonthDays = Math.max(
+    curDay,
+    new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0).getDate(),
+  )
+  const projectedTrafficGb =
+    usedGb !== null ? (usedGb / curDay) * totalMonthDays : null
+  const remainTone =
+    thresholdRemain === null
+      ? undefined
+      : thresholdRemain <= 0
+        ? 'var(--red)'
+        : thresholdRemain < 20
+          ? 'var(--amber)'
+          : 'var(--green)'
+
   return (
     <Modal
       wide
       title={server.label}
+      titleExtra={
+        <div className="nd-head-meta">
+          {server.instance_id && (
+            <code className="nd-head-id" title={mask.id(server.instance_id)}>
+              {mask.id(server.instance_id)}
+            </code>
+          )}
+          <span className={`site-tag${server.site === 'international' ? ' intl' : ''}`}>
+            {server.site === 'international' ? '国际站' : '中国站'}
+          </span>
+          <span className="nd-head-region" title={server.region_id}>
+            <MapPin size={11} />
+            {regionLabel(server.region_id)}
+          </span>
+        </div>
+      }
       icon={<ServerIcon size={16} style={{ color: 'var(--accent)' }} />}
       onClose={onClose}
       footer={
@@ -145,19 +260,22 @@ export default function NodeDetailModal({
         </div>
       </div>
 
-      <div className="nd-meta-strip">
+      <div className="nd-meta-strip is-specs">
         <div className="nd-meta-cell">
-          <span className="nd-kv-label">实例 ID</span>
-          <span className="nd-kv-val mono" title={mask.id(server.instance_id)}>
-            {server.instance_id ? mask.id(server.instance_id) : '—'}
-          </span>
+          <span className="nd-kv-label">CPU</span>
+          <span className="nd-kv-val mono">{cpuText}</span>
         </div>
         <div className="nd-meta-cell">
-          <span className="nd-kv-label">地域 / 站点</span>
-          <span className="nd-kv-val" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <MapPin size={11} style={{ color: 'var(--muted)', flexShrink: 0 }} />
-            {regionLabel(server.region_id)} · {server.site === 'international' ? '国际' : '中国'}
-          </span>
+          <span className="nd-kv-label">内存</span>
+          <span className="nd-kv-val mono">{memText}</span>
+        </div>
+        <div className="nd-meta-cell">
+          <span className="nd-kv-label">硬盘</span>
+          <span className="nd-kv-val mono">{diskText}</span>
+        </div>
+        <div className="nd-meta-cell" title={bwTitle}>
+          <span className="nd-kv-label">{bwTypeLabel ? `带宽 · ${bwTypeLabel}` : '带宽'}</span>
+          <span className="nd-kv-val mono">{bwText}</span>
         </div>
         <div className="nd-meta-cell">
           <span className="nd-kv-label">停机模式</span>
@@ -191,6 +309,24 @@ export default function NodeDetailModal({
               region={server.region_id}
             />
           </div>
+          <div className="nd-grid nd-inner-grid" style={{ marginTop: 10 }}>
+            <div className="nd-kv">
+              <span className="nd-kv-label">距阈值余量</span>
+              <span className="nd-kv-val mono" style={remainTone ? { color: remainTone } : undefined}>
+                {thresholdRemain === null
+                  ? '—'
+                  : thresholdRemain >= 0
+                    ? `余 ${gb(thresholdRemain)} GB`
+                    : `超 ${gb(-thresholdRemain)} GB`}
+              </span>
+            </div>
+            <div className="nd-kv">
+              <span className="nd-kv-label">按当前日均预计</span>
+              <span className="nd-kv-val mono">
+                {projectedTrafficGb !== null ? `月底 ${gb(projectedTrafficGb, 1)} GB` : '—'}
+              </span>
+            </div>
+          </div>
         </div>
 
         <div className="nd-section">
@@ -212,19 +348,35 @@ export default function NodeDetailModal({
               </span>
             </div>
             <div className="nd-kv">
-              <span className="nd-kv-label">最近上报</span>
+              <span className="nd-kv-label">反向探针</span>
               <span
-                className="nd-kv-val mono"
-                style={probeState === 'stale' ? { color: 'var(--amber)' } : undefined}
+                className="nd-kv-val nd-np-status"
+                style={{ color: npStatus.color }}
+                title={npStatus.title}
               >
-                {probe?.last_at
-                  ? timeAgo(probe.last_at)
-                  : probeEnabled
-                    ? '等待上报'
-                    : '未启用'}
+                <span className="nd-np-status-dot" style={{ background: npStatus.color }} />
+                {npStatus.text}
               </span>
             </div>
           </div>
+          {server.net_probe?.enabled && server.net_probe.server_enabled && server.net_probe.targets.length > 0 && (
+            <div className="nd-np-strip">
+              <span className="nd-kv-label">三网延迟</span>
+              <div className="np-pills is-compact">
+                {server.net_probe.targets.map((t) => (
+                  <span
+                    className={`np-pill ${!t.ok ? 'is-fail' : (t.rtt_ms ?? 0) >= 220 ? 'is-slow' : 'is-ok'} tabular`}
+                    key={`${t.host}:${t.port}`}
+                    title={`${t.host}:${t.port}`}
+                  >
+                    <i className="np-dot" />
+                    <span>{t.label}</span>
+                    <b>{t.ok ? (t.rtt_ms !== null ? `${t.rtt_ms}ms` : '通') : '超时'}</b>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -310,11 +462,10 @@ export default function NodeDetailModal({
                 {server.billing.projected_cost != null && (
                   <span
                     className="nd-kv-pred"
+                    style={costWaived ? { color: 'var(--green)' } : undefined}
                     title={
-                      server.billing.waiver_threshold != null &&
-                      server.billing.projected_payable === 0 &&
-                      server.billing.projected_cost > 0
-                        ? `按当前托管配置预测的整月折前消费；国际站账号整月消费低于 ${money(server.billing.waiver_threshold, server.billing.projected_currency || server.billing.currency)} 免单，预计实付 ${money(server.billing.projected_payable, server.billing.projected_currency || server.billing.currency)}`
+                      costWaived
+                        ? `按当前托管配置预测的整月折前消费；国际站账号整月消费低于 ${money(server.billing.waiver_threshold ?? null, server.billing.projected_currency || server.billing.currency)} 免单，预计实付 ${money(server.billing.projected_payable ?? null, server.billing.projected_currency || server.billing.currency)}`
                         : '按当前托管配置预测的整月费用（已出含今日账本 + 剩余时段）'
                     }
                   >
@@ -323,6 +474,7 @@ export default function NodeDetailModal({
                       server.billing.projected_cost,
                       server.billing.projected_currency || server.billing.currency,
                     )}
+                    {costWaived ? '（免单）' : ''}
                   </span>
                 )}
               </span>

@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BellRing,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileKey2,
   Github,
@@ -10,6 +12,7 @@ import {
   Link2,
   LoaderCircle,
   Palette,
+  RefreshCw,
   Save,
   Send,
   ShieldCheck,
@@ -17,10 +20,14 @@ import {
   TriangleAlert,
   UserRound,
 } from 'lucide-react'
-import { SLOW_TIMEOUT_MS, fetchLatestRelease, post } from '../api'
-import type { Settings } from '../types'
+import { SLOW_TIMEOUT_MS, api, fetchLatestRelease, post } from '../api'
+import type { EventItem, Settings } from '../types'
+import EventRow, { EVENT_CATEGORIES, classifyEvent, type EventCategory } from './EventRow'
 import SecurityBackupPanel from './SecurityBackupPanel'
 import { Modal, Segmented, Switch } from './ui'
+
+const REPORT_EVENT_PAGE = 10
+const REPORT_EVENT_LIMIT = 50
 
 type Props = {
   settings: Settings
@@ -79,8 +86,6 @@ function makeDraft(settings: Settings): SettingsDraft {
   if (!draft.reconcile_offset) draft.reconcile_offset = '0'
   // 老后端 / 老配置没有 theme：默认跟随系统，别让分段控件空着
   if (draft.theme !== 'dark' && draft.theme !== 'light') draft.theme = 'system'
-  // 老后端 / 老配置没有 skin：默认绿色沉浸，别让分段控件空着
-  if (draft.skin !== 'classic' && draft.skin !== 'glass') draft.skin = 'classic'
   return draft
 }
 
@@ -137,6 +142,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
   const [channelModal, setChannelModal] = useState<ChannelKey | null>(null)
   const [channelSaving, setChannelSaving] = useState(false)
   const channelDraft = useRef<SettingsDraft | null>(null)
+  const [eventModal, setEventModal] = useState(false)
+  const [eventSaving, setEventSaving] = useState(false)
+  const eventDraft = useRef<SettingsDraft | null>(null)
+  const [events, setEvents] = useState<EventItem[]>([])
+  const [eventsLoading, setEventsLoading] = useState(false)
+  const [eventCategory, setEventCategory] = useState<EventCategory>('all')
+  const [eventVisible, setEventVisible] = useState(REPORT_EVENT_PAGE)
   const [form, setForm] = useState(() => makeDraft(settings))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -193,11 +205,9 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
     // 外观（主题 / 皮肤）变了就要整页刷新：皮肤是整份前端 bundle + favicon，
     // 主题防闪脚本也只在页面加载时跑一次，光改 state 看不到新标签图标
     const oldTheme = settings.theme
-    const oldSkin = settings.skin
     try {
       await post('/api/v1/settings', {
         theme: form.theme,
-        skin: form.skin,
         timezone: form.timezone,
         public_url: form.public_url,
         traffic_threshold_pct: Number(form.traffic_threshold_pct),
@@ -207,6 +217,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
         billing_interval: Number(form.billing_interval),
         daily_report_enabled: form.daily_report_enabled,
         daily_report_time: form.daily_report_time,
+        notify_enabled: form.notify_enabled ?? true,
         notify_on_shift: form.notify_on_shift,
         notify_on_balance: form.notify_on_balance,
         notify_on_balance_error: form.notify_on_balance_error,
@@ -254,9 +265,8 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
       // 密码不回显：保存成功后清空，否则密码框一直是「有输入」状态，
       // 明明已经保存完了，切页还会被判成有未保存的改动
       setNewPassword('')
-      if (form.theme !== oldTheme || form.skin !== oldSkin) {
+      if (form.theme !== oldTheme) {
         onSaved('设置已保存，正在刷新页面…')
-        // 留一帧让提示渲染出来，再整页刷新以更新 favicon / bundle
         window.setTimeout(() => window.location.reload(), 120)
       } else {
         onSaved('设置已保存')
@@ -275,6 +285,87 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
     if (key === 'email') return form.email.enabled
     if (key === 'webhook') return form.webhook.enabled
     return form.bark.enabled
+  }
+
+  const loadEvents = useCallback(async () => {
+    setEventsLoading(true)
+    try {
+      const data = await api<{ items: EventItem[] }>(`/api/v1/events?limit=${REPORT_EVENT_LIMIT}`)
+      setEvents(data.items ?? [])
+    } catch {
+      /* 拉取失败保持已有列表 */
+    } finally {
+      setEventsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (tab !== 'notify') return
+    void loadEvents()
+    const timer = window.setInterval(() => void loadEvents(), 30_000)
+    return () => window.clearInterval(timer)
+  }, [tab, loadEvents])
+
+  const eventCounts = useMemo(() => {
+    const counts: Record<EventCategory, number> = {
+      all: events.length,
+      shift: 0,
+      balance: 0,
+      limit: 0,
+      instance: 0,
+      api: 0,
+      system: 0,
+    }
+    for (const ev of events) {
+      counts[classifyEvent(ev)] += 1
+    }
+    return counts
+  }, [events])
+
+  const filteredEvents = useMemo(
+    () => (eventCategory === 'all' ? events : events.filter((ev) => classifyEvent(ev) === eventCategory)),
+    [events, eventCategory],
+  )
+  const shownEvents = filteredEvents.slice(0, eventVisible)
+  const hiddenEvents = Math.max(0, filteredEvents.length - shownEvents.length)
+
+  async function toggleNotifyEnabled(next: boolean) {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await post('/api/v1/settings', { notify_enabled: next })
+      patch((draft) => {
+        draft.notify_enabled = next
+      })
+      onSaved(next ? '事件推送已开启' : '事件推送已关闭')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换事件推送总开关失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function openEventModal() {
+    eventDraft.current = structuredClone(form)
+    setError('')
+    setEventModal(true)
+  }
+
+  function closeEventModal() {
+    if (eventDraft.current) setForm(eventDraft.current)
+    eventDraft.current = null
+    setEventModal(false)
+  }
+
+  async function saveEventModal() {
+    setEventSaving(true)
+    const ok = await save()
+    setEventSaving(false)
+    if (ok) {
+      eventDraft.current = null
+      setEventModal(false)
+    }
   }
 
   function openChannelModal(key: ChannelKey) {
@@ -333,13 +424,26 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
   const tgToken = (form.telegram as unknown as { token?: string }).token || ''
   const mailPassword = (form.email as unknown as { password?: string }).password || ''
 
+  const notifyMasterOn = form.notify_enabled ?? true
+
   const notifyChannelBar = (
     <div className="card dns-provider-bar">
       <div className="dns-provider-bar-main">
         <div className="dns-provider-master">
-          <span className="dns-provider-master-label">通知渠道</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={notifyMasterOn}
+            aria-label="事件报告总开关"
+            className={`switch${notifyMasterOn ? ' on' : ''}`}
+            disabled={busy}
+            onClick={() => void toggleNotifyEnabled(!notifyMasterOn)}
+          />
+          <span className="dns-provider-master-label">
+            {notifyMasterOn ? '事件报告已开启' : '事件报告未开启'}
+          </span>
         </div>
-        {enabledChannels.length === 0 && (
+        {notifyMasterOn && enabledChannels.length === 0 && (
           <span className="dns-provider-warn">还没有启用通知渠道，通知不会发出</span>
         )}
       </div>
@@ -360,6 +464,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
         </div>
         <button
           type="button"
+          className="btn"
+          onClick={openEventModal}
+        >
+          <BellRing size={14} /> 事件配置
+        </button>
+        <button
+          type="button"
           className="btn primary"
           onClick={() => openChannelModal('telegram')}
         >
@@ -376,8 +487,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
           <div>
             <h1>事件报告</h1>
             <p>
-              选择推送渠道与通知类别；换班、均衡、异常等报告都按这里的设置发送。
-              改完点底部「保存」生效。
+              管理通知渠道与推送事件规则，按类型查看近期全部系统与自动化事件记录（默认保留最新 {REPORT_EVENT_LIMIT} 条）。
             </p>
           </div>
         </div>
@@ -567,22 +677,6 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                   <span className="section-sub">存在后端；仅「跟随系统」会随客户端变化</span>
                 </div>
                 <div className="field">
-                  <label>
-                    <Palette size={12} /> 界面皮肤
-                  </label>
-                  <Segmented
-                    value={form.skin}
-                    options={[
-                      { value: 'classic', label: '绿色沉浸' },
-                      { value: 'glass', label: '蓝色玻璃' },
-                    ]}
-                    onChange={(value) => patch((draft) => (draft.skin = value))}
-                  />
-                  <div className="hint">
-                    绿色沉浸是默认界面；蓝色玻璃是半透明玻璃 + 淡蓝背景。切换会整页刷新以更新标签图标。
-                  </div>
-                </div>
-                <div className="field">
                   <label>深浅模式</label>
                   <Segmented
                     value={form.theme}
@@ -605,87 +699,205 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
               <>
                 {!standalone && notifyChannelBar}
 
-                <div className="notify-list">
-                  <div className="section-head notify-cat-head">
-                    <h2>
-                      <BellRing size={13} /> 推送哪些事件
-                    </h2>
-                    <span className="section-sub">勾选后，对应事件会通过已启用的渠道推送</span>
-                  </div>
-                  <div className="notify-group">
-                    <div className="notify-group-title">流程完成</div>
-                    <NotifyRow
-                      label="联合换班完成"
-                      hint="按排班表把域名和运行权交给下一位成员后提醒"
-                      checked={form.notify_on_shift}
-                      onChange={(value) => patch((draft) => (draft.notify_on_shift = value))}
-                    />
-                    <NotifyRow
-                      label="流量均衡完成"
-                      hint="域名切到当前累计用得最少的成员后提醒"
-                      checked={form.notify_on_balance}
-                      onChange={(value) => patch((draft) => (draft.notify_on_balance = value))}
-                    />
-                  </div>
-
-                  <div className="notify-group">
-                    <div className="notify-group-title">流程异常</div>
-                    <NotifyRow
-                      label="联合换班异常"
-                      hint="准点换班超过 10 分钟仍未就绪时提醒"
-                      checked={form.notify_on_error}
-                      onChange={(value) => patch((draft) => (draft.notify_on_error = value))}
-                    />
-                    <NotifyRow
-                      label="流量均衡异常"
-                      hint="切换超过 10 分钟仍未就绪时提醒，同一组一小时内只提醒一次"
-                      checked={form.notify_on_balance_error}
-                      onChange={(value) => patch((draft) => (draft.notify_on_balance_error = value))}
-                    />
-                  </div>
-
-                  <div className="notify-group">
-                    <div className="notify-group-title">实例与保护</div>
-                    <NotifyRow
-                      label="故障转移"
-                      hint="当班流量超限、被抢占后多次拉不起来，或保活超时，自动交给备用实例 / 用量最少的成员接替时提醒"
-                      checked={form.notify_on_failover}
-                      onChange={(value) => patch((draft) => (draft.notify_on_failover = value))}
-                    />
-                    <NotifyRow
-                      label="实例恢复运行"
-                      hint="实例被停掉后自动拉起成功时提醒（掉线被抢占、手动关机后重新开保活都算）；运行窗口到点的自动开关不提醒"
-                      checked={form.notify_on_recovery || form.notify_on_keepalive}
-                      onChange={(value) =>
-                        patch((draft) => {
-                          draft.notify_on_recovery = value
-                          draft.notify_on_keepalive = value
-                        })
-                      }
-                    />
-                    <NotifyRow
-                      label="超限停机 / 全局熔断"
-                      hint="流量达到阈值被迫停机：换班组无处可换停一台、均衡组全员到阈值整组停；单机保活与闲散机器超限也停"
-                      checked={form.notify_on_limit_stop || form.notify_on_breaker}
-                      onChange={(value) =>
-                        patch((draft) => {
-                          draft.notify_on_limit_stop = value
-                          draft.notify_on_breaker = value
-                        })
-                      }
-                    />
+                <div className="events-center">
+                  <div className="events-toolbar">
+                    <div className="events-filters" role="tablist" aria-label="事件类型筛选">
+                      {EVENT_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          role="tab"
+                          aria-selected={eventCategory === cat.key}
+                          className={`events-filter-pill${eventCategory === cat.key ? ' on' : ''}`}
+                          onClick={() => {
+                            setEventCategory(cat.key)
+                            setEventVisible(REPORT_EVENT_PAGE)
+                          }}
+                        >
+                          <span>{cat.label}</span>
+                          {eventCounts[cat.key] > 0 && (
+                            <em className="tabular">{eventCounts[cat.key]}</em>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="events-toolbar-right">
+                      <span className="events-toolbar-meta tabular">
+                        共 {filteredEvents.length} 条
+                      </span>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => void loadEvents()}
+                        disabled={eventsLoading}
+                        title="刷新事件列表"
+                      >
+                        <RefreshCw size={13} className={eventsLoading ? 'spin' : undefined} />
+                        刷新
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="notify-group">
-                    <div className="notify-group-title">安全</div>
-                    <NotifyRow
-                      label="异常登录通知"
-                      hint="新 IP 登录、连续输错 3 次密码或使用恢复码登录时，通过已启用的通知渠道推送提醒"
-                      checked={form.notify_on_login ?? true}
-                      onChange={(value) => patch((draft) => (draft.notify_on_login = value))}
-                    />
-                  </div>
+                  {eventsLoading && events.length === 0 ? (
+                    <div className="cost-curve-empty">
+                      <LoaderCircle size={15} className="spin" /> 正在加载事件记录…
+                    </div>
+                  ) : shownEvents.length === 0 ? (
+                    <div className="empty">
+                      <div className="empty-icon">
+                        <Info size={20} />
+                      </div>
+                      <strong>{eventCategory === 'all' ? '暂无事件' : '当前分类暂无事件'}</strong>
+                      <p>
+                        {eventCategory === 'all'
+                          ? '系统运行后，换班、均衡、超限、API 查询与系统变更都会记录在这里。'
+                          : '切换其他事件分类查看，或等待新事件产生。'}
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="events">
+                        {shownEvents.map((event) => (
+                          <EventRow key={event.id} event={event} />
+                        ))}
+                      </div>
+                      {(hiddenEvents > 0 || (eventVisible > REPORT_EVENT_PAGE && filteredEvents.length > REPORT_EVENT_PAGE)) && (
+                        <div className="events-pager">
+                          {hiddenEvents > 0 && (
+                            <button
+                              type="button"
+                              className="btn ghost events-more"
+                              onClick={() => setEventVisible((cur) => cur + REPORT_EVENT_PAGE)}
+                            >
+                              <ChevronDown size={14} />
+                              显示更多事件（还有 {hiddenEvents} 条）
+                            </button>
+                          )}
+                          {eventVisible > REPORT_EVENT_PAGE && filteredEvents.length > REPORT_EVENT_PAGE && (
+                            <button
+                              type="button"
+                              className="btn ghost events-fold"
+                              onClick={() => setEventVisible(REPORT_EVENT_PAGE)}
+                            >
+                              <ChevronUp size={14} />
+                              收起
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
+
+                {eventModal && (
+                  <Modal
+                    wide
+                    title="事件配置"
+                    icon={<BellRing size={15} style={{ color: 'var(--accent)' }} />}
+                    onClose={() => closeEventModal()}
+                    footer={
+                      <div className="dns-modal-foot">
+                        <div className="dns-modal-foot-left">
+                          <span className="foot-note">勾选后，对应事件会通过已启用的通知渠道推送</span>
+                        </div>
+                        <div className="dns-modal-foot-right">
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => closeEventModal()}
+                            disabled={eventSaving}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            onClick={() => void saveEventModal()}
+                            disabled={eventSaving}
+                          >
+                            {eventSaving ? <LoaderCircle size={13} className="spin" /> : null} 保存
+                          </button>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <div className="notify-list">
+                      <div className="notify-group">
+                        <div className="notify-group-title">流程完成</div>
+                        <NotifyRow
+                          label="联合换班完成"
+                          hint="按排班表把域名和运行权交给下一位成员后提醒"
+                          checked={form.notify_on_shift}
+                          onChange={(value) => patch((draft) => (draft.notify_on_shift = value))}
+                        />
+                        <NotifyRow
+                          label="流量均衡完成"
+                          hint="域名切到当前累计用得最少的成员后提醒"
+                          checked={form.notify_on_balance}
+                          onChange={(value) => patch((draft) => (draft.notify_on_balance = value))}
+                        />
+                      </div>
+
+                      <div className="notify-group">
+                        <div className="notify-group-title">流程异常</div>
+                        <NotifyRow
+                          label="联合换班异常"
+                          hint="准点换班超过 10 分钟仍未就绪时提醒"
+                          checked={form.notify_on_error}
+                          onChange={(value) => patch((draft) => (draft.notify_on_error = value))}
+                        />
+                        <NotifyRow
+                          label="流量均衡异常"
+                          hint="切换超过 10 分钟仍未就绪时提醒，同一组一小时内只提醒一次"
+                          checked={form.notify_on_balance_error}
+                          onChange={(value) => patch((draft) => (draft.notify_on_balance_error = value))}
+                        />
+                      </div>
+
+                      <div className="notify-group">
+                        <div className="notify-group-title">实例与保护</div>
+                        <NotifyRow
+                          label="故障转移"
+                          hint="当班流量超限、被抢占后多次拉不起来，或保活超时，自动交给备用实例 / 用量最少的成员接替时提醒"
+                          checked={form.notify_on_failover}
+                          onChange={(value) => patch((draft) => (draft.notify_on_failover = value))}
+                        />
+                        <NotifyRow
+                          label="实例恢复运行"
+                          hint="实例被停掉后自动拉起成功时提醒（掉线被抢占、手动关机后重新开保活都算）；运行窗口到点的自动开关不提醒"
+                          checked={form.notify_on_recovery || form.notify_on_keepalive}
+                          onChange={(value) =>
+                            patch((draft) => {
+                              draft.notify_on_recovery = value
+                              draft.notify_on_keepalive = value
+                            })
+                          }
+                        />
+                        <NotifyRow
+                          label="超限停机 / 全局熔断"
+                          hint="流量达到阈值被迫停机：换班组无处可换停一台、均衡组全员到阈值整组停；单机保活与闲散机器超限也停"
+                          checked={form.notify_on_limit_stop || form.notify_on_breaker}
+                          onChange={(value) =>
+                            patch((draft) => {
+                              draft.notify_on_limit_stop = value
+                              draft.notify_on_breaker = value
+                            })
+                          }
+                        />
+                      </div>
+
+                      <div className="notify-group">
+                        <div className="notify-group-title">安全</div>
+                        <NotifyRow
+                          label="异常登录通知"
+                          hint="新 IP 登录、连续输错 3 次密码或使用恢复码登录时，通过已启用的通知渠道推送提醒"
+                          checked={form.notify_on_login ?? true}
+                          onChange={(value) => patch((draft) => (draft.notify_on_login = value))}
+                        />
+                      </div>
+                    </div>
+                  </Modal>
+                )}
 
                 {channelModal && (
                   <Modal
@@ -743,7 +955,11 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                           role="tab"
                           aria-selected={channelModal === channel.key}
                           className={`dns-provider-tab${channelModal === channel.key ? ' on' : ''}`}
-                          onClick={() => setChannelModal(channel.key)}
+                          onClick={() => {
+                            setChannelModal(channel.key)
+                            setTestResult('')
+                            setError('')
+                          }}
                         >
                           <i
                             className={`provider-dot${channelEnabled(channel.key) ? ' on' : ''}`}
@@ -916,6 +1132,52 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                           checked={form.webhook.enabled}
                           onChange={(value) => patch((draft) => (draft.webhook.enabled = value))}
                         />
+                        <div className="field">
+                          <label>国内群机器人一键预设（自动填充官方 JSON 模板）</label>
+                          <div className="dns-provider-tabs">
+                            {(
+                              [
+                                {
+                                  key: 'feishu',
+                                  label: '飞书机器人',
+                                  body: '{"msg_type":"text","content":{"text":"{title}\\n{text}"}}',
+                                },
+                                {
+                                  key: 'dingtalk',
+                                  label: '钉钉机器人',
+                                  body: '{"msgtype":"text","text":{"content":"{title}\\n{text}"}}',
+                                },
+                                {
+                                  key: 'wecom',
+                                  label: '企业微信机器人',
+                                  body: '{"msgtype":"text","text":{"content":"{title}\\n{text}"}}',
+                                },
+                                {
+                                  key: 'custom',
+                                  label: '自定义 / 默认',
+                                  body: '',
+                                },
+                              ] as const
+                            ).map((preset) => (
+                              <button
+                                key={preset.key}
+                                type="button"
+                                className={`dns-provider-tab${form.webhook.body === preset.body ? ' on' : ''}`}
+                                onClick={() =>
+                                  patch((draft) => {
+                                    draft.webhook.method = 'POST'
+                                    draft.webhook.body = preset.body
+                                  })
+                                }
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="hint">
+                            钉钉/飞书自定义机器人如开启「关键词安全校验」，可将关键词设为 <code>CDT</code>。
+                          </div>
+                        </div>
                         <div className="grid-2">
                           <div className="field">
                             <label htmlFor="whurl">地址</label>
@@ -926,7 +1188,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                               onChange={(event) =>
                                 patch((draft) => (draft.webhook.url = event.target.value))
                               }
-                              placeholder="https://example.com/hook"
+                              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
                             />
                           </div>
                           <div className="field">
@@ -1039,6 +1301,11 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                         </div>
                       </>
                     )}
+                    {error && (
+                      <div className="auth-error" style={{ marginTop: 10 }}>
+                        {error}
+                      </div>
+                    )}
                   </Modal>
                 )}
               </>
@@ -1123,7 +1390,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
             )}
           </div>
 
-          {tab !== 'about' && tab !== 'backup' && (
+          {tab !== 'about' && tab !== 'backup' && tab !== 'notify' && (
             <div className="settings-actions">
               <span className="foot-note">所有改动都在点「保存」后生效</span>
               <span className="spacer" />

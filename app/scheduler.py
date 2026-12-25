@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, cost, dns, eip, messages, notify, repo, settings
+from . import aliyun, balance, billing, cost, ddns, dns, eip, messages, notify, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-management.scheduler")
@@ -354,6 +354,9 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 stopped_mode=info.stopped_mode,
                 public_ip=info.public_ip,
                 region_id=info.region_id,
+                cpu_cores=info.cpu,
+                memory_mb=info.memory_mb,
+                disk_gb=info.disk_gb,
             )
         except Exception:  # noqa: BLE001
             pass

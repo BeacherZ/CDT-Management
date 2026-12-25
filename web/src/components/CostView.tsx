@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertTriangle, Check, Clock3, LoaderCircle, TriangleAlert, MapPin, RefreshCw, Settings2, Wallet } from 'lucide-react'
+import { AlertTriangle, Check, Clock3, LoaderCircle, TriangleAlert, MapPin, RefreshCw, Settings2, ShieldCheck, Wallet } from 'lucide-react'
 import { api, post } from '../api'
-import type { CostItem, CostSnapshot, EventItem } from '../types'
+import type { CostAuditResult, CostItem, CostSnapshot, EventItem } from '../types'
 import { useMask } from '../privacy'
 import { regionLabel } from '../regions'
+import CostAuditModal from './CostAuditModal'
 import CostCurveDrawer from './CostCurveDrawer'
 import TimeField from './TimeField'
 import { Badge, Empty, Modal, Segmented } from './ui'
@@ -68,6 +69,20 @@ function hostingLabel(item: CostItem): string {
     default:
       return '未托管 24h'
   }
+}
+
+function ledgerSubLabel(item: CostItem): { text: string; warn?: boolean } {
+  if (item.days_observed <= 0) return { text: '尚未拉取账单' }
+  if (item.unbilled_gap_days && item.unbilled_gap_days > 0) {
+    return { text: `缺 ${item.unbilled_gap_days} 天待补拉`, warn: true }
+  }
+  if (item.today_billed) {
+    if (item.ledger_cutoff_hours && item.ledger_cutoff_hours > 0) {
+      return { text: `今日截至 ${clockText(item.ledger_cutoff_hours)}` }
+    }
+    return { text: `今日已出 ${(item.today_compute_hours ?? 0).toFixed(1)}h` }
+  }
+  return { text: '今日待出账' }
 }
 
 type RefreshFlow = { event: EventItem | null; pending: boolean; error?: string }
@@ -175,11 +190,17 @@ function ItemRow({
   const openLeft = item.remaining_open_hours ?? 0
   const idleLeft = item.remaining_idle_hours ?? 0
   const cutoffClock = clockText(item.ledger_cutoff_hours)
+  const boundaryNote =
+    item.unbilled_gap_days && item.unbilled_gap_days > 0
+      ? `含 ${item.unbilled_gap_days} 天未拉取断档补算`
+      : item.today_billed
+        ? item.ledger_cutoff_hours && item.ledger_cutoff_hours > 0
+          ? `账本截至 ${cutoffClock}`
+          : `今日已出 ${(item.today_compute_hours ?? 0).toFixed(1)}h 计算，固定项待出账`
+        : '今日账单未出，按全天推算'
   const planTitle =
     `预测本月 ${amount(item.projected_month, item.currency)}\n` +
-    `= 本月已出 ${amount(item.month_to_date, item.currency)}（${
-      item.today_billed ? `账本截至 ${cutoffClock}` : `今日账单未出，剩余从 ${cutoffClock} 起算`
-    }）\n` +
+    `= 本月已出 ${amount(item.month_to_date, item.currency)}（${boundaryNote}）\n` +
     `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
     `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
     (waived
@@ -193,6 +214,24 @@ function ItemRow({
       : item.target_source === 'global'
         ? item.global_pool_projected
         : null
+  const refLine = item.target_line ?? item.waiver_threshold
+  const refCompare =
+    item.target_line !== null
+      ? compareValue
+      : item.waiver_threshold !== null
+        ? (item.account_projected_month ?? projected)
+        : null
+  const usagePct =
+    refLine !== null && refLine > 0 && refCompare !== null && Number.isFinite(refCompare)
+      ? Math.max(0, Math.min(100, (refCompare / refLine) * 100))
+      : null
+  const usageTone =
+    refLine !== null && refCompare !== null && refCompare > refLine
+      ? 'is-bad'
+      : usagePct !== null && usagePct >= 85
+        ? 'is-warn'
+        : 'is-ok'
+  const ledgerSub = ledgerSubLabel(item)
   const targetTitle =
     item.target_line !== null
       ? `\n目标上限 ${amount(item.target_line, item.currency)}${targetNote ? `（${targetNote}）` : ''}` +
@@ -250,22 +289,28 @@ function ItemRow({
       </div>
       <div className="cost-cell-num" data-label="停机 / 小时费" title={idleTitle}>
         <b className="tabular">{rate(item.idle_hourly, item.currency)}</b>
-        <em className="tabular">
-          {item.idle_hourly !== null
-            ? stopLabel(item)
-            : stopHint(item)}
+        <em className={`tabular${item.stop_degraded ? ' cost-warn-text' : ''}`}>
+          {item.stop_degraded
+            ? '节省停机退化!'
+            : item.idle_hourly !== null
+              ? stopLabel(item)
+              : stopHint(item)}
         </em>
       </div>
       <TargetCell item={item} onSaved={onSaved} />
       <div
         className="cost-cell-source"
         data-label="数据"
-        title={item.last_day ? `最近账单日 ${item.last_day}` : undefined}
+        title={
+          item.last_day
+            ? `已拉取 ${item.days_observed} 天账单 · 最近账单日 ${item.last_day} · ${boundaryNote}`
+            : undefined
+        }
       >
-        <Badge tone="gray" dot={false}>
+        <Badge tone={ledgerSub.warn ? 'amber' : 'gray'} dot={false}>
           {item.days_observed > 0 ? `近 ${days} 天单价` : '暂无数据'}
         </Badge>
-        <span>已拉取 {item.days_observed} 天账单</span>
+        <span className={ledgerSub.warn ? 'cost-warn-text' : undefined}>{ledgerSub.text}</span>
       </div>
       <div className="cost-cell-num cost-cell-proj" data-label="预测本月" title={`${planTitle}${targetTitle}`}>
         <div className="cost-proj-main">
@@ -275,13 +320,21 @@ function ItemRow({
           )}
           {waived && !targetKnown && (
             <span className="cost-tag is-ok" title={`整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)} 免单线，预计实付 $0.00`}>
-              目标内
+              免单 · $0
             </span>
           )}
         </div>
         <div className="cost-proj-foot">
-          <em className="tabular">已出 {amount(item.month_to_date, item.currency)}</em>
+          <em className="tabular">
+            已出 {amount(item.month_to_date, item.currency)}
+            {waived && targetKnown ? ' · 实付 $0' : ''}
+          </em>
         </div>
+        {usagePct !== null && (
+          <div className="cost-budget-bar" aria-hidden="true">
+            <span className={usageTone} style={{ width: `${usagePct.toFixed(1)}%` }} />
+          </div>
+        )}
       </div>
     </div>
   )
@@ -295,14 +348,20 @@ export default function CostView() {
   const logRef = useRef<HTMLDivElement>(null)
   const followRef = useRef(true)
   const [curveItem, setCurveItem] = useState<{ id: number; label: string } | null>(null)
+  const [auditOpen, setAuditOpen] = useState(false)
+  const [auditCache, setAuditCache] = useState<CostAuditResult | null>(null)
+  const [toggleBusy, setToggleBusy] = useState(false)
 
   // 全局参数设置弹窗
   const [paramOpen, setParamOpen] = useState(false)
   const [paramIntl, setParamIntl] = useState('')
   const [paramCn, setParamCn] = useState('')
+  const [paramBalIntl, setParamBalIntl] = useState('')
+  const [paramBalCn, setParamBalCn] = useState('')
   const [paramTime, setParamTime] = useState('06:00')
   const [paramDays, setParamDays] = useState('7')
   const [paramSaving, setParamSaving] = useState(false)
+  const [paramError, setParamError] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -318,6 +377,9 @@ export default function CostView() {
 
   useEffect(() => {
     void load()
+    api<{ audit: CostAuditResult | null }>('/api/v1/cost/audit')
+      .then((res) => setAuditCache(res.audit))
+      .catch(() => {})
     const timer = window.setInterval(() => void load(), 60_000)
     return () => window.clearInterval(timer)
   }, [load])
@@ -326,8 +388,11 @@ export default function CostView() {
     const params = snapshot?.params
     setParamIntl(params && params.target_intl !== null ? String(params.target_intl) : '')
     setParamCn(params && params.target_cn !== null ? String(params.target_cn) : '')
+    setParamBalIntl(params && params.balance_alert_intl != null ? String(params.balance_alert_intl) : '')
+    setParamBalCn(params && params.balance_alert_cn != null ? String(params.balance_alert_cn) : '')
     setParamTime(params?.refresh_time || '06:00')
     setParamDays(String(params?.price_days || 7))
+    setParamError('')
     setParamOpen(true)
   }
 
@@ -335,37 +400,42 @@ export default function CostView() {
     if (paramSaving || !snapshot) return
     const intlRaw = paramIntl.trim()
     const cnRaw = paramCn.trim()
-    if (intlRaw) {
-      const num = Number(intlRaw)
-      if (!Number.isFinite(num) || num <= 0) {
-        setError('国际站目标上限要填大于 0 的数字')
-        return
-      }
-    }
-    if (cnRaw) {
-      const num = Number(cnRaw)
-      if (!Number.isFinite(num) || num <= 0) {
-        setError('国内站目标上限要填大于 0 的数字')
-        return
+    const balIntlRaw = paramBalIntl.trim()
+    const balCnRaw = paramBalCn.trim()
+    for (const [val, label] of [
+      [intlRaw, '国际站目标上限'],
+      [cnRaw, '国内站目标上限'],
+      [balIntlRaw, '国际站低余额预警水位'],
+      [balCnRaw, '国内站低余额预警水位'],
+    ] as const) {
+      if (val) {
+        const num = Number(val)
+        if (!Number.isFinite(num) || num <= 0) {
+          setParamError(`${label}要填大于 0 的数字`)
+          return
+        }
       }
     }
     if (!/^\d{2}:\d{2}$/.test(paramTime)) {
-      setError('重新分析时间格式应为 HH:MM')
+      setParamError('重新分析时间格式应为 HH:MM')
       return
     }
     setParamSaving(true)
+    setParamError('')
     try {
       const data = await post<CostSnapshot>('/api/v1/cost/settings', {
         target_intl: intlRaw,
         target_cn: cnRaw,
+        balance_alert_intl: balIntlRaw,
+        balance_alert_cn: balCnRaw,
         refresh_time: paramTime,
         price_days: Number(paramDays),
       })
       setSnapshot(data)
-      setError('')
+      setParamError('')
       setParamOpen(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '全局参数保存失败')
+      setParamError(err instanceof Error ? err.message : '全局参数保存失败')
     } finally {
       setParamSaving(false)
     }
@@ -401,6 +471,22 @@ export default function CostView() {
     const el = logRef.current
     if (el && followRef.current) el.scrollTop = el.scrollHeight
   }, [logCount, flow?.pending])
+
+  async function toggleBillingEnabled(next: boolean) {
+    if (toggleBusy || !snapshot) return
+    setToggleBusy(true)
+    setError('')
+    try {
+      const data = await post<CostSnapshot>('/api/v1/cost/settings', {
+        billing_enabled: next,
+      })
+      setSnapshot(data)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换费用分析总开关失败')
+    } finally {
+      setToggleBusy(false)
+    }
+  }
 
   async function refresh() {
     if (flow?.pending) return
@@ -464,7 +550,18 @@ export default function CostView() {
             <div className="card dns-provider-bar cost-topbar">
               <div className="dns-provider-bar-main">
                 <div className="dns-provider-master">
-                  <span className="dns-provider-master-label">实例费用画像</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={snapshot.billing_enabled}
+                    aria-label="费用分析总开关"
+                    className={`switch${snapshot.billing_enabled ? ' on' : ''}`}
+                    disabled={toggleBusy}
+                    onClick={() => void toggleBillingEnabled(!snapshot.billing_enabled)}
+                  />
+                  <span className="dns-provider-master-label">
+                    {snapshot.billing_enabled ? '费用分析已开启' : '费用分析未开启'}
+                  </span>
                 </div>
               </div>
               <div className="dns-provider-bar-right">
@@ -475,7 +572,6 @@ export default function CostView() {
                       ? `最新分析 ${monthDay(snapshot.last_refresh_at)}`
                       : '尚未分析'}
                   </span>
-                  <span className="dns-provider-chip">单价参考 近 {snapshot.params.price_days} 天</span>
                   <span className="dns-provider-chip">每日 {snapshot.params.refresh_time} 自动分析</span>
                 </div>
                 <button
@@ -486,6 +582,29 @@ export default function CostView() {
                 >
                   <Settings2 size={14} />
                   全局参数
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setAuditOpen(true)}
+                  disabled={!snapshot}
+                >
+                  <ShieldCheck size={14} />
+                  费用排雷
+                  {auditCache && auditCache.paid_count > 0 && (() => {
+                    const paid = (auditCache.items ?? []).filter(
+                      (it) => !(it.free_tier && it.monthly_loss <= 1e-9),
+                    )
+                    const hasRed = paid.some(
+                      (it) => it.kind === 'idle_eip' || it.kind === 'keep_charging',
+                    )
+                    const hasAmber = paid.some(
+                      (it) => it.kind === 'unattached_disk' || it.kind === 'billed_orphan',
+                    )
+                    const hasBlue = paid.some((it) => it.kind === 'oss_billing')
+                    const tone = hasRed ? 'is-red' : hasAmber ? 'is-amber' : hasBlue ? 'is-blue' : 'is-gray'
+                    return <span className={`cost-audit-dot ${tone} tabular`}>{auditCache.paid_count}</span>
+                  })()}
                 </button>
                 <button
                   type="button"
@@ -509,7 +628,18 @@ export default function CostView() {
           {snapshot && !snapshot.billing_enabled && (
             <div className="auth-error">
               <AlertTriangle size={14} />
-              已在设置里关闭费用查询，费用分析不会拉取账单。
+              费用分析已关闭，后台暂停拉取日账单与费用余额；打开上方总开关即可恢复。
+            </div>
+          )}
+
+          {snapshot && snapshot.accounts.some((a) => a.error) && (
+            <div className="auth-error">
+              <AlertTriangle size={14} />
+              部分账号拉取账单失败：
+              {snapshot.accounts
+                .filter((a) => a.error)
+                .map((a) => `${a.site === 'international' ? '国际站' : '中国站'}（${a.error}）`)
+                .join('；')}
             </div>
           )}
 
@@ -557,6 +687,13 @@ export default function CostView() {
         />
       )}
 
+      {auditOpen && (
+        <CostAuditModal
+          onClose={() => setAuditOpen(false)}
+          onAuditChange={(res) => setAuditCache(res)}
+        />
+      )}
+
       {flow && (
         <Modal
           title="重新分析"
@@ -565,7 +702,7 @@ export default function CostView() {
           footer={
             <>
               <span className="foot-note">
-                {flow.pending ? '拉取与分步会在后台继续，可先关闭弹窗' : '步骤已同步到「最近事件」'}
+                {flow.pending ? '拉取与分步会在后台继续，可先关闭弹窗' : '分析已完成，费用画像已更新'}
               </span>
               <span className="spacer" />
               {flow.pending ? (
@@ -647,6 +784,12 @@ export default function CostView() {
           }
         >
           <div className="cost-param-form">
+            {paramError && (
+              <div className="auth-error">
+                <AlertTriangle size={14} />
+                {paramError}
+              </div>
+            )}
             <div className="field">
               <label htmlFor="costTargetIntl">国际站目标上限（USD）</label>
               <input
@@ -670,6 +813,32 @@ export default function CostView() {
                 onChange={(event) => setParamCn(event.target.value)}
               />
               <div className="hint">留空 = 不限制；按账号合计费用判断是否超限。</div>
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="costBalCn">国内站低余额预警（CNY）</label>
+                <input
+                  id="costBalCn"
+                  className="input mono"
+                  inputMode="decimal"
+                  placeholder="不提醒"
+                  value={paramBalCn}
+                  onChange={(event) => setParamBalCn(event.target.value)}
+                />
+                <div className="hint">预付费账号余额低于此值推送一次提醒，充值后自动恢复。</div>
+              </div>
+              <div className="field">
+                <label htmlFor="costBalIntl">国际站低余额预警（USD）</label>
+                <input
+                  id="costBalIntl"
+                  className="input mono"
+                  inputMode="decimal"
+                  placeholder="不提醒"
+                  value={paramBalIntl}
+                  onChange={(event) => setParamBalIntl(event.target.value)}
+                />
+                <div className="hint">后付费账号余额恒为 $0，仅建议代理预付费账号填写。</div>
+              </div>
             </div>
             <div className="field">
               <label>单价参考天数</label>

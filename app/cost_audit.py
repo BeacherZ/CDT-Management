@@ -1,0 +1,853 @@
+"""费用分析子模块：云端隐形扣费体检与安全清理。
+
+设计要点：
+1. 按归并后的阿里云账号（同站点同 OwnerID 去重）并发扫描，只在用户点击「开始隐形扣费体检」时触发，不放进定时轮询；
+2. 扫描地域 = 该账号在面板中登记的实例地域 ∪ 本地 bill_daily 账单中解析出的地域，兼顾速度与跨地域无死角；
+3. 检查 5 类隐形扣费项：
+   - idle_eip        未绑定闲置 EIP（自动识别并保护换 IP 预留回退的 old_kept EIP）
+   - unattached_disk 未挂载独立云盘（Status=Available）
+   - orphan_snapshot 非镜像孤儿快照（排除被自定义镜像引用的快照）
+   - keep_charging   处于 KeepCharging（普通停机仍扣费）的按量 ECS 实例
+   - billed_orphan   本地账单中本月实际扣费但未纳管且未归入前 4 类的兜底项（零额外权限）
+4. 月损金额优先用本地 bill_daily 的真实日均消费 × 当月天数反推（cost_source='bill'），无账单时给参考估算（cost_source='estimate'）；
+5. 清理动作严格单条执行：删除云盘与快照必须核对 confirm_id == resource_id，防误删不可逆数据。
+"""
+
+from __future__ import annotations
+
+import calendar
+import datetime as dt
+import json
+import logging
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
+
+from . import aliyun, billing, cost, db, messages, repo
+
+log = logging.getLogger("cdt-management.cost_audit")
+
+_REGION_ID_RE = re.compile(
+    r"\b((?:cn|ap|us|eu|me|na)-(?:[a-z]+)-(?:\d+)|cn-(?:hongkong|qingdao|beijing|zhangjiakou|huhehaote|wulanchabu|hangzhou|shanghai|nanjing|fuzhou|shenzhen|heyuan|guangzhou|chengdu))\b",
+    re.IGNORECASE,
+)
+
+# 无账单历史时的保守参考单价（月估，仅作提醒，界面标明「参考估算」）
+_REF_EIP_MONTHLY = {"USD": 2.88, "CNY": 14.40}  # ~$0.004/h 或 ¥0.02/h × 720h
+_REF_DISK_PER_GIB_MONTHLY = {"USD": 0.0485, "CNY": 0.35}
+_REF_SNAPSHOT_PER_GIB_MONTHLY = {"USD": 0.02, "CNY": 0.12}
+
+_audit_lock = threading.Lock()
+_last_audit: dict[str, Any] | None = None
+
+
+def _parse_iso_days_ago(ts_text: str) -> int | None:
+    text = str(ts_text or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        delta = dt.datetime.now(dt.timezone.utc) - parsed
+        return max(0, delta.days)
+    except Exception:
+        return None
+
+
+def _protected_eip_ids() -> set[str]:
+    """正在执行换 IP 或「换完保留旧 IP 待回退」的 AllocationId 集合，禁止误释放。"""
+    protected: set[str] = set()
+    for row in db.query("SELECT stage, data FROM eip_replacements"):
+        try:
+            data = json.loads(row["data"] or "{}")
+        except Exception:
+            continue
+        stage = str(row["stage"] or "")
+        if stage != "finished":
+            for k in ("old_id", "new_id"):
+                val = str(data.get(k) or "").strip()
+                if val:
+                    protected.add(val)
+        elif data.get("old_kept"):
+            val = str(data.get("old_id") or "").strip()
+            if val:
+                protected.add(val)
+    return protected
+
+
+def _extract_bill_regions(rows: list[dict[str, Any]]) -> set[str]:
+    regions: set[str] = set()
+    for row in rows:
+        iid = str(row.get("instance_id") or "")
+        if not iid:
+            continue
+        for match in _REGION_ID_RE.findall(iid):
+            regions.add(match.lower())
+    return regions
+
+
+def _is_snapshot_row(row: dict[str, Any]) -> bool:
+    pcode = str(row.get("product_code") or "").strip().lower()
+    pname = str(row.get("product_name") or "").strip().lower()
+    item = str(row.get("billing_item") or row.get("item_name") or "").strip().lower()
+    return pcode == "snapshot" or "snapshot" in pname or "快照" in pname or "快照" in item
+
+
+def _bill_daily_avg_by_resource(
+    rows: list[dict[str, Any]], cycle: str
+) -> tuple[dict[str, float], dict[str, float]]:
+    """返回 (resource_id -> 本月真实已出 MTD, resource_id -> 最近有费日均).
+
+    快照账单行单独同时按 `snapshot:<region>` 汇总，避免与同地域 CDT / OSS 账单互相污染。
+    """
+    mtd: dict[str, float] = {}
+    per_day: dict[str, dict[str, float]] = {}
+    for row in rows:
+        iid = str(row.get("instance_id") or "").strip()
+        pcode = str(row.get("product_code") or "").strip().lower()
+        key_id = iid or (f"{pcode}-account" if pcode else "")
+        if not key_id:
+            continue
+        pay = float(row.get("pretax_amount") or 0.0)
+        day = str(row.get("billing_date") or "")
+        keys = [key_id]
+        if iid and _is_snapshot_row(row):
+            keys.append(f"snapshot:{iid.lower()}")
+        for k in keys:
+            if day.startswith(cycle):
+                mtd[k] = mtd.get(k, 0.0) + pay
+            if day:
+                per_day.setdefault(k, {})
+                per_day[k][day] = per_day[k].get(day, 0.0) + pay
+    avg: dict[str, float] = {}
+    for key_id, dmap in per_day.items():
+        recent_days = sorted(dmap)[-7:]
+        if recent_days:
+            avg[key_id] = sum(dmap[d] for d in recent_days) / len(recent_days)
+    return mtd, avg
+
+
+def _account_buckets() -> list[dict[str, Any]]:
+    """按 (站点, OwnerID) 归并配置了凭据的账号，与 cost.py 同口径。"""
+    servers = repo.list_servers()
+    states = {str(r["account_key"]): dict(r) for r in db.query("SELECT * FROM cost_accounts")}
+    buckets: dict[str, dict[str, Any]] = {}
+    for server in servers:
+        if not server.get("secret_configured"):
+            continue
+        key = cost.account_key(server)
+        ident = cost._account_identity(key, states.get(key))
+        bucket = buckets.setdefault(
+            ident,
+            {"ident": ident, "keys": [], "servers": [], "states": []},
+        )
+        if key not in bucket["keys"]:
+            bucket["keys"].append(key)
+        bucket["servers"].append(server)
+        if states.get(key) and states[key] not in bucket["states"]:
+            bucket["states"].append(states[key])
+
+    out: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        state = max(
+            bucket["states"],
+            key=lambda st: (int(st.get("fetched_at") or 0), str(st.get("account_key") or "")),
+            default=None,
+        )
+        canonical = str((state or {}).get("account_key") or sorted(bucket["keys"])[0])
+        first = bucket["servers"][0]
+        site = str((state or {}).get("site") or repo.normalize_site(first.get("site")))
+        currency = str((state or {}).get("currency") or ("USD" if site == "international" else "CNY"))
+        labels = [str(s.get("label") or "").strip() for s in bucket["servers"] if s.get("label")]
+        ak_tail = str(first.get("access_key_id") or "")[-4:] or "----"
+        if len(labels) == 1:
+            acct_label = labels[0]
+        elif labels:
+            acct_label = f"{labels[0]} 等 {len(labels)} 台"
+        else:
+            acct_label = f"AK…{ak_tail}"
+        out.append(
+            {
+                "account_key": canonical,
+                "keys": sorted(bucket["keys"]),
+                "server_id": int(first["id"]),
+                "account_label": acct_label,
+                "ak_tail": ak_tail,
+                "site": site,
+                "currency": currency,
+                "servers": bucket["servers"],
+            }
+        )
+    return out
+
+
+def _scan_region(
+    account_cred: dict[str, Any],
+    bucket: dict[str, Any],
+    region: str,
+    *,
+    month_days: int,
+    protected_eips: set[str],
+    monitored_by_iid: dict[str, dict[str, Any]],
+    bill_mtd: dict[str, float],
+    bill_avg: dict[str, float],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """扫描单个 (账号, 地域) 的 4 类实时资源。返回 (发现项列表, 告警列表)。"""
+    findings: list[dict[str, Any]] = []
+    warnings: list[dict[str, str]] = []
+    currency = bucket["currency"]
+    site = bucket["site"]
+    acct_key = bucket["account_key"]
+    acct_label = bucket["account_label"]
+
+    def _warn(scope: str, exc: Exception) -> None:
+        warnings.append(
+            {
+                "account_key": acct_key,
+                "account_label": acct_label,
+                "region_id": region,
+                "scope": scope,
+                "message": str(exc),
+            }
+        )
+
+    # 1. 未绑定闲置 EIP
+    try:
+        eips = aliyun.list_region_available_eips(account_cred, region)
+        for item in eips:
+            if str(item.get("Status") or "") != "Available":
+                continue
+            alloc_id = str(item.get("AllocationId") or "").strip()
+            if not alloc_id:
+                continue
+            ip = str(item.get("IpAddress") or "")
+            charge = str(item.get("ChargeType") or "PostPaid")
+            net_charge = str(item.get("InternetChargeType") or "")
+            bw_pkg = str(item.get("BandwidthPackageId") or "").strip()
+            days_idle = _parse_iso_days_ago(str(item.get("AllocationTime") or ""))
+            is_protected = alloc_id in protected_eips
+
+            real_daily = bill_avg.get(alloc_id)
+            if real_daily is not None and real_daily > 1e-9:
+                monthly = round(real_daily * month_days, 4)
+                cost_source = "bill"
+            elif charge == "PrePaid":
+                monthly = 0.0
+                cost_source = "none"
+            else:
+                monthly = _REF_EIP_MONTHLY.get(currency, 2.88)
+                cost_source = "estimate"
+
+            detail_parts = ["未绑定实例"]
+            if days_idle is not None and days_idle > 0:
+                detail_parts.append(f"创建已 {days_idle} 天")
+            if bw_pkg:
+                detail_parts.append(f"仍在共享带宽包 {bw_pkg} 中，释放前需先移出")
+            elif charge == "PostPaid":
+                detail_parts.append("存在持续公网 IP 保有费")
+            if is_protected:
+                detail_parts.append("属于面板「换 IP」保留的回退 IP，已保护禁止直接释放")
+
+            findings.append(
+                {
+                    "id": f"{acct_key}:{region}:idle_eip:{alloc_id}",
+                    "kind": "idle_eip",
+                    "account_key": acct_key,
+                    "account_label": acct_label,
+                    "site": site,
+                    "currency": currency,
+                    "region_id": region,
+                    "resource_id": alloc_id,
+                    "title": f"{ip or alloc_id}（{'包年包月' if charge == 'PrePaid' else '按量'} EIP）",
+                    "subtitle": alloc_id,
+                    "detail": "，".join(detail_parts),
+                    "monthly_loss": monthly,
+                    "cost_source": cost_source,
+                    "mtd": round(bill_mtd.get(alloc_id, 0.0), 4),
+                    "action": "release_eip" if (charge != "PrePaid" and not bw_pkg and not is_protected) else "",
+                    "action_label": "回退预留" if is_protected else ("需先移出带宽包" if bw_pkg else ("包年包月" if charge == "PrePaid" else "安全释放 EIP")),
+                    "protected": is_protected or bool(bw_pkg) or charge == "PrePaid",
+                    "require_confirm_id": False,
+                    "meta": {"ip": ip, "net_charge": net_charge, "bw_pkg": bw_pkg},
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        _warn("闲置 EIP（需 AliyunEIPFullAccess）", exc)
+
+    # 2. 未挂载独立云盘
+    try:
+        disks = aliyun.list_region_available_disks(account_cred, region)
+        for disk in disks:
+            if str(disk.get("Status") or "") != "Available":
+                continue
+            disk_id = str(disk.get("DiskId") or "").strip()
+            if not disk_id or str(disk.get("InstanceId") or "").strip():
+                continue
+            size = int(disk.get("Size") or 0)
+            cat = str(disk.get("Category") or "cloud_disk")
+            charge = str(disk.get("DiskChargeType") or "PostPaid")
+            name = str(disk.get("DiskName") or "").strip()
+            days_old = _parse_iso_days_ago(str(disk.get("CreationTime") or ""))
+
+            real_daily = bill_avg.get(disk_id)
+            if real_daily is not None and real_daily > 1e-9:
+                monthly = round(real_daily * month_days, 4)
+                cost_source = "bill"
+            elif charge == "PrePaid":
+                monthly = 0.0
+                cost_source = "none"
+            else:
+                monthly = round(max(1, size) * _REF_DISK_PER_GIB_MONTHLY.get(currency, 0.0485), 4)
+                cost_source = "estimate"
+
+            detail_parts = ["Available 未挂载状态"]
+            if days_old is not None and days_old > 0:
+                detail_parts.append(f"创建已 {days_old} 天")
+            detail_parts.append("独立按小时持续计费" if charge != "PrePaid" else "包年包月独立云盘")
+
+            cat_label = {
+                "cloud_essd": "ESSD",
+                "cloud_auto": "ESSD AutoPL",
+                "cloud_essd_entry": "ESSD Entry",
+                "cloud_ssd": "SSD",
+                "cloud_efficiency": "高效云盘",
+            }.get(cat, cat)
+            title = f"{size} GiB {cat_label} 独立云盘" + (f" · {name}" if name else "")
+            findings.append(
+                {
+                    "id": f"{acct_key}:{region}:unattached_disk:{disk_id}",
+                    "kind": "unattached_disk",
+                    "account_key": acct_key,
+                    "account_label": acct_label,
+                    "site": site,
+                    "currency": currency,
+                    "region_id": region,
+                    "resource_id": disk_id,
+                    "title": title,
+                    "subtitle": disk_id,
+                    "detail": "，".join(detail_parts),
+                    "monthly_loss": monthly,
+                    "cost_source": cost_source,
+                    "mtd": round(bill_mtd.get(disk_id, 0.0), 4),
+                    "action": "delete_disk" if charge != "PrePaid" else "",
+                    "action_label": "包年包月" if charge == "PrePaid" else "安全删除云盘",
+                    "protected": charge == "PrePaid",
+                    "require_confirm_id": True,
+                    "meta": {"size": size, "category": cat},
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        _warn("未挂载云盘（需 AliyunECSFullAccess）", exc)
+
+    # 3. 非镜像孤儿快照（区分免费额度内 vs 实际产生扣费）
+    try:
+        snaps = aliyun.list_region_snapshots(account_cred, region)
+        if snaps:
+            image_snap_ids = aliyun.list_region_self_image_snapshots(account_cred, region)
+            orphan_snaps = [
+                s
+                for s in snaps
+                if str(s.get("Status") or "") == "accomplished"
+                and "image" not in str(s.get("Usage") or "").lower()
+                and str(s.get("SnapshotId") or "") not in image_snap_ids
+            ]
+            # 账单里快照通常按地域聚合（InstanceID == region），仅取 snapshot 产品行防止与 CDT/OSS 串账
+            snap_key = f"snapshot:{region.lower()}"
+            region_snap_avg = bill_avg.get(snap_key)
+            region_snap_mtd = bill_mtd.get(snap_key, 0.0)
+            total_orphan_gib = sum(max(1, int(s.get("SourceDiskSize") or 0)) for s in orphan_snaps) or 1
+            for snap in orphan_snaps:
+                snap_id = str(snap.get("SnapshotId") or "").strip()
+                if not snap_id:
+                    continue
+                size = int(snap.get("SourceDiskSize") or 0)
+                name = str(snap.get("SnapshotName") or "").strip()
+                days_old = _parse_iso_days_ago(str(snap.get("CreationTime") or ""))
+                share = max(1, size) / total_orphan_gib
+
+                free_tier = False
+                if region_snap_avg is not None:
+                    if region_snap_avg <= 1e-9:
+                        monthly = 0.0
+                        cost_source = "bill"
+                        free_tier = True
+                    else:
+                        monthly = round(region_snap_avg * share * month_days, 4)
+                        cost_source = "bill"
+                elif total_orphan_gib <= 5:
+                    # 香港 / 东京等海外地域常见 5 GiB 以内免费快照额度，未出账单时不虚报收费
+                    monthly = 0.0
+                    cost_source = "free_hint"
+                    free_tier = True
+                else:
+                    monthly = round(max(1, size) * _REF_SNAPSHOT_PER_GIB_MONTHLY.get(currency, 0.02), 4)
+                    cost_source = "estimate"
+
+                detail_parts = ["未被自定义镜像引用"]
+                if days_old is not None and days_old > 0:
+                    detail_parts.append(f"已留存 {days_old} 天")
+                if free_tier:
+                    detail_parts.append(
+                        "当前未产生扣费（部分地域如香港、东京等有 5 GiB 免费快照额度，超额后才计费，可按需确认是否保留）"
+                    )
+                else:
+                    detail_parts.append("按快照链容量持续计费（超免费额度部分）")
+
+                title = f"{size} GiB 非镜像快照" + (f" · {name}" if name else "")
+                findings.append(
+                    {
+                        "id": f"{acct_key}:{region}:orphan_snapshot:{snap_id}",
+                        "kind": "orphan_snapshot",
+                        "account_key": acct_key,
+                        "account_label": acct_label,
+                        "site": site,
+                        "currency": currency,
+                        "region_id": region,
+                        "resource_id": snap_id,
+                        "title": title,
+                        "subtitle": snap_id,
+                        "detail": "，".join(detail_parts),
+                        "monthly_loss": monthly,
+                        "cost_source": cost_source,
+                        "free_tier": free_tier,
+                        "mtd": round(region_snap_mtd * share, 4),
+                        "action": "delete_snapshot",
+                        "action_label": "删除快照",
+                        "protected": False,
+                        "require_confirm_id": True,
+                        "meta": {"size": size, "name": name},
+                    }
+                )
+    except Exception as exc:  # noqa: BLE001
+        _warn("孤儿快照（需 AliyunECSFullAccess）", exc)
+
+    # 4. KeepCharging 普通停机仍计费实例
+    try:
+        instances = aliyun.list_region_instances(account_cred, region)
+        for inst in instances:
+            if str(inst.get("Status") or "") != "Stopped":
+                continue
+            if str(inst.get("StoppedMode") or "") != "KeepCharging":
+                continue
+            if str(inst.get("InstanceChargeType") or "") != "PostPaid":
+                continue
+            iid = str(inst.get("InstanceId") or "").strip()
+            if not iid:
+                continue
+            monitored = monitored_by_iid.get(iid)
+            display_name = (
+                str(monitored.get("label") or "")
+                if monitored
+                else str(inst.get("InstanceName") or iid)
+            )
+            real_daily = bill_avg.get(iid)
+            if real_daily is not None and real_daily > 1e-9:
+                monthly = round(real_daily * month_days, 4)
+                cost_source = "bill"
+            else:
+                monthly = 0.0
+                cost_source = "none"
+
+            findings.append(
+                {
+                    "id": f"{acct_key}:{region}:keep_charging:{iid}",
+                    "kind": "keep_charging",
+                    "account_key": acct_key,
+                    "account_label": acct_label,
+                    "site": site,
+                    "currency": currency,
+                    "region_id": region,
+                    "resource_id": iid,
+                    "title": f"{display_name}（普通停机仍计费）",
+                    "subtitle": iid,
+                    "detail": "当前为 KeepCharging 模式，停机仍按小时收实例规格费 · 建议切换 StopCharging 省钱停机",
+                    "monthly_loss": monthly,
+                    "cost_source": cost_source,
+                    "mtd": round(bill_mtd.get(iid, 0.0), 4),
+                    "action": "switch_stop_charging",
+                    "action_label": "切换省钱停机",
+                    "protected": False,
+                    "require_confirm_id": False,
+                    "meta": {
+                        "instance_type": str(inst.get("InstanceType") or ""),
+                        "managed": bool(monitored),
+                    },
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        _warn("普通停机实例（需 AliyunECSFullAccess）", exc)
+
+    return findings, warnings
+
+
+def _summarize(
+    items: list[dict[str, Any]],
+    warnings: list[dict[str, str]],
+    *,
+    scanned_at: int,
+    accounts_scanned: int,
+    regions_scanned: int,
+) -> dict[str, Any]:
+    totals: dict[str, float] = {}
+    paid_count = 0
+    free_count = 0
+    for item in items:
+        loss = float(item.get("monthly_loss") or 0.0)
+        is_free = bool(item.get("free_tier"))
+        if is_free and loss <= 1e-9:
+            free_count += 1
+        else:
+            paid_count += 1
+        if loss > 0:
+            cur = str(item.get("currency") or "CNY")
+            totals[cur] = round(totals.get(cur, 0.0) + loss, 4)
+    return {
+        "scanned_at": scanned_at,
+        "accounts_scanned": accounts_scanned,
+        "regions_scanned": regions_scanned,
+        "total_count": len(items),
+        "paid_count": paid_count,
+        "free_count": free_count,
+        "totals_by_currency": totals,
+        "items": items,
+        "warnings": warnings,
+    }
+
+
+def last_result() -> dict[str, Any] | None:
+    with _audit_lock:
+        if _last_audit is None:
+            return None
+        return json.loads(json.dumps(_last_audit))
+
+
+def scan() -> dict[str, Any]:
+    """执行一次全账号隐形扣费实时体检，并缓存结果供再次打开弹窗立即回显。"""
+    global _last_audit
+    config = repo.get_settings()
+    today = cost._today(config)
+    cycle = billing.current_cycle(config)
+    month_days = calendar.monthrange(today.year, today.month)[1]
+    days = cost._fetch_days(today)
+
+    buckets = _account_buckets()
+    if not buckets:
+        result = _summarize([], [], scanned_at=int(time.time()), accounts_scanned=0, regions_scanned=0)
+        with _audit_lock:
+            _last_audit = result
+        return result
+
+    all_keys = {k for b in buckets for k in b["keys"]}
+    rows_by = cost._window_rows(all_keys, days)
+    protected_eips = _protected_eip_ids()
+    all_servers = repo.list_servers()
+    monitored_by_iid = {
+        str(s.get("instance_id") or ""): s for s in all_servers if s.get("instance_id")
+    }
+
+    tasks: list[tuple[dict[str, Any], dict[str, Any], str, dict[str, float], dict[str, float]]] = []
+    bucket_rows_map: dict[str, list[dict[str, Any]]] = {}
+    bucket_mtd_map: dict[str, dict[str, float]] = {}
+    bucket_avg_map: dict[str, dict[str, float]] = {}
+    warnings: list[dict[str, str]] = []
+    region_pairs = 0
+
+    for bucket in buckets:
+        rows = cost._merge_rows([rows_by.get(k, []) for k in bucket["keys"]])
+        bucket_rows_map[bucket["account_key"]] = rows
+        bill_mtd, bill_avg = _bill_daily_avg_by_resource(rows, cycle)
+        bucket_mtd_map[bucket["account_key"]] = bill_mtd
+        bucket_avg_map[bucket["account_key"]] = bill_avg
+
+        try:
+            cred = repo.get_server(bucket["server_id"], decrypt_secret=True)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(
+                {
+                    "account_key": bucket["account_key"],
+                    "account_label": bucket["account_label"],
+                    "region_id": "",
+                    "scope": "读取凭据",
+                    "message": str(exc),
+                }
+            )
+            continue
+        if not cred or not cred.get("secret_configured"):
+            continue
+
+        regions = {
+            str(s.get("region_id") or "").strip()
+            for s in bucket["servers"]
+            if str(s.get("region_id") or "").strip()
+        } | _extract_bill_regions(rows)
+        for region in sorted(regions):
+            region_pairs += 1
+            tasks.append((cred, bucket, region, bill_mtd, bill_avg))
+
+    findings: list[dict[str, Any]] = []
+    if tasks:
+        with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as pool:
+            futs = [
+                pool.submit(
+                    _scan_region,
+                    cred,
+                    bucket,
+                    region,
+                    month_days=month_days,
+                    protected_eips=protected_eips,
+                    monitored_by_iid=monitored_by_iid,
+                    bill_mtd=bill_mtd,
+                    bill_avg=bill_avg,
+                )
+                for cred, bucket, region, bill_mtd, bill_avg in tasks
+            ]
+            for fut in as_completed(futs):
+                part_findings, part_warnings = fut.result()
+                findings.extend(part_findings)
+                warnings.extend(part_warnings)
+
+    # 5. 兜底（零额外权限，直接从 BSS 账单发现）：识别 OSS 对象存储（常见于上传自定义镜像后残留文件/Bucket）
+    #    及其他本月实际产生扣费但未纳管、且未归入前 4 类的云资源（如缺 EIP 权限时的闲置 EIP、NAT、SLB、未纳管 ECS 等）
+    reported_ids = {(f["account_key"], f["resource_id"]) for f in findings}
+    reported_snapshot_regions = {
+        (f["account_key"], f["region_id"])
+        for f in findings
+        if f.get("kind") == "orphan_snapshot"
+    }
+    for bucket in buckets:
+        acct_key = bucket["account_key"]
+        rows = bucket_rows_map.get(acct_key) or []
+        if not rows:
+            continue
+        all_days = sorted({str(r.get("billing_date") or "") for r in rows if r.get("billing_date")})
+        # 当日小时账单刚出时，按天出账的产品（如 OSS 存储）最新日期还在昨日，因此取最近 2 个账单日防漏报
+        recent_active_days = set(all_days[-2:])
+        prod_mtd: dict[tuple[str, str], float] = {}
+        prod_per_day: dict[tuple[str, str], dict[str, float]] = {}
+        item_desc: dict[tuple[str, str], str] = {}
+        prod_name_map: dict[tuple[str, str], str] = {}
+        active_latest: set[tuple[str, str]] = set()
+        for row in rows:
+            iid = str(row.get("instance_id") or "").strip()
+            pcode = str(row.get("product_code") or "").strip().lower()
+            pname = str(row.get("product_name") or "").strip()
+            key_id = iid or (f"{pcode}-account" if pcode else "")
+            if not key_id:
+                continue
+            comp = (key_id, pcode)
+            pay = float(row.get("pretax_amount") or 0.0)
+            day = str(row.get("billing_date") or "")
+            if day.startswith(cycle):
+                prod_mtd[comp] = prod_mtd.get(comp, 0.0) + pay
+            if day:
+                prod_per_day.setdefault(comp, {})
+                prod_per_day[comp][day] = prod_per_day[comp].get(day, 0.0) + pay
+            if pay > 1e-9:
+                label = str(row.get("billing_item") or row.get("item_name") or "").strip()
+                if label:
+                    item_desc[comp] = label
+                if pname:
+                    prod_name_map[comp] = pname
+                if day in recent_active_days:
+                    active_latest.add(comp)
+
+        for (iid, pcode), mtd_val in prod_mtd.items():
+            if mtd_val <= 1e-4:
+                continue
+            if iid in monitored_by_iid:
+                continue
+            if (acct_key, iid) in reported_ids:
+                continue
+            pname = prod_name_map.get((iid, pcode), "")
+            if pcode == "snapshot" and (acct_key, iid) in reported_snapshot_regions:
+                continue
+            # 只提示仍在最近账单日持续扣费的未纳管项，避免把已释放历史账单当成现存隐患
+            if (iid, pcode) not in active_latest:
+                continue
+            dmap = prod_per_day.get((iid, pcode)) or {}
+            rec_days = sorted(dmap)[-7:]
+            daily = (sum(dmap[d] for d in rec_days) / len(rec_days)) if rec_days else 0.0
+            monthly = round(daily * month_days, 4)
+            region_match = _REGION_ID_RE.search(iid)
+            region_id = region_match.group(1).lower() if region_match else ""
+            is_oss = (
+                pcode == "oss"
+                or "oss" in pname.lower()
+                or "对象存储" in pname
+                or "object storage" in pname.lower()
+            )
+            if is_oss:
+                findings.append(
+                    {
+                        "id": f"{acct_key}:{region_id or 'oss'}:oss_billing:{iid}",
+                        "kind": "oss_billing",
+                        "account_key": acct_key,
+                        "account_label": bucket["account_label"],
+                        "site": bucket["site"],
+                        "currency": bucket["currency"],
+                        "region_id": region_id,
+                        "resource_id": iid,
+                        "title": f"OSS 对象存储 · {item_desc.get((iid, pcode)) or '存储/请求费用'}",
+                        "subtitle": iid,
+                        "detail": (
+                            f"本月账单已实付 {mtd_val:.2f} {bucket['currency']} 且仍在持续扣费；"
+                            "常见于上传自定义镜像后遗留的 OSS 文件/Bucket（面板未申请 OSS 权限，请前往阿里云 OSS 控制台核查清理）"
+                        ),
+                        "monthly_loss": monthly,
+                        "cost_source": "bill",
+                        "free_tier": False,
+                        "mtd": round(mtd_val, 4),
+                        "action": "",
+                        "action_label": "OSS 控制台核查",
+                        "protected": True,
+                        "require_confirm_id": False,
+                        "meta": {"product_code": "oss", "billing_item": item_desc.get((iid, pcode)) or ""},
+                    }
+                )
+            else:
+                prod_label = pname or (pcode.upper() if pcode else "按量资源")
+                findings.append(
+                    {
+                        "id": f"{acct_key}:{region_id or 'global'}:billed_orphan:{pcode or 'res'}:{iid}",
+                        "kind": "billed_orphan",
+                        "account_key": acct_key,
+                        "account_label": bucket["account_label"],
+                        "site": bucket["site"],
+                        "currency": bucket["currency"],
+                        "region_id": region_id,
+                        "resource_id": iid,
+                        "title": f"账单未纳管扣费 · {prod_label}（{item_desc.get((iid, pcode)) or '按量计费'}）",
+                        "subtitle": iid,
+                        "detail": f"本月账单已实付 {mtd_val:.2f} {bucket['currency']} 且最近账单日仍在持续扣费，未在面板纳管",
+                        "monthly_loss": monthly,
+                        "cost_source": "bill",
+                        "free_tier": False,
+                        "mtd": round(mtd_val, 4),
+                        "action": "",
+                        "action_label": "控制台核查",
+                        "protected": True,
+                        "require_confirm_id": False,
+                        "meta": {"product_code": pcode, "billing_item": item_desc.get((iid, pcode)) or ""},
+                    }
+                )
+
+    kind_order = {
+        "idle_eip": 0,
+        "unattached_disk": 1,
+        "keep_charging": 2,
+        "oss_billing": 3,
+        "billed_orphan": 4,
+        "orphan_snapshot": 5,
+    }
+    findings.sort(
+        key=lambda f: (
+            1 if f.get("free_tier") else 0,
+            kind_order.get(str(f.get("kind") or ""), 9),
+            -float(f.get("monthly_loss") or 0.0),
+            str(f.get("resource_id") or ""),
+        )
+    )
+
+    result = _summarize(
+        findings,
+        warnings,
+        scanned_at=int(time.time()),
+        accounts_scanned=len(buckets),
+        regions_scanned=region_pairs,
+    )
+    with _audit_lock:
+        _last_audit = result
+    return result
+
+
+def _find_cred(account_key: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    for bucket in _account_buckets():
+        if account_key == bucket["account_key"] or account_key in bucket["keys"]:
+            cred = repo.get_server(bucket["server_id"], decrypt_secret=True)
+            if not cred or not cred.get("secret_configured"):
+                raise ValueError("该账号凭据未配置或无法解密")
+            return cred, bucket
+    raise ValueError("未找到对应的阿里云账号凭据")
+
+
+def execute_action(payload: dict[str, Any]) -> dict[str, Any]:
+    """执行单项隐形扣费清理动作，并从缓存体检结果中移除对应项。"""
+    global _last_audit
+    action = str(payload.get("action") or "").strip()
+    account_key = str(payload.get("account_key") or "").strip()
+    region_id = str(payload.get("region_id") or "").strip()
+    resource_id = str(payload.get("resource_id") or "").strip()
+    confirm_id = str(payload.get("confirm_id") or "").strip()
+
+    if action not in ("release_eip", "delete_disk", "delete_snapshot", "switch_stop_charging"):
+        raise ValueError("不支持的清理操作")
+    if not account_key or not region_id or not resource_id:
+        raise ValueError("缺少账号、地域或资源 ID")
+
+    # 不可逆数据删除强制核对资源 ID
+    if action in ("delete_disk", "delete_snapshot") and confirm_id != resource_id:
+        raise ValueError("请输入完整的资源 ID 以确认不可逆删除操作")
+
+    cred, bucket = _find_cred(account_key)
+    message = ""
+    if action == "release_eip":
+        if resource_id in _protected_eip_ids():
+            raise ValueError("该 EIP 正处于换 IP 回退保留状态，请通过实例卡片的「释放旧 IP」处理")
+        scoped = {**cred, "region_id": region_id}
+        if not aliyun.settings.DRY_RUN:
+            info = aliyun.describe_eip(scoped, allocation_id=resource_id)
+            if info is not None:
+                if str(info.get("Status") or "") != "Available":
+                    raise ValueError(f"EIP 当前状态为 {info.get('Status')}，仅支持释放未绑定（Available）的 EIP")
+                if str(info.get("BandwidthPackageId") or "").strip():
+                    raise ValueError("该 EIP 仍在共享带宽包中，请先在控制台移出共享带宽包后再释放")
+        aliyun.release_eip(scoped, resource_id)
+        message = f"已安全释放闲置 EIP {resource_id}"
+        ev_title = messages.ev("释放闲置 EIP", messages.obj_server(bucket["account_label"]))
+        ev_lead = "已释放"
+    elif action == "delete_disk":
+        aliyun.delete_disk(cred, region_id, resource_id)
+        message = f"已安全删除未挂载云盘 {resource_id}"
+        ev_title = messages.ev("删除未挂载云盘", messages.obj_server(bucket["account_label"]))
+        ev_lead = "已删除"
+    elif action == "delete_snapshot":
+        aliyun.delete_snapshot(cred, region_id, resource_id)
+        message = f"已安全删除孤儿快照 {resource_id}"
+        ev_title = messages.ev("删除孤儿快照", messages.obj_server(bucket["account_label"]))
+        ev_lead = "已删除"
+    else:
+        message = aliyun.switch_instance_stop_charging(cred, region_id, resource_id)
+        ev_title = messages.ev("切换节省停机", messages.obj_server(bucket["account_label"]))
+        ev_lead = "已切换"
+
+    ev_id = repo.add_event(
+        "cost_audit",
+        ev_title,
+        f"{ev_lead} / {resource_id} · {region_id}",
+    )
+    repo.add_event_progress(ev_id, f"费用排雷定位资源：{resource_id}（{region_id}）")
+    repo.add_event_progress(ev_id, message)
+    repo.finish_event(ev_id, "done")
+
+    with _audit_lock:
+        if _last_audit is not None:
+            remaining = [
+                item
+                for item in (_last_audit.get("items") or [])
+                if not (
+                    str(item.get("resource_id") or "") == resource_id
+                    and str(item.get("region_id") or "") == region_id
+                    and str(item.get("action") or "") == action
+                )
+            ]
+            _last_audit = _summarize(
+                remaining,
+                list(_last_audit.get("warnings") or []),
+                scanned_at=int(_last_audit.get("scanned_at") or time.time()),
+                accounts_scanned=int(_last_audit.get("accounts_scanned") or 0),
+                regions_scanned=int(_last_audit.get("regions_scanned") or 0),
+            )
+        updated = json.loads(json.dumps(_last_audit)) if _last_audit is not None else None
+
+    return {"ok": True, "message": message, "audit": updated}

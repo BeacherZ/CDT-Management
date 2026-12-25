@@ -76,9 +76,11 @@ _SECRET_KEYS = (
     "ddns_cf_key",
     "ddns_ali_access_key_secret",
     "ddns_dnspod_secret_key",
+    "ddns_webhook_url",
     "ddns_webhook_headers",
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"(?i)\b(AccessKeyId|Signature|SecurityToken|token|secret)=([^&\s'\"]+)")
 
 
 def safe_error(exc: Exception | str, config: dict[str, str] | None = None) -> str:
@@ -93,13 +95,16 @@ def safe_error(exc: Exception | str, config: dict[str, str] | None = None) -> st
         value = str(cfg.get(key) or "").strip()
         if len(value) >= 4:
             text = text.replace(value, "***")
-    # 配置里没带 token（草稿为空、或异常来自别的渠道）时，兜底打码 /bot<token>/ 路径
+    # 配置里没带 token（草稿为空、或异常来自别的渠道）时，兜底打码 /bot<token>/ 与签名查询参数
     text = _BOT_PATH_RE.sub(r"\1***", text)
+    text = _QUERY_SECRET_RE.sub(r"\1=***", text)
     return text[:300]
 
 
 def send_all(config: dict[str, str], message: Message) -> dict[str, str]:
     """逐个渠道发送，返回 {渠道: 结果}。换班通知里要回显这个结果。"""
+    if config.get("notify_enabled", "1") != "1":
+        return {}
     results: dict[str, str] = {}
     for channel in enabled_channels(config):
         try:

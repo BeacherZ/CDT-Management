@@ -1078,10 +1078,16 @@ export default function GroupDialog({
     const monthDaysTotal = costAdvice?.month_days ?? monthDays
     const allowed =
       member.recommended_month_hours ?? rec * monthDaysTotal
-    const over =
-      est !== null && member.target_line !== null
+    const isInstanceTarget = member.target_source === 'instance'
+    const over = isInstanceTarget
+      ? est !== null && member.target_line !== null
         ? est > member.target_line + 0.0005
         : plan.openHours > allowed + 0.5
+      : member.target_line !== null
+        ? acct.feasible === false ||
+          plan.openHours > allowed + 0.5 ||
+          (est !== null && est > member.target_line + 0.0005)
+        : false
     const fullMonth = plan.spanStart <= 1 && plan.spanEnd >= monthDaysTotal
     const spanLabel = fullMonth
       ? `整月（1–${monthDaysTotal} 日）`
@@ -1402,7 +1408,11 @@ export default function GroupDialog({
         </div>
         <div className="cost-advice-note">
           按费用分析模块最新数据分析
-          {firstCutoff !== null ? ` · 今日账本截至 ${clockText(firstCutoff)}` : ''}
+          {firstCutoff !== null
+            ? firstCutoff > 0
+              ? ` · 今日账本截至 ${clockText(firstCutoff)}`
+              : ' · 今日账单未出，按全天推算'
+            : ''}
           ，一行一个实例：填排班表前给建议，填完自动给出结论。
         </div>
         {costError ? (

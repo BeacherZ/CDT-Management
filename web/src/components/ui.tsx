@@ -91,9 +91,9 @@ export function groupStateTone(state: string): Tone {
   return 'gray'
 }
 
-/** 只在「正在动」的状态上闪，静态状态闪起来像在报警 */
+/** 运行中与换班进行中均带呼吸脉冲圆点 */
 export function groupStatePulse(state: string): boolean {
-  return state === 'switching'
+  return state === 'switching' || state === 'scheduled'
 }
 
 /* -------------------------------------------------------------- 归属图标 */
@@ -362,6 +362,7 @@ const modalStack: symbol[] = []
 
 export function Modal({
   title,
+  titleExtra,
   icon,
   onClose,
   children,
@@ -369,6 +370,7 @@ export function Modal({
   wide = false,
 }: {
   title: string
+  titleExtra?: ReactNode
   icon?: ReactNode
   onClose: () => void
   children: ReactNode
@@ -413,6 +415,7 @@ export function Modal({
         <div className="modal-head">
           {icon}
           <h3>{title}</h3>
+          {titleExtra}
           <button type="button" className="btn ghost icon sm close" onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>

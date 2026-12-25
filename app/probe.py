@@ -29,13 +29,20 @@ import hashlib
 import logging
 import math
 import secrets
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import repo
+from . import aliyun, messages, repo
 
 log = logging.getLogger("cdt-management.probe")
+
+# 心跳期间自动核对阿里云公网口径（独立 EIP vs 共享带宽包）的最小间隔（秒）
+NET_MODE_SYNC_TTL = 5 * 60
+_net_mode_lock = threading.Lock()
+_net_mode_last_check: dict[int, float] = {}
+_net_mode_inflight: set[int] = set()
 
 # CDT 免费额度按北京时间自然月重置，与面板时区解耦（见模块注释）。
 CDT_TZ = ZoneInfo("Asia/Shanghai")
@@ -61,6 +68,113 @@ MAX_BYTES = 2 * 1024 ** 5
 def normalize_net_mode(value: Any) -> str:
     mode = str(value or "").strip()
     return mode if mode in NET_MODES else DEFAULT_NET_MODE
+
+
+def net_mode_from_bandwidth_type(bw_type: str) -> str | None:
+    """把阿里云带宽归属映射成探针计费口径；未知/停机无公网时返回 None（保持原值）。"""
+    kind = str(bw_type or "").strip()
+    if kind == "shared_bw":
+        return "shared_bw"
+    if kind in ("eip", "public_ip"):
+        return "eip"
+    return None
+
+
+def apply_detected_net_mode(
+    server: dict[str, Any],
+    bw_type: str,
+    *,
+    bw_pkg: str = "",
+    record_event: bool = True,
+) -> str:
+    """按阿里云返回的真实带宽归属同步实例的 net_mode；仅在真实发生变化时写库并落事件。"""
+    server_id = int(server["id"])
+    current_mode = normalize_net_mode(server.get("net_mode"))
+    detected = net_mode_from_bandwidth_type(bw_type)
+    if not detected or detected == current_mode:
+        return current_mode
+    repo.set_net_mode(server_id, detected)
+    log.info(
+        "探针公网计费口径已自动同步 server=%s: %s -> %s",
+        server_id,
+        current_mode,
+        detected,
+    )
+    if record_event and str(server.get("probe_token_hash") or ""):
+        label = str(server.get("label") or f"#{server_id}")
+        reason = (
+            f"检测到 EIP 已加入共享带宽包{f'（{bw_pkg}）' if bw_pkg else ''}，自动切为出入取大"
+            if detected == "shared_bw"
+            else "检测到公网已不在共享带宽包内，自动切为仅计出方向"
+        )
+        ev_id = repo.add_event(
+            "system",
+            messages.ev("公网计费口径已自动同步", messages.obj_server(label)),
+            f"已切换 / {MODE_LABELS[current_mode]} → {MODE_LABELS[detected]}",
+            server_id=server_id,
+            level="info",
+        )
+        repo.add_event_progress(ev_id, reason)
+        repo.finish_event(ev_id, "done")
+    return detected
+
+
+def sync_net_mode(server_id: int, *, force: bool = False, record_event: bool = True) -> str:
+    """实时向阿里云核对该实例是独立 EIP 还是共享带宽包，并自动同步 net_mode。"""
+    now = time.time()
+    with _net_mode_lock:
+        last = _net_mode_last_check.get(server_id, 0.0)
+        if not force and now - last < NET_MODE_SYNC_TTL:
+            row = repo.get_server(server_id)
+            return normalize_net_mode(row.get("net_mode") if row else DEFAULT_NET_MODE)
+        _net_mode_last_check[server_id] = now
+
+    server = repo.get_server(server_id, decrypt_secret=True)
+    if server is None:
+        return DEFAULT_NET_MODE
+    current_mode = normalize_net_mode(server.get("net_mode"))
+    if not server.get("access_key_secret") or not server.get("instance_id"):
+        return current_mode
+    try:
+        info = aliyun.get_instance(server)
+        bw_mbps, bw_type, bw_pkg = aliyun.get_instance_bandwidth(server, info)
+        if bw_mbps > 0 or bw_type:
+            repo.update_server_runtime(
+                server_id,
+                bandwidth_mbps=bw_mbps,
+                bandwidth_type=bw_type,
+                bandwidth_package_id=bw_pkg,
+            )
+        return apply_detected_net_mode(
+            server, bw_type, bw_pkg=bw_pkg, record_event=record_event
+        )
+    except Exception as exc:  # noqa: BLE001 - 核对失败绝不影响探针安装与上报主流程
+        log.debug("自动核对公网计费口径跳过 server=%s: %s", server_id, exc)
+        return current_mode
+
+
+def maybe_sync_net_mode_async(server_id: int) -> None:
+    """探针心跳回调触发的非阻塞口径核对（每 5 分钟至多查一次阿里云，零阻塞心跳响应）。"""
+    now = time.time()
+    with _net_mode_lock:
+        if server_id in _net_mode_inflight:
+            return
+        if now - _net_mode_last_check.get(server_id, 0.0) < NET_MODE_SYNC_TTL:
+            return
+        _net_mode_inflight.add(server_id)
+
+    def _run() -> None:
+        try:
+            sync_net_mode(server_id, force=True, record_event=True)
+        finally:
+            with _net_mode_lock:
+                _net_mode_inflight.discard(server_id)
+
+    threading.Thread(
+        target=_run,
+        name=f"probe-netmode-{server_id}",
+        daemon=True,
+    ).start()
 
 
 def cdt_month(now: float | None = None) -> str:
@@ -323,10 +437,10 @@ def apply(
     }
 
 
-def describe(server: dict[str, Any]) -> dict[str, Any]:
+def describe(server: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     """探针状态，给实例设置里那块卡片用。"""
     enabled = bool(str(server.get("probe_token_hash") or "").strip())
-    value = current(server)
+    value = current(server, now=now)
     last = int(server.get("probe_last_at") or 0)
     if not enabled:
         state = "disabled"

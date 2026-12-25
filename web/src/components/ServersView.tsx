@@ -181,7 +181,6 @@ export default function ServersView({
     activeKey === 'all'
       ? servers
       : servers.filter((server) => ownerKeyOf(ownerOf(server)) === activeKey)
-  const idleCount = counted.get('free') ?? 0
 
   function handleDrop(targetId: number) {
     if (dragId === null || dragId === targetId) {
@@ -214,11 +213,10 @@ export default function ServersView({
     <>
       <div className="page-head">
         <div>
-          <h1>实例</h1>
+          <h1>实例管理</h1>
           <p>
             这里登记的是「阿里云账号 + 一台 ECS 实例」。AccessKey Secret 用本机主密钥加密后存
             SQLite，界面上不显示，只在编辑弹窗里能换。
-            {idleCount > 0 && ` 其中 ${idleCount} 台是闲散机器，可以直接手动开关机。`}
           </p>
         </div>
         <div className="page-actions">
@@ -753,6 +751,11 @@ function CostRow({
           <b className={billing.monthly_cost === null ? 'dim' : ''}>
             {money(billing.monthly_cost, billing.currency)}
           </b>
+          {billing.projected_cost != null && (
+            <span className="cost-proj tabular" title="预测本月总费用">
+              预测 {money(billing.projected_cost, billing.projected_currency || billing.currency)}
+            </span>
+          )}
         </span>
         <span className="cost-item">
           <span className="cost-key">余额</span>
@@ -782,19 +785,29 @@ function CostRow({
 
   return (
     <div className="cost-row">
-      <span className="cost-item" title={hint}>
-        <span className="cost-key">本月</span>
-        <b className={billing.monthly_cost === null ? 'dim' : ''}>
-          {money(billing.monthly_cost, billing.currency)}
-        </b>
-      </span>
-      <span className="cost-item" title={hint}>
-        <span className="cost-key">余额</span>
-        <b className={billing.balance === null ? 'dim' : ''}>
-          {balanceText(billing)}
-        </b>
-      </span>
-      {/* 尾部：告警图标和刷新按钮合成一格，贴着右边缘，余额才好落在正中间 */}
+      <div className="cost-metrics">
+        <span className="cost-item" title={hint}>
+          <span className="cost-key">本月</span>
+          <b className={billing.monthly_cost === null ? 'dim' : ''}>
+            {money(billing.monthly_cost, billing.currency)}
+          </b>
+        </span>
+        {billing.projected_cost != null && (
+          <span className="cost-item" title="预测本月总费用">
+            <span className="cost-key">预测</span>
+            <b className="cost-proj-val">
+              {money(billing.projected_cost, billing.projected_currency || billing.currency)}
+            </b>
+          </span>
+        )}
+        <span className="cost-item" title={hint}>
+          <span className="cost-key">余额</span>
+          <b className={billing.balance === null ? 'dim' : ''}>
+            {balanceText(billing)}
+          </b>
+        </span>
+      </div>
+      {/* 尾部：告警图标和刷新按钮合成一格，贴着右边缘 */}
       <span className="cost-tail">
         {failed && (
           <AlertTriangle

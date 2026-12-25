@@ -825,6 +825,8 @@ export default function DNSView({
             return (
               <div
                 className={`card dns-row${live ? ' is-live' : ''}${
+                  !target ? ' is-unbound' : ''
+                }${
                   dragRecord === record.record ? ' dragging' : ''
                 }${overRecord === record.record ? ' drag-over' : ''}`}
                 key={record.record}
@@ -854,7 +856,10 @@ export default function DNSView({
               >
                 <div className="dns-col-domain">
                   <GripVertical size={13} className="drag-handle" aria-hidden />
-                  <Globe2 size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
+                  <Globe2
+                    size={15}
+                    style={{ color: target ? 'var(--accent)' : 'var(--text-muted)', flex: 'none' }}
+                  />
                   <code className="dns-name" title={mask.domain(record.record)}>
                     {mask.domain(record.record)}
                   </code>

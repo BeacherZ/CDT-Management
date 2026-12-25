@@ -2385,6 +2385,8 @@ class Engine:
                     label = "当班未就绪，故障转移"
                 elif failover_reason == "traffic":
                     label = "当班超限，故障转移"
+                elif failover_reason == "netprobe":
+                    label = "当班三网阻断，故障转移"
                 else:
                     label = "故障转移"
                 kind = "shift_failover"
@@ -3372,6 +3374,103 @@ class Engine:
         self._manual_event(group_id, slot_key, group.get("name") or "", current_member, next_member)
         return self.reconcile_group(repo.get_group(group_id) or group, config, now, now_ts)
 
+    def failover_switch(
+        self, group_id: int, server_id: int, *, reason: str = "netprobe"
+    ) -> dict[str, Any]:
+        """由外部健康检测（如反向探针确认三网阻断）触发组内故障转移。
+
+        走正式的 failover 状态机（failover=1 / failover_from / failover_reason），
+        切换落位后按 notify_on_failover 推送标准「CDT 故障转移报告」，而非手动换班报告。
+        """
+        if not self._lock.acquire(timeout=30):
+            raise ValueError("后台正在同步，请稍后再试")
+        group_locked = False
+        try:
+            group = repo.get_group(group_id)
+            if group is None or not group.get("enabled"):
+                raise ValueError("换班组不存在或未启用")
+            self._clear_awaiting(group_id)
+            if not self._group_lock(group_id, timeout=_GROUP_LOCK_TIMEOUT):
+                raise ValueError("该换班组正在后台同步，请稍后重试")
+            group_locked = True
+            config = repo.get_settings()
+            now = dt.datetime.now(_timezone(config.get("timezone") or "Asia/Shanghai"))
+            now_ts = now.timestamp()
+
+            members = active_members(group)
+            if len(members) < 2:
+                raise ValueError("组内启用的成员不足两台")
+            picked = actual_duty(group, now_ts)
+            if picked is None:
+                raise ValueError("当前无有效当班成员")
+            current_member, shift_start = picked
+            if int(current_member["server_id"]) != int(server_id):
+                raise ValueError("该实例已非当前当班，无需故障转移")
+            slot_key = str(shift_start)
+
+            # 按 position 顺序找下一台未超限的备用成员（排除故障当班本身）
+            current_index = next(
+                (i for i, m in enumerate(members) if int(m["server_id"]) == int(server_id)),
+                -1,
+            )
+            ordered = [
+                members[(current_index + offset) % len(members)]
+                for offset in range(1, len(members))
+            ]
+            next_member = None
+            for cand in ordered:
+                srv = repo.get_server(int(cand["server_id"]))
+                if srv is not None and not _over_threshold(srv):
+                    next_member = cand
+                    break
+            if next_member is None:
+                raise ValueError("组内其他成员均已达到流量阈值，无可用备机")
+
+            name = str(group.get("name") or "")
+            from_label = str(current_member.get("label") or server_id)
+            to_label = str(next_member.get("label") or next_member["server_id"])
+
+            for stale in repo.running_events(group_id, _GROUP_EVENT_KINDS):
+                stale_id = int(stale["id"])
+                repo.add_event_progress(
+                    stale_id, f"已被三网阻断故障转移取代（改由 {to_label} 接班）"
+                )
+                repo.finish_event(stale_id, "done")
+
+            event_id = repo.add_event(
+                "shift_failover",
+                messages.ev("当班三网阻断，故障转移中", messages.obj_group(name)),
+                f"等待接管到位（{to_label}，原当班 {from_label}）",
+                level="warning",
+                group_id=group_id,
+                server_id=int(server_id),
+                status="running",
+            )
+            repo.add_event_progress(
+                event_id, f"反向探针确认 {from_label} 三网阻断，触发组内故障转移 → {to_label}"
+            )
+            # 清掉本班次旧的结算去重标记，保证本次故障转移落位后会正常发出故障转移报告
+            repo.clear_flag(f"settled:{group_id}:{slot_key}")
+            repo.upsert_run(
+                group_id,
+                slot_key,
+                phase=PHASE_SWITCHING,
+                stage="",
+                duty_server_id=int(next_member["server_id"]),
+                failover=1,
+                manual=0,
+                failover_from=int(server_id),
+                failover_reason=reason,
+                event_id=event_id,
+                dns_before=dns_snapshot(group_id, int(next_member["server_id"])),
+                started_at=int(now_ts),
+            )
+            return self.reconcile_group(repo.get_group(group_id) or group, config, now, now_ts)
+        finally:
+            if group_locked:
+                self._group_unlock(group_id)
+            self._lock.release()
+
     def _group_of_server(self, server_id: int) -> int:
         """这台机器被哪个**启用**的换班组接管；没有就返回 0。
 
@@ -4319,6 +4418,28 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     # 「沿用旧值」或「月初 0」，这里不再区分来源。
     traffic = probe.merge(api_traffic, probe_gb)
     info = aliyun.get_instance(server)
+    disk_gb = info.disk_gb
+    if disk_gb <= 0 and (int(server.get("disk_gb") or 0) <= 0 or not with_traffic):
+        disk_gb = aliyun.get_instance_disk_gb(server, info.region_id or str(server.get("region_id") or ""))
+    ip_changed = bool(info.public_ip and info.public_ip != str(server.get("public_ip") or ""))
+    need_bw_detail = bool(
+        info.eip_id
+        and (
+            not server.get("bandwidth_type")
+            or int(server.get("bandwidth_mbps") or 0) <= 0
+            or ip_changed
+            or not with_traffic
+        )
+    )
+    if need_bw_detail:
+        bw_mbps, bw_type, bw_pkg = aliyun.get_instance_bandwidth(server, info)
+        probe.apply_detected_net_mode(server, bw_type, bw_pkg=bw_pkg, record_event=True)
+    elif info.eip_id:
+        # 常规 60 秒对账跳过 DescribeEipAddresses 时，不拿 DescribeInstances 的粗略 EIP 信息
+        # 覆盖掉已入库的共享带宽包（shared_bw / cbwp-* / 共享峰值）
+        bw_mbps, bw_type, bw_pkg = None, None, None
+    else:
+        bw_mbps, bw_type, bw_pkg = info.bandwidth_mbps, info.bandwidth_type, info.bandwidth_package_id
     repo.update_server_runtime(
         int(server["id"]),
         traffic=traffic,
@@ -4328,6 +4449,12 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
         stopped_mode=info.stopped_mode,
         public_ip=info.public_ip,
         region_id=info.region_id,
+        cpu_cores=info.cpu,
+        memory_mb=info.memory_mb,
+        disk_gb=disk_gb,
+        bandwidth_mbps=bw_mbps,
+        bandwidth_type=bw_type,
+        bandwidth_package_id=bw_pkg,
     )
     # 空读数不落样本：曲线里插一个假 0 会让人以为流量掉了，实际只是没读上来。
     if with_traffic and not empty_reading:

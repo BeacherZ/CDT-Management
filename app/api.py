@@ -23,10 +23,13 @@ from . import (
     balance,
     billing,
     cost,
+    cost_audit,
+    db,
     ddns,
     dns,
     eip,
     messages,
+    netprobe,
     notify,
     owners,
     probe,
@@ -485,8 +488,8 @@ LOGIN_MAX_FAILURES = 8
 _LOGIN_BACKUP_FACTOR = 8
 
 # 概览页的事件窗口：一次最多给这么多条。前端先露 8 条，
-# 剩下的点「显示更多事件」再展开，不用每次翻页都重新请求。
-OVERVIEW_EVENT_LIMIT = 20
+# 总览页最近事件固定展示最近 8 条；要翻更多历史事件走「事件报告」页（/api/v1/events）。
+OVERVIEW_EVENT_LIMIT = 8
 
 
 # --------------------------------------------------------------------------
@@ -894,10 +897,17 @@ def server_summary(
         "traffic_api_gb": _opt_gb(server.get("traffic_api_gb")),
         "traffic_probe_gb": _opt_gb(server.get("traffic_probe_gb")),
         "probe": probe.describe(server),
+        "net_probe": netprobe.describe_server(server),
         "instance_status": server.get("instance_status") or "Unknown",
         "stop_mode": repo.normalize_stop_mode(server.get("stop_mode")),
         "stopped_mode": server.get("stopped_mode") or "",
         "public_ip": server.get("public_ip") or "",
+        "cpu_cores": int(server.get("cpu_cores") or 0),
+        "memory_mb": int(server.get("memory_mb") or 0),
+        "disk_gb": int(server.get("disk_gb") or 0),
+        "bandwidth_mbps": int(server.get("bandwidth_mbps") or 0),
+        "bandwidth_type": str(server.get("bandwidth_type") or ""),
+        "bandwidth_package_id": str(server.get("bandwidth_package_id") or ""),
         "traffic_checked_at": server.get("traffic_checked_at") or 0,
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),
@@ -1340,8 +1350,9 @@ def register(app: FastAPI) -> None:
                 "telegram": "telegram" in channels,
                 "email": "email" in channels,
                 "webhook": "webhook" in channels,
+                "bark": "bark" in channels,
             },
-            # 概览页的事件窗口，最近 20 条；要翻更早的走 /api/v1/events（可传 limit）
+            # 概览页的事件窗口，固定最近 8 条；要翻更早的走 /api/v1/events（可传 limit）
             "events": repo.list_events(limit=OVERVIEW_EVENT_LIMIT),
         }
 
@@ -1449,6 +1460,162 @@ def register(app: FastAPI) -> None:
     def server_samples(server_id: int, hours: int = 72, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         return {"items": repo.list_samples(server_id, max(1, min(hours, 720)))}
 
+    @app.get("/api/v1/traffic/summary")
+    def traffic_summary(range: str = "month", user: str = Depends(require_admin)):  # noqa: ANN202, ARG001, A002
+        """总览页流量全景图：按 24h（3h增量）/ 7d（日增量）/ month（本月累计）返回真实多实例分桶曲线。"""
+        cfg = repo.get_settings()
+        tz = _timezone(cfg.get("timezone") or "Asia/Shanghai")
+        now_dt = dt.datetime.now(tz)
+        now_ts = int(now_dt.timestamp())
+        kind = range if range in ("24h", "7d", "month") else "month"
+        if kind == "24h":
+            step_sec = 3 * 3600
+            buckets = 8
+            start_ts = now_ts - buckets * step_sec
+            edges = [start_ts + (i + 1) * step_sec for i in range(buckets)]
+            labels = [dt.datetime.fromtimestamp(t, tz).strftime("%H:%M") for t in edges]
+            query_from = start_ts - 86400
+            mode = "delta"
+        elif kind == "7d":
+            buckets = 7
+            today_end = now_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+            edges = [
+                int((today_end - dt.timedelta(days=buckets - 1 - i)).timestamp())
+                for i in range(buckets)
+            ]
+            edges[-1] = now_ts
+            start_ts = int((now_dt.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=buckets - 1)).timestamp())
+            labels = [
+                "今日" if i == buckets - 1 else dt.datetime.fromtimestamp(t, tz).strftime("%m-%d")
+                for i, t in enumerate(edges)
+            ]
+            query_from = start_ts - 86400
+            mode = "delta"
+        else:
+            month_start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            start_ts = int(month_start.timestamp())
+            span = max(1, now_dt.day)
+            if span <= 5:
+                day_nums = list(range(1, span + 1))
+            else:
+                # 1 日 + 5 的倍数日 + 当日（与费用分析曲线横坐标节奏一致）
+                day_nums = sorted({1, span} | set(range(5, span, 5)))
+            edges = [
+                now_ts
+                if d == now_dt.day
+                else int(now_dt.replace(day=d, hour=23, minute=59, second=59, microsecond=0).timestamp())
+                for d in day_nums
+            ]
+            labels = [
+                "今日" if d == now_dt.day else f"{now_dt.month:02d}-{d:02d}"
+                for d in day_nums
+            ]
+            query_from = start_ts
+            mode = "cumulative"
+
+        servers = repo.list_servers()
+        rows = db.query(
+            "SELECT server_id, ts, used FROM traffic_samples WHERE ts>=? ORDER BY ts ASC",
+            (query_from,),
+        )
+        by_srv: dict[int, list[tuple[int, float]]] = {}
+        for r in rows:
+            by_srv.setdefault(int(r["server_id"]), []).append((int(r["ts"]), float(r["used"] or 0.0)))
+
+        series: list[dict[str, Any]] = []
+        has_history = False
+        period_total = 0.0
+        for s in servers:
+            sid = int(s["id"])
+            current_used = float(s.get("traffic_used") or 0.0)
+            pts = by_srv.get(sid) or []
+            values = [0.0 for _ in edges]
+            if mode == "cumulative":
+                # 本月累计：严格仅取本月样本（ts >= month_start），不拿上月值污染，不伪造线性斜坡
+                if pts:
+                    has_history = True
+                    idx = 0
+                    last_val = 0.0
+                    for bi, edge in enumerate(edges):
+                        while idx < len(pts) and pts[idx][0] <= edge:
+                            last_val = max(last_val, pts[idx][1])
+                            idx += 1
+                        values[bi] = round(last_val, 3)
+                    if values:
+                        values[-1] = round(max(values[-1], current_used), 3)
+                elif values:
+                    values[-1] = round(current_used, 3)
+                period_total += values[-1] if values else 0.0
+            else:
+                # 24h / 7d 真实区间增量：基于相邻真实采样点累增，正确处理跨月清零，绝不对首点做 val-0 假峰值
+                if len(pts) >= 2:
+                    anchor_ts: int | None = None
+                    anchor_val: float | None = None
+                    anchor_month: tuple[int, int] | None = None
+                    for t, v in pts:
+                        if t <= start_ts:
+                            anchor_ts = t
+                            anchor_val = v
+                            d = dt.datetime.fromtimestamp(t, tz)
+                            anchor_month = (d.year, d.month)
+                        else:
+                            break
+                    bi = 0
+                    sample_pairs = 0
+                    for t, v in pts:
+                        if t <= start_ts:
+                            continue
+                        while bi < len(edges) and t > edges[bi]:
+                            bi += 1
+                        if bi >= len(edges):
+                            break
+                        cur_dt = dt.datetime.fromtimestamp(t, tz)
+                        cur_month = (cur_dt.year, cur_dt.month)
+                        if anchor_val is None:
+                            # 窗口内首次观测作为基准点，避免把历史累计当成瞬间增量
+                            anchor_ts = t
+                            anchor_val = v
+                            anchor_month = cur_month
+                            continue
+                        sample_pairs += 1
+                        if v >= anchor_val:
+                            delta = v - anchor_val
+                            anchor_val = v
+                            anchor_ts = t
+                            anchor_month = cur_month
+                        elif anchor_month is not None and cur_month != anchor_month:
+                            # 跨月 CDT 计数器归零
+                            delta = v
+                            anchor_val = v
+                            anchor_ts = t
+                            anchor_month = cur_month
+                        else:
+                            # 探针与 API 小幅回摆不计负值，也不下调基准防止重复计数
+                            delta = 0.0
+                        values[bi] = round(values[bi] + delta, 3)
+                    # 把最新实时 traffic_used 相对末尾采样的增量补齐到最后一桶
+                    if anchor_val is not None and current_used > anchor_val:
+                        values[-1] = round(values[-1] + (current_used - anchor_val), 3)
+                    if sample_pairs > 0 or (anchor_ts is not None and any(v > 0 for v in values)):
+                        has_history = True
+                period_total += sum(values)
+            series.append(
+                {
+                    "server_id": sid,
+                    "label": s.get("label") or f"#{sid}",
+                    "used_gb": round(current_used, 3),
+                    "values": values,
+                }
+            )
+        return {
+            "range": kind,
+            "mode": mode,
+            "has_history": has_history,
+            "period_total_gb": round(period_total, 3),
+            "labels": labels,
+            "series": series,
+        }
+
     # -- 更换 IP -------------------------------------------------------
     # 预览只打一次阿里云接口、自己吞超时，所以永远 200：前端据 problem 字段提示重试，
     # 不再靠 HTTP 502 报错（经 Cloudflare 隧道时 502 会让弹窗整个失败）。
@@ -1493,12 +1660,14 @@ def register(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="实例不存在")
         raw, hashed = probe.make_token()
         repo.set_probe_token(server_id, hashed, raw)
+        # 生成令牌时自动向阿里云核对一次实例公网口径（独立 EIP / 共享带宽包），省去手工猜测
+        detected_mode = probe.sync_net_mode(server_id, force=True, record_event=False)
         # 明文入库：安装命令要能随时重新复制（重装系统、换机器都不用重置令牌）。
         return {
             "token": raw,
             "command": _probe_command(request, raw),
             "uninstall_command": _probe_command(request, raw, uninstall=True),
-            "net_mode": probe.normalize_net_mode(server.get("net_mode")),
+            "net_mode": detected_mode,
         }
 
     @app.get("/api/v1/servers/{server_id}/probe-command")
@@ -1547,6 +1716,8 @@ def register(app: FastAPI) -> None:
         走独立令牌鉴权，不走登录态 —— 脚本在别人的 VPS 上，没有 cookie。
         """
         server = _probe_auth(request)
+        # 安装脚本拉配置时强制核对一次阿里云真实口径，确保初始口径准确
+        effective_mode = probe.sync_net_mode(int(server["id"]), force=True, record_event=False)
         region = str(server.get("region_id") or "")
         # 官方接口最近一次读到的值，给安装脚本的「流量修正」交互当参考。
         # 原样给出、不四舍五入：接口给几位小数就显示几位。同时给一份字符串
@@ -1563,15 +1734,14 @@ def register(app: FastAPI) -> None:
             "pool": aliyun.pool_of(region),
             "quota_gb": float(server.get("quota_gb") or 0),
             "threshold_gb": float(server.get("threshold_gb") or 0),
-            "net_mode": probe.normalize_net_mode(server.get("net_mode")),
-            "net_mode_label": probe.MODE_LABELS[
-                probe.normalize_net_mode(server.get("net_mode"))
-            ],
+            "net_mode": effective_mode,
+            "net_mode_label": probe.MODE_LABELS[effective_mode],
             "month": probe.cdt_month(),
             "interval": PROBE_REPORT_INTERVAL,
             "api_gb": api_gb,
             "api_gb_text": "" if api_gb is None else repr(api_gb),
             "api_at": int(server.get("traffic_checked_at") or 0),
+            "net_probe": netprobe.agent_payload(server_id=int(server["id"])),
         }
 
     @app.post("/api/v1/probe/report")
@@ -1601,6 +1771,25 @@ def register(app: FastAPI) -> None:
         if throttled:
             # 只是省掉一次重复写库，回执照给真实读数。
             result["throttled"] = True
+        # 反向探针：不受 vnstat 流量去重节流影响，每次心跳都独立推进状态机并按单机开关下发最新目标
+        config = repo.get_settings()
+        has_np = payload.get("net_probe") is not None
+        try:
+            netprobe.note_heartbeat(
+                server_id,
+                capable=bool(has_np or payload.get("net_probe_v")),
+                now_ts=now,
+            )
+        except Exception:  # noqa: BLE001 - 探针能力标记异常绝不影响流量主链路
+            log.exception("反向探针能力标记记录异常 server=%s", server_id)
+        if has_np:
+            try:
+                result["net_probe_ack"] = netprobe.ingest(server, payload.get("net_probe"), config, now)
+            except Exception:  # noqa: BLE001 - 探针异常绝不能影响 vnstat 流量保护主链路
+                log.exception("反向探针上报处理异常 server=%s", server_id)
+        result["net_probe"] = netprobe.agent_payload(config, server_id=server_id)
+        # 心跳期非阻塞自动核对公网口径（每 5 分钟至多查一次阿里云），防止用户手动移入/移出共享带宽包导致口径漂移
+        probe.maybe_sync_net_mode_async(server_id)
         return result
 
     @app.post("/api/v1/probe/uninstall")
@@ -1767,6 +1956,59 @@ def register(app: FastAPI) -> None:
             raise ValueError("targets 必须是实例到目标上限的映射")
         cost.save_instance_targets(updates)
         return cost.snapshot()
+
+    @app.get("/api/v1/cost/audit")
+    def get_cost_audit(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return {"audit": cost_audit.last_result()}
+
+    @app.post("/api/v1/cost/audit/scan")
+    def scan_cost_audit(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        return {"audit": cost_audit.scan()}
+
+    @app.post("/api/v1/cost/audit/action")
+    def action_cost_audit(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        try:
+            return cost_audit.execute_action(payload)
+        except aliyun.AliyunError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    # -- 反向探针（模块）------------------------------------------------
+    @app.get("/api/v1/netprobe")
+    def get_netprobe(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return netprobe.snapshot()
+
+    @app.post("/api/v1/netprobe/settings")
+    def save_netprobe_settings(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        netprobe.save_config(payload)
+        repo.add_event("netprobe", messages.ev("反向探针配置已更新"), "已保存 / 探针参数将在下次心跳自动下发至已开启的实例")
+        return netprobe.snapshot()
+
+    @app.post("/api/v1/netprobe/servers/{server_id}/enabled")
+    def set_netprobe_server_enabled(
+        request: Request, server_id: int, payload: dict[str, Any], user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        require_csrf(request)
+        netprobe.set_server_enabled(server_id, bool(payload.get("enabled", False)))
+        return netprobe.snapshot()
+
+    @app.post("/api/v1/netprobe/servers/{server_id}/auto-heal")
+    def set_netprobe_server_auto_heal(
+        request: Request, server_id: int, payload: dict[str, Any], user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        require_csrf(request)
+        netprobe.set_server_auto_heal(server_id, bool(payload.get("auto_heal", True)))
+        return netprobe.snapshot()
+
+    @app.post("/api/v1/netprobe/servers/{server_id}/reset")
+    def reset_netprobe_server(
+        request: Request, server_id: int, user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        require_csrf(request)
+        netprobe.reset_server_state(server_id)
+        return netprobe.snapshot()
 
     # -- 换班组 ---------------------------------------------------------
     @app.get("/api/v1/groups")
@@ -1935,12 +2177,17 @@ def register(app: FastAPI) -> None:
         }
 
     @app.delete("/api/v1/dns/records/{record}")
-    def remove_dns_record(request: Request, record: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+    def remove_dns_record(
+        request: Request,
+        record: str,
+        local_only: int = 0,
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
         require_csrf(request)
         row = repo.get_dns_record(record)
         if row is None:
             raise HTTPException(status_code=404, detail="记录不存在")
-        removed = dns.remove_record(record, repo.get_settings())
+        removed = dns.remove_record(record, repo.get_settings(), local_only=bool(local_only))
         note = str((removed or {}).get("note") or "")
         detail = f"已删除 / {record}" + (f"（{note}）" if note else "")
         if row.get("target_kind"):
@@ -1988,9 +2235,6 @@ def register(app: FastAPI) -> None:
             # 外观：light / dark / system，实测值存在 settings 表里。
             # 未配置（老版本升级上来的库）默认「跟随系统」，不再写死浅色
             "theme": config.get("theme") or "system",
-            # 皮肤：classic（绿色沉浸）/ glass（蓝色玻璃）。未配置默认 classic，
-            # 老版本升级上来的库不会突然变成另一套 UI
-            "skin": config.get("skin") or "classic",
             # 隐私打码：实例 ID / IP / 域名以 * 脱敏，默认关闭
             "privacy_mask": config.get("privacy_mask") == "1",
             "timezone": config.get("timezone"),
@@ -2003,6 +2247,7 @@ def register(app: FastAPI) -> None:
             "billing_interval": config.get("billing_interval") or "600",
             "daily_report_enabled": config.get("daily_report_enabled") == "1",
             "daily_report_time": config.get("daily_report_time"),
+            "notify_enabled": config.get("notify_enabled", "1") == "1",
             "notify_on_shift": config.get("notify_on_shift") == "1",
             "notify_on_balance": config.get("notify_on_balance") == "1",
             "notify_on_balance_error": config.get("notify_on_balance_error") == "1",
@@ -2093,12 +2338,6 @@ def register(app: FastAPI) -> None:
             if text not in ("light", "dark", "system"):
                 raise ValueError("外观只能是 light / dark / system")
             updates["theme"] = text
-        skin = payload.get("skin")
-        if skin is not None:
-            text = str(skin).strip()
-            if text not in ("classic", "glass"):
-                raise ValueError("皮肤只能是 classic / glass")
-            updates["skin"] = text
         put_bool("privacy_mask", payload.get("privacy_mask"))
         if payload.get("traffic_threshold_pct") is not None:
             percent = _as_int(payload["traffic_threshold_pct"], "流量阈值百分比")
@@ -2146,6 +2385,7 @@ def register(app: FastAPI) -> None:
                 text = f"{hour:02d}:{minute:02d}"
             updates["daily_report_time"] = text
         for key in (
+            "notify_enabled",
             "notify_on_shift",
             "notify_on_balance",
             "notify_on_balance_error",
@@ -2330,8 +2570,11 @@ def register(app: FastAPI) -> None:
 
     # -- 事件 -----------------------------------------------------------
     @app.get("/api/v1/events")
-    def events(limit: int = 100, kind: str = "", level: str = "", user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        return {"items": repo.list_events(limit=max(1, min(limit, 500)), kind=kind, level=level)}
+    def events(limit: int = repo.MAX_EVENTS_KEEP, kind: str = "", level: str = "", user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return {
+            "items": repo.list_events(limit=max(1, min(limit, 500)), kind=kind, level=level),
+            "max_keep": repo.MAX_EVENTS_KEEP,
+        }
 
 
 # --------------------------------------------------------------------------

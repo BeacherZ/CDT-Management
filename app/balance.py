@@ -229,6 +229,7 @@ def _reason_text(reason: str) -> str:
         "new": "首次指派",
         "traffic": "当班流量到阈值",
         "stall": "当班多次拉起未成功",
+        "netprobe": "当班三网阻断",
         "manual": "手动均衡",
         "flow": "当班用量领先",
         "restart": "当班掉线后重新拉起",
@@ -258,6 +259,8 @@ def _settle_note(
         return f"当班已到阈值，改由 {label} 接班（{used_target:.2f} GB）"
     if reason == "stall":
         return f"当班多次拉起未成功，改由 {label} 接班（{used_target:.2f} GB）"
+    if reason == "netprobe":
+        return f"当班三网阻断，故障转移至 {label}（{used_target:.2f} GB）"
     if reason == "restart":
         return f"当班掉线，已重新拉起 {label}（{used_target:.2f} GB）"
     used_prev = _used(prev) if prev is not None else 0.0
@@ -935,14 +938,19 @@ def _finish_switch(
 
     # 三种结论各自一条事件，和换班的「换班完成 / 手动换班完成 / 故障转移」同构。
     # 以前只有一种「均衡完成」，故障转移看起来像正常轮换，事后翻事件分不出区别。
-    failover = reason in ("traffic", "stall")
+    failover = reason in ("traffic", "stall", "netprobe")
     manual = reason == "manual"
     recover = reason == "restart"
     new_group = reason == "new"
     if failover:
         # 换班的故障转移标题把原因写在结论里（「当班超限，故障转移」/「当班未就绪，
-        # 故障转移」）：标题末尾的括号固定留给对象，套两层括号读着更费劲。
-        cause = "当班未就绪" if reason == "stall" else "当班超限"
+        # 故障转移」/「当班三网阻断，故障转移」）：标题末尾的括号固定留给对象。
+        if reason == "stall":
+            cause = "当班未就绪"
+        elif reason == "netprobe":
+            cause = "当班三网阻断"
+        else:
+            cause = "当班超限"
         title = messages.ev(f"{cause}，故障转移", messages.obj_balance(str(group.get("name") or "")))
         kind = "balance_failover"
     elif manual:
@@ -1532,6 +1540,10 @@ def _open_event(group: dict[str, Any], pick: dict[str, Any], reason: str) -> int
         title = messages.ev("当班自动拉起中", messages.obj_balance_duty(name, label))
         detail = "等待运行到位"
         kind = "balance_recover"
+    elif reason == "netprobe":
+        title = messages.ev("当班三网阻断，故障转移中", messages.obj_balance(name))
+        detail = f"等待当班 {label} 到位"
+        kind = "balance_failover"
     else:
         title = messages.ev("均衡进行中", messages.obj_balance(name))
         detail = f"等待当班 {label} 到位"
@@ -1540,7 +1552,7 @@ def _open_event(group: dict[str, Any], pick: dict[str, Any], reason: str) -> int
         kind,
         title,
         detail,
-        level="warning" if recover else "info",
+        level="warning" if (recover or reason == "netprobe") else "info",
         status="running",
         group_id=group_id,
         server_id=int(pick["id"]),
@@ -1727,6 +1739,60 @@ def manual_switch(
                 "note": "当班已是用量最少的成员，无需切换",
             }
         # 冷却时间置零，让 _begin 立刻生效
+        repo.upsert_balance_state(group_id, last_switch_at=0)
+        state = repo.get_balance_state(group_id) or {}
+        return _begin(group, state, rows, config, now, pick, reason)
+
+
+def failover_switch(
+    group_id: int,
+    server_id: int,
+    config: dict[str, str] | None = None,
+    reason: str = "netprobe",
+) -> dict[str, Any]:
+    """由反向探针等外部健康检测触发的均衡组故障转移。
+
+    显式排除故障当班 `server_id`（即使它的累计流量目前最少也要切走），
+    并按 `reason="netprobe"` 走正式故障转移流程与 `notify_on_failover` 通知。
+    """
+    config = config or repo.get_settings()
+    group = repo.get_balance_group(group_id)
+    if group is None or not group.get("enabled"):
+        raise ValueError("均衡组不存在或未启用")
+    now = time.time()
+    with _lock:
+        state = repo.get_balance_state(group_id) or {}
+        if str(state.get("phase") or "") in ("starting", "switching", "settling"):
+            raise ValueError("均衡组正在切换中，请稍后再试")
+        if _load_settle(state):
+            raise ValueError("上一轮还在等成员状态到位，请稍后再试")
+        duty_id = int(state.get("duty_server_id") or 0)
+        if duty_id != int(server_id):
+            raise ValueError("该实例已非当前当班，无需故障转移")
+        members = [m for m in group.get("members") or [] if m.get("enabled")]
+        servers = {int(s["id"]): s for s in repo.list_servers(decrypt_secret=True)}
+        rows = []
+        for member in members:
+            server = servers.get(int(member["server_id"]))
+            if server is None:
+                continue
+            row = dict(server)
+            row["off_action"] = str(member.get("off_action") or "keep")
+            row["position"] = int(member.get("position") or 0)
+            rows.append(row)
+        if len(rows) < 2:
+            raise ValueError("均衡组至少要有 2 台可用实例")
+        for row in rows:
+            try:
+                shift._refresh(row, with_traffic=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "均衡故障转移读流量失败 group=%s server=%s: %s", group_id, row.get("id"), exc
+                )
+                row["traffic_used"] = None
+        pick = _least(rows, exclude={int(server_id)})
+        if pick is None:
+            raise ValueError("组内无其他未超限的可用成员")
         repo.upsert_balance_state(group_id, last_switch_at=0)
         state = repo.get_balance_state(group_id) or {}
         return _begin(group, state, rows, config, now, pick, reason)

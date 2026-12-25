@@ -133,12 +133,22 @@ export type Server = {
     probe_gb: number | null
     last_at: number
   }
+  /** 反向三网探活状态摘要（复用 vnstat 探针心跳） */
+  net_probe?: NetProbeServerSummary
   instance_status: string
   /** 实例设置里选的停机模式：StopCharging 节省停机 / Stop 普通停机 */
   stop_mode: StopMode
   /** 阿里云返回的真实停机模式（选了节省停机但规格不支持时会是 KeepCharging） */
   stopped_mode: string
   public_ip: string
+  /** ECS 实例硬件规格（DescribeInstances / DescribeDisks 缓存） */
+  cpu_cores?: number
+  memory_mb?: number
+  disk_gb?: number
+  /** 公网带宽峰值（Mbps）及走线方式（shared_bw 共享带宽 / eip 弹性 IP / public_ip 固定公网） */
+  bandwidth_mbps?: number
+  bandwidth_type?: '' | 'shared_bw' | 'eip' | 'public_ip'
+  bandwidth_package_id?: string
   traffic_checked_at: number
   status_checked_at: number
   secret_configured: boolean
@@ -368,13 +378,9 @@ export type Overview = {
 /** 外观：存在后端，light / dark 固定，system 才跟随客户端系统主题 */
 export type ThemeMode = 'light' | 'dark' | 'system'
 
-/** 皮肤：classic 绿色沉浸 / glass 蓝色玻璃，整份前端 bundle 切换 */
-export type SkinMode = 'classic' | 'glass'
-
 export type Settings = {
   admin_username: string
   theme: ThemeMode
-  skin: SkinMode
   privacy_mask?: boolean
   timezone: string
   /** 面板对外的根地址，给流量探针拼一键命令用；留空按当前访问地址自动判断 */
@@ -386,6 +392,7 @@ export type Settings = {
   billing_interval: string
   daily_report_enabled: boolean
   daily_report_time: string
+  notify_enabled?: boolean
   notify_on_shift: boolean
   notify_on_balance: boolean
   notify_on_balance_error: boolean
@@ -538,6 +545,12 @@ export type CostItem = {
   ledger_cutoff_hours: number | null
   /** 今日账单是否已出（false = 今日尚无账本，剩余从当前时刻起算） */
   today_billed: boolean
+  /** 今日已出账计算小时（仅出计算项、固定项未出账时用于防重复） */
+  today_compute_hours?: number
+  /** 本月晚于最近账单日、早于今天的整天缺失数（>0 提示需重新分析补拉） */
+  unbilled_gap_days?: number
+  /** 今日账本边界状态 */
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
   remaining_days: number
   /** 当前托管方式：单机保活 / 联合换班组 / 均衡组 / 未托管（24h） */
   hosting_mode: 'shift' | 'balance' | 'keepalive' | 'none'
@@ -577,13 +590,24 @@ export type CostAccount = {
   instance_count: number
   month_to_date: number | null
   projected_month: number | null
+  waiver_threshold?: number | null
+  projected_payable?: number | null
   /** 跟随全局目标的成员 + 账号其他费用 的合计预测（全局目标按账号级判定） */
   global_pool_projected: number | null
   days_observed: number
   last_day: string
+  today_billed?: boolean
+  unbilled_gap_days?: number
   updated_at: number
   error: string
   error_at: number
+}
+
+export type CostDailyCurvePoint = {
+  day: number
+  date: string
+  is_forecast: boolean
+  by_currency: Record<string, number>
 }
 
 export type CostSnapshot = {
@@ -591,6 +615,7 @@ export type CostSnapshot = {
   today: string
   cycle: string
   month_days: number
+  today_day?: number
   target_line: number | null
   /** 最近一次成功拉取账单的时间（所有账号里最新的 fetched_at；0 = 从未分析） */
   last_refresh_at: number
@@ -599,14 +624,36 @@ export type CostSnapshot = {
   params: {
     target_intl: number | null
     target_cn: number | null
+    balance_alert_intl?: number | null
+    balance_alert_cn?: number | null
     refresh_time: string
     price_days: number
   }
   targets: Record<string, number>
   items: CostItem[]
   accounts: CostAccount[]
+  daily_curve?: CostDailyCurvePoint[]
+  fx_rate?: {
+    usd_cny: number
+    updated_at: number
+    source: string
+  }
   has_data: boolean
   refresh?: { accounts: number; fetched_days: number; errors: string[] }
+}
+
+export type TrafficSummary = {
+  range: '24h' | '7d' | 'month'
+  mode?: 'cumulative' | 'delta'
+  has_history?: boolean
+  period_total_gb?: number
+  labels: string[]
+  series: {
+    server_id: number
+    label: string
+    used_gb: number
+    values: number[]
+  }[]
 }
 
 export type CostCurvePoint = {
@@ -629,16 +676,150 @@ export type CostCurve = {
   projected_month: number
   ledger_cutoff_hours: number
   today_billed: boolean
+  today_compute_hours?: number
+  unbilled_gap_days?: number
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
   remaining_open_hours: number | null
   remaining_idle_hours: number | null
   target_line: number | null
   target_source: 'instance' | 'global' | 'none'
   open_hourly: number | null
   idle_hourly: number | null
+  price_days?: number
   /** 已出累计（1 号 → 今天，实线） */
   actual: CostCurvePoint[]
   /** 未出预测累计（今天 → 月末，虚线） */
   forecast: CostCurvePoint[]
+}
+
+export type CostAuditKind =
+  | 'idle_eip'
+  | 'unattached_disk'
+  | 'orphan_snapshot'
+  | 'keep_charging'
+  | 'oss_billing'
+  | 'billed_orphan'
+
+export type CostAuditItem = {
+  id: string
+  kind: CostAuditKind
+  account_key: string
+  account_label: string
+  site: SiteType
+  currency: string
+  region_id: string
+  resource_id: string
+  title: string
+  subtitle: string
+  detail: string
+  monthly_loss: number
+  cost_source: 'bill' | 'estimate' | 'free_hint' | 'none'
+  free_tier?: boolean
+  mtd: number
+  action: '' | 'release_eip' | 'delete_disk' | 'delete_snapshot' | 'switch_stop_charging'
+  action_label: string
+  protected: boolean
+  require_confirm_id: boolean
+  meta?: Record<string, unknown>
+}
+
+export type CostAuditWarning = {
+  account_key: string
+  account_label: string
+  region_id: string
+  scope: string
+  message: string
+}
+
+export type CostAuditResult = {
+  scanned_at: number
+  accounts_scanned: number
+  regions_scanned: number
+  total_count: number
+  paid_count: number
+  free_count: number
+  totals_by_currency: Record<string, number>
+  items: CostAuditItem[]
+  warnings: CostAuditWarning[]
+}
+
+export type NetProbeTarget = {
+  id: string
+  label: string
+  host: string
+  port: number
+}
+
+export type NetProbeResult = NetProbeTarget & {
+  ok: boolean
+  rtt_ms: number | null
+}
+
+export type NetProbeAction = 'alert' | 'failover' | 'replace_eip'
+
+export type NetProbeState =
+  | 'disabled'
+  | 'no_probe'
+  | 'upgrade_needed'
+  | 'pending'
+  | 'stale'
+  | 'idle'
+  | 'ok'
+  | 'degraded'
+  | 'suspected'
+  | 'blocked'
+  | 'local_down'
+
+export type NetProbeServerSummary = {
+  enabled: boolean
+  server_enabled: boolean
+  state: NetProbeState
+  fail_streak: number
+  confirm_rounds: number
+  intl_ok: boolean
+  auto_heal: boolean
+  targets: NetProbeResult[]
+  checked_at: number
+  last_action_at: number
+  last_action_note: string
+  daily_eip_count: number
+  daily_eip_cap: number
+  upgrade_needed: boolean
+}
+
+export type NetProbeConfig = {
+  enabled: boolean
+  targets: NetProbeTarget[]
+  intl_target: string
+  timeout: number
+  confirm_rounds: number
+  action: NetProbeAction
+  cooldown_min: number
+  daily_eip_cap: number
+  keep_old_eip: boolean
+}
+
+export type NetProbeItem = NetProbeServerSummary & {
+  server_id: number
+  label: string
+  instance_id: string
+  region_id: string
+  site: SiteType
+  instance_status: string
+  public_ip: string
+  probe_enabled: boolean
+  probe_state: string
+  managed?: Managed | null
+}
+
+export type NetProbeSnapshot = {
+  now_ts: number
+  config: NetProbeConfig
+  defaults: {
+    targets: NetProbeTarget[]
+    intl_target: string
+  }
+  items: NetProbeItem[]
 }
 
 export type CostMemberAdvice = {

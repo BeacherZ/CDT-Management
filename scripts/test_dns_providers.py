@@ -536,6 +536,75 @@ class MultiProvider(unittest.TestCase):
         res3 = ddns.test(_config(), provider="webhook", names=[])
         self.assertTrue(res3.status.startswith("✅"))
 
+    def test_aliyun_force_duplicate_returns_unchanged(self) -> None:
+        fake = AliFake()
+        fake.records.append({"RecordId": "r1", "RR": "cd", "Type": "A", "Value": "1.1.1.1", "TTL": 600})
+        orig_get = fake.get
+
+        def dup_get(url: str, timeout=None):  # noqa: ANN001
+            params = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(url).query).items()}
+            if params.get("Action") == "UpdateDomainRecord":
+                return FakeResp(400, {"Code": "DomainRecordDuplicate", "Message": "记录已存在"})
+            return orig_get(url, timeout=timeout)
+
+        ddns.requests.get = dup_get
+        result = ddns.sync("1.1.1.1", _config(), force=True, record="cd.example.com.cn", provider="aliyun")
+        self.assertEqual(result.status, ddns.STATUS_UNCHANGED)
+        self.assertFalse(result.changed)
+
+    def test_dnspod_no_data_of_record_triggers_auto_create(self) -> None:
+        fake = DnspodFake()
+        orig_post = fake.post
+
+        def nodata_post(url: str, data=None, headers=None, timeout=None):  # noqa: ANN001
+            action = (headers or {}).get("X-TC-Action", "")
+            if action == "DescribeRecordList" and not fake.records:
+                fake.actions.append((action, json.loads((data or b"{}").decode("utf-8"))))
+                return FakeResp(200, {"Response": {"Error": {
+                    "Code": "ResourceNotFound.NoDataOfRecord", "Message": "记录列表为空"}}})
+            return orig_post(url, data=data, headers=headers, timeout=timeout)
+
+        ddns.requests.post = nodata_post
+        result = ddns.sync("1.1.1.1", _config(), record="new.example.com.cn", provider="dnspod")
+        self.assertEqual(result.status, ddns.STATUS_SYNCED)
+        self.assertTrue(result.created)
+        desc_body = [b for a, b in fake.actions if a == "DescribeRecordList"][0]
+        self.assertEqual(desc_body.get("Subdomain"), "new")
+        self.assertEqual(desc_body.get("RecordType"), "A")
+
+    def test_cf_find_record_http_error_does_not_create_duplicate(self) -> None:
+        ddns.clear_zone_cache()
+        fake = CfFake([{"id": "zone-1", "name": "example.com"}])
+        orig_get = fake.get
+
+        def failing_get(url: str, headers=None, params=None, timeout=None):  # noqa: ANN001
+            if "/dns_records" in url:
+                return FakeResp(500, {"success": False})
+            return orig_get(url, headers=headers, params=params, timeout=timeout)
+
+        ddns.requests.get = failing_get
+        ddns.requests.post = fake.post
+        result = ddns.sync("1.1.1.1", {"ddns_enabled": "1", "ddns_cf_token": "tok"}, record="a.example.com", provider="cloudflare")
+        self.assertTrue(result.status.startswith("❌"))
+        self.assertEqual(fake.created, [])
+
+    def test_switching_provider_clears_stale_cloud_ids_and_state(self) -> None:
+        db.init_db()
+        for table in ("dns_records", "events", "flags"):
+            db.execute(f"DELETE FROM {table}")
+        cfg = _config(ddns_records='["switch.example.com"]')
+        repo.set_settings(cfg)
+        repo.ensure_dns_record("switch.example.com", "cloudflare")
+        repo.set_dns_cloud("switch.example.com", zone_id="cf-zone-hex", record_id="cf-rec-hex", source="auto")
+        repo.set_dns_state("switch.example.com", "1.1.1.1", ddns.STATUS_SYNCED)
+        dns.set_provider("switch.example.com", "dnspod")
+        row = repo.get_dns_record("switch.example.com")
+        self.assertEqual(row["provider"], "dnspod")
+        self.assertEqual(row["zone_id"], "")
+        self.assertEqual(row["cloud_record_id"], "")
+        self.assertEqual(row["last_ip"], "")
+        self.assertEqual(row["last_status"], "")
+
 
 def tearDownModule() -> None:
     shutil.rmtree(_TMP, ignore_errors=True)

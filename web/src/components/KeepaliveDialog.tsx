@@ -281,12 +281,19 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved, onOpen
     }
     const span = effSpan
     const est = dynEst
-    const over =
-      est !== null && line !== null
+    const isInstanceTarget = member.target_source === 'instance'
+    const over = isInstanceTarget
+      ? est !== null && line !== null
         ? est > line + 0.0005
         : member.recommended_month_hours !== null
           ? openHours > member.recommended_month_hours + 0.5
           : false
+      : line !== null
+        ? acct.feasible === false ||
+          (member.recommended_month_hours !== null &&
+            openHours > member.recommended_month_hours + 0.5) ||
+          (est !== null && est > line + 0.0005)
+        : false
     const parts: string[] = []
     if (mtdText) parts.push(mtdText)
     if (est !== null) parts.push(`按此排班整月约 ${money(est, cur)}/月`)
@@ -485,7 +492,11 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved, onOpen
         </div>
         <div className="cost-advice-note">
           按费用分析模块最新数据分析
-          {firstCutoff !== null ? ` · 今日账本截至 ${clockText(firstCutoff)}` : ''}
+          {firstCutoff !== null
+            ? firstCutoff > 0
+              ? ` · 今日账本截至 ${clockText(firstCutoff)}`
+              : ' · 今日账单未出，按全天推算'
+            : ''}
           ，按当前运行窗口与运行日期给出建议或结论。
         </div>
         {adviceError ? (
