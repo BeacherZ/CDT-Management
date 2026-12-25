@@ -155,20 +155,6 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
     if not currency and bill_currency:
         currency = bill_currency
 
-    if cost is not None:
-        try:
-            from . import cost as cost_mod
-
-            cost_mod.record_account_overview(
-                server,
-                cycle,
-                total=cost,
-                site=detected_site or repo.normalize_site(server.get("site")),
-                currency=currency or bill_currency,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.debug("同步月账单汇总到费用缓存失败 server=%s: %s", server_id, exc)
-
     # BSS 会告诉我们账号究竟属于哪个站点；和配置不一致就直接纠正，别让用户对着
     # AuthSiteFail 猜。站点只影响费用接口与地域候选，保活/流量统计两站完全一样。
     configured_site = repo.normalize_site(server.get("site"))
@@ -192,6 +178,19 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
         cycle=cycle if cost is not None else "",
         error=error_text,
     )
+    if cost is not None:
+        try:
+            from . import cost as cost_mod
+
+            cost_mod.record_account_overview(
+                server,
+                cycle,
+                total=cost,
+                site=detected_site or configured_site,
+                currency=currency or bill_currency,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("同步月账单汇总到费用缓存失败 server=%s: %s", server_id, exc)
     _mark_transition(server, error_text, _bill_ttl(config))
     if balance is not None:
         effective_site = detected_site or configured_site

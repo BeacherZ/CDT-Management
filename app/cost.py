@@ -563,13 +563,19 @@ def record_account_overview(
     total: float,
     site: str = "",
     currency: str = "",
+    servers: list[dict[str, Any]] | None = None,
 ) -> None:
-    """把 QueryBillOverview 拿到的官网月账单汇总写入 cost_accounts，供费用分析与总览实时对齐。"""
-    key = account_key(server)
+    """统一写入入口：把官网月账单汇总（QueryBillOverview）同时落到 cost_accounts 与同账号所有 servers。
+
+    供 billing.refresh_server（费用查询间隔）与 cost.refresh_account（每日/手动重新分析）共同调用，
+    确保总览、实例卡片、实例抽屉、费用分析、费用曲线与保活/换班建议永远共用同一份已出值。
+    """
     eff_site = repo.normalize_site(site or server.get("site"))
+    key = account_key({**server, "site": eff_site})
     eff_cur = str(currency or "").strip() or ("USD" if eff_site == "international" else "CNY")
     val = round(float(total), 2)
     existing = db.query_one("SELECT owner_id, site FROM cost_accounts WHERE account_key=?", (key,))
+    matched_keys = {key}
     if existing:
         db.execute(
             "UPDATE cost_accounts SET overview_mtd=?, overview_cycle=?, "
@@ -585,11 +591,26 @@ def record_account_overview(
                 "WHERE owner_id=? AND site=?",
                 (val, cycle, owner, eff_site),
             )
+            for row in db.query(
+                "SELECT account_key FROM cost_accounts WHERE owner_id=? AND site=?",
+                (owner, eff_site),
+            ):
+                matched_keys.add(str(row["account_key"]))
     else:
         db.execute(
             "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle) "
             "VALUES(?,?,?,0,'','',0,'',?,?)",
             (key, eff_site, eff_cur, val, cycle),
+        )
+    target_servers = servers if servers is not None else [
+        s for s in repo.list_servers() if account_key(s) in matched_keys
+    ]
+    for srv in target_servers:
+        db.execute(
+            "UPDATE servers SET monthly_cost=?, billing_cycle=?, "
+            "billing_currency=CASE WHEN ?<>'' THEN ? ELSE billing_currency END "
+            "WHERE id=?",
+            (val, cycle, eff_cur, eff_cur, int(srv["id"])),
         )
 
 
@@ -722,14 +743,6 @@ def refresh_account(
         log.warning("费用分析拉取月账单汇总失败 account=%s: %s", key, exc)
     if not currency:
         currency = _currency_of(key) or ("USD" if site == "international" else "CNY")
-    if overview_mtd is not None:
-        for srv in servers:
-            db.execute(
-                "UPDATE servers SET monthly_cost=?, billing_cycle=?, "
-                "billing_currency=CASE WHEN ?<>'' THEN ? ELSE billing_currency END "
-                "WHERE id=?",
-                (round(overview_mtd, 2), cur_cycle, currency, currency, int(srv["id"])),
-            )
     _save_state(
         key,
         site=site,
@@ -739,9 +752,16 @@ def refresh_account(
         error=error,
         error_at=now if error else 0,
         owner_id=owner_id,
-        overview_mtd=overview_mtd,
-        overview_cycle=overview_cycle,
     )
+    if overview_mtd is not None:
+        record_account_overview(
+            account,
+            cur_cycle,
+            total=overview_mtd,
+            site=site,
+            currency=currency,
+            servers=servers,
+        )
     return {"account": key, "fetched": fetched, "error": error} if error else {"account": key, "fetched": fetched}
 
 
@@ -2444,6 +2464,7 @@ def _member_payload(
     reason: str,
     target_line: float | None = None,
     target_source: str = "none",
+    month_to_date_override: float | None = None,
 ) -> dict[str, Any]:
     return {
         "server_id": int(server["id"]),
@@ -2464,7 +2485,11 @@ def _member_payload(
         "recommended_hours": recommended_hours,
         # 本月剩余可开机小时 = min(每日最长, 今日剩余) + 每日最长 × 之后整日天数
         "recommended_month_hours": recommended_month_hours,
-        "month_to_date": profile.get("month_to_date"),
+        "month_to_date": (
+            round(month_to_date_override, 6)
+            if month_to_date_override is not None
+            else profile.get("month_to_date")
+        ),
         "estimated_monthly": estimated_monthly,
         "source": profile.get("source") or "none",
         "reason": reason,
@@ -2681,15 +2706,45 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         own_inst_ids = {
             str(s.get("instance_id") or "") for s, _p, _l in own if s.get("instance_id")
         }
-        all_known_ecs_ids = compute_inst_ids | inst_ids
-        month_mtd = sum(
+        all_acct_servers = [
+            s
+            for s in servers_by_id.values()
+            if _account_identity(account_key(s), states.get(account_key(s))) == ident
+        ]
+        unique_acct_iids = {
+            (str(s.get("instance_id") or "") or f"sid:{s.get('id')}") for s in all_acct_servers
+        }
+        single_inst_acct = len(unique_acct_iids) <= 1
+        raw_ov_mtd = (state or {}).get("overview_mtd")
+        has_overview = raw_ov_mtd is not None and str((state or {}).get("overview_cycle") or "") == cycle
+        ov_mtd = max(0.0, float(raw_ov_mtd)) if has_overview else None
+        raw_acct_mtd = sum(
             _f(row.get("pretax_amount"))
             for row in rows
             if str(row["billing_date"]).startswith(cycle)
             and str(row["billing_date"]) <= today_iso
-            and str(row.get("instance_id") or "") not in own_inst_ids
-            and (not str(row.get("instance_id") or "") or str(row.get("instance_id") or "") in all_known_ecs_ids)
         )
+        own_mtd = sum(
+            _f(row.get("pretax_amount"))
+            for row in rows
+            if str(row["billing_date"]).startswith(cycle)
+            and str(row["billing_date"]) <= today_iso
+            and str(row.get("instance_id") or "") in own_inst_ids
+        )
+        # 预算扣除的本月已出必须对齐阿里云官网月账单汇总（已产生的 EIP 保有费等虽不计入未来地板，
+        # 但已实打实记入本月账单，不能再当成可支配余额）；单实例账号的成员已出同样对齐官网汇总。
+        if ov_mtd is not None:
+            month_mtd = ov_mtd if not own_inst_ids else max(0.0, ov_mtd - own_mtd)
+        else:
+            month_mtd = max(0.0, raw_acct_mtd - own_mtd)
+
+        def _member_mtd(prof: dict[str, Any]) -> float:
+            if single_inst_acct:
+                if ov_mtd is not None:
+                    return ov_mtd
+                if observed:
+                    return raw_acct_mtd
+            return float(prof.get("month_to_date") or 0.0)
 
         # 混合目标：实例目标成员的费用由它自己的目标管，账号里它们的固定项不再计入全局预算池地板
         own_fixed_daily = sum(
@@ -2763,7 +2818,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                 mean_u = float(profile.get("open_hourly") or profile.get("open_hourly_p90") or 0.0)
                 idle_u = float(profile.get("idle_hourly") or profile.get("idle_hourly_p90") or 0.0)
                 open_rem = min(recommended, rem_today) + recommended * future_days
-                member_mtd = float(profile.get("month_to_date") or 0.0)
+                member_mtd = _member_mtd(profile)
                 estimated = (
                     member_mtd
                     + open_rem * mean_u
@@ -2776,12 +2831,12 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             # 未设目标上限：每日最长 24 小时
             for server, profile, _u in variable:
                 mean_u = float(profile.get("open_hourly") or profile.get("open_hourly_p90") or 0.0)
-                member_mtd = float(profile.get("month_to_date") or 0.0)
+                member_mtd = _member_mtd(profile)
                 estimated = member_mtd + rem_total_hours * mean_u
                 recs[int(server["id"])] = (24.0, round(estimated, 6), "", None, "none")
         for server, profile, _u in normal_stop:
             idle_u = float(profile.get("idle_hourly") or profile.get("idle_hourly_p90") or 0.0)
-            member_mtd = float(profile.get("month_to_date") or 0.0)
+            member_mtd = _member_mtd(profile)
             estimated = member_mtd + rem_total_hours * idle_u
             recs[int(server["id"])] = (
                 None,
@@ -2831,7 +2886,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                     "instance",
                 )
             elif stop:
-                member_mtd = float(profile.get("month_to_date") or 0.0)
+                member_mtd = _member_mtd(profile)
                 estimated = member_mtd + rem_total_hours * idle_u
                 recs[sid] = (
                     None,
@@ -2842,7 +2897,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                 )
             elif not mean_u or not p90_u:
                 fixed_u = float(profile.get("fixed_hourly") or 0.0)
-                member_mtd = float(profile.get("month_to_date") or 0.0)
+                member_mtd = _member_mtd(profile)
                 base = member_mtd + fixed_u * rem_total_hours
                 if base > own_line:
                     recs[sid] = (
@@ -2863,7 +2918,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             else:
                 fixed_u = float(profile.get("fixed_hourly") or 0.0)
                 uplift_u = max(0.0, float(p90_u) - fixed_u)
-                member_mtd = float(profile.get("month_to_date") or 0.0)
+                member_mtd = _member_mtd(profile)
                 floor_rem = fixed_u * rem_total_hours
                 base = member_mtd + floor_rem
                 own_budget = own_line - base
@@ -2925,6 +2980,11 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                     reason=member_reason,
                     target_line=member_target,
                     target_source=member_source,
+                    month_to_date_override=(
+                        _member_mtd(profile_by_sid[sid])
+                        if single_inst_acct and (has_overview or observed)
+                        else None
+                    ),
                 )
             )
         members_flat.extend(members_out)
