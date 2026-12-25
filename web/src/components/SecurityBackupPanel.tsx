@@ -24,6 +24,7 @@ type BackupSummary = {
     shift_groups: number
     balance_groups: number
     dns_records: number
+    net_probe?: number
     settings: number
   }
 }
@@ -437,7 +438,7 @@ export default function SecurityBackupPanel({
         <div className="sb-box">
           <div className="sb-title" style={{ marginBottom: 4 }}>导出加密备份</div>
           <div className="sb-sub" style={{ marginBottom: 10 }}>
-            使用 AES-256-GCM + PBKDF2 口令加密打包全部实例、AK/SK、换班/均衡/保活/DNS、通知配置与近 30 天流量采样，支持跨宿主机直接迁移。口令仅用于本次加密且服务端不保存，请妥善保管。
+            使用 AES-256-GCM + PBKDF2 口令加密打包全部实例、AK/SK、换班/均衡/保活/DNS/反向探针、通知配置、近 30 天流量采样与近 35 天费用账单缓存，支持跨宿主机直接迁移。口令仅用于本次加密且服务端不保存，请妥善保管。
           </div>
           <div className="field">
             <label>设置加密口令（至少 8 位）</label>
@@ -523,6 +524,9 @@ export default function SecurityBackupPanel({
                 <span>换班组 {preview.counts.shift_groups}</span>
                 <span>均衡组 {preview.counts.balance_groups}</span>
                 <span>DNS {preview.counts.dns_records}</span>
+                {preview.counts.net_probe !== undefined && (
+                  <span>反向探针 {preview.counts.net_probe}</span>
+                )}
               </div>
             </div>
           )}

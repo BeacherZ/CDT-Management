@@ -1127,6 +1127,7 @@ def register(app: FastAPI) -> None:
             raise HTTPException(status_code=401, detail="用户名或密码不正确")
 
         used_recovery = False
+        recovery_left = 0
         if config.get("totp_enabled") == "1":
             if not totp_input:
                 return JSONResponse({"ok": False, "require_2fa": True})
@@ -1138,6 +1139,7 @@ def register(app: FastAPI) -> None:
                     _record_failure(keys)
                     raise HTTPException(status_code=401, detail="二步验证码或恢复码不正确")
                 used_recovery = True
+                recovery_left = len(remaining)
                 repo.set_settings({"totp_recovery_codes": json.dumps(remaining)})
 
         _reset_failures(keys)
@@ -1155,7 +1157,7 @@ def register(app: FastAPI) -> None:
             _fire_login_alert(
                 config,
                 messages.ev("二步验证恢复码已使用"),
-                f"管理员 {username} 从 {client_ip} 使用一次性恢复码完成登录",
+                f"管理员 {username} 从 {client_ip} 使用一次性恢复码完成登录（剩余 {recovery_left} 个恢复码）",
                 level="warning",
             )
 
@@ -1262,10 +1264,11 @@ def register(app: FastAPI) -> None:
         content = payload.get("content")
         summary = backup.restore_encrypted(content, passphrase)
         c = summary["counts"]
+        np_part = f"、{c['net_probe']} 台反向探针" if c.get("net_probe") else ""
         repo.add_event(
             "system",
             messages.ev("已从加密备份恢复配置"),
-            f"管理员 {user} 恢复：{c['servers']} 台实例、{c['shift_groups']} 换班组、{c['balance_groups']} 均衡组、{c['dns_records']} 条 DNS",
+            f"管理员 {user} 恢复：{c['servers']} 台实例、{c['shift_groups']} 换班组、{c['balance_groups']} 均衡组、{c['dns_records']} 条 DNS{np_part}",
         )
         return {"ok": True, "summary": summary}
 

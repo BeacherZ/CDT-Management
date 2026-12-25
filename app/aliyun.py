@@ -245,6 +245,14 @@ _overview_bill_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _overview_bill_lock = threading.Lock()
 
 
+def clear_caches() -> None:
+    """清空进程内 BSS 余额与月账单汇总缓存（备份恢复或切换凭据后调用）。"""
+    with _balance_lock:
+        _balance_cache.clear()
+    with _overview_bill_lock:
+        _overview_bill_cache.clear()
+
+
 def _cache_key(account: dict) -> str:
     raw = f"{account.get('access_key_id') or ''}:{account.get('site') or 'china'}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]

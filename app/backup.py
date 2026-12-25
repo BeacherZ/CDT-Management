@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any
 
-from . import db, repo, security, settings
+from . import aliyun, db, probe, repo, security, settings
 
 # 这些键属于目标宿主机的登录/会话/内部状态，导出和恢复都跳过
 _SKIP_SETTINGS = {
@@ -46,8 +46,10 @@ def _collect_payload() -> dict[str, Any]:
         if item.get("access_key_secret"):
             try:
                 secret_plain = security.decrypt(str(item["access_key_secret"]))
-            except Exception:
-                secret_plain = ""
+            except Exception as exc:
+                raise ValueError(
+                    f"实例「{item.get('label') or item['id']}」的 AccessKey Secret 无法解密，请检查主密钥文件 master.key"
+                ) from exc
         servers.append(
             {
                 "id": int(item["id"]),
@@ -75,6 +77,12 @@ def _collect_payload() -> dict[str, Any]:
                 "billing_currency": str(item.get("billing_currency") or ""),
                 "billing_cycle": str(item.get("billing_cycle") or ""),
                 "billing_updated_at": int(item.get("billing_updated_at") or 0),
+                "cpu_cores": int(item.get("cpu_cores") or 0),
+                "memory_mb": int(item.get("memory_mb") or 0),
+                "disk_gb": int(item.get("disk_gb") or 0),
+                "bandwidth_mbps": int(item.get("bandwidth_mbps") or 0),
+                "bandwidth_type": str(item.get("bandwidth_type") or ""),
+                "bandwidth_package_id": str(item.get("bandwidth_package_id") or ""),
             }
         )
 
@@ -120,6 +128,8 @@ def _collect_payload() -> dict[str, Any]:
             "start_time": str(r["start_time"] or ""),
             "end_time": str(r["end_time"] or ""),
             "days": int(r["days"] or 0),
+            "start_day": int(r["start_day"] or 0),
+            "end_day": int(r["end_day"] or 0),
         }
         for r in db.query("SELECT * FROM shift_members ORDER BY group_id ASC, position ASC")
     ]
@@ -176,6 +186,9 @@ def _collect_payload() -> dict[str, Any]:
             "billing_date": str(r["billing_date"] or ""),
             "instance_id": str(r["instance_id"] or ""),
             "billing_item": str(r["billing_item"] or ""),
+            "billing_item_code": str(r["billing_item_code"] or ""),
+            "product_code": str(r["product_code"] or ""),
+            "product_name": str(r["product_name"] or ""),
             "item_name": str(r["item_name"] or ""),
             "service_seconds": float(r["service_seconds"] or 0),
             "usage": float(r["usage"] or 0),
@@ -213,8 +226,21 @@ def _collect_payload() -> dict[str, Any]:
             "error": str(r["error"] or ""),
             "error_at": int(r["error_at"] or 0),
             "owner_id": str(r["owner_id"] or ""),
+            "overview_mtd": r["overview_mtd"],
+            "overview_cycle": str(r["overview_cycle"] or ""),
         }
         for r in db.query("SELECT * FROM cost_accounts ORDER BY account_key ASC")
+    ]
+
+    # 反向探针：只备份每台实例的开关、自动处置策略与探针能力标记，不带瞬时告警/延迟态
+    net_probe_state = [
+        {
+            "server_id": int(r["server_id"]),
+            "enabled": int(r["enabled"] or 0),
+            "auto_heal": int(r["auto_heal"] if r["auto_heal"] is not None else 1),
+            "script_cap": int(r["script_cap"] or 0),
+        }
+        for r in db.query("SELECT * FROM net_probe_state ORDER BY server_id ASC")
     ]
 
     cutoff_30d = int(time.time()) - 30 * 86400
@@ -234,7 +260,7 @@ def _collect_payload() -> dict[str, Any]:
     ]
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "app_version": settings.VERSION,
         "exported_at": int(time.time()),
         "settings": export_settings,
@@ -249,10 +275,12 @@ def _collect_payload() -> dict[str, Any]:
         "bill_daily": bill_daily,
         "cost_days": cost_days,
         "cost_accounts": cost_accounts,
+        "net_probe_state": net_probe_state,
     }
 
 
 def _summarize(payload: dict[str, Any], envelope: dict[str, Any]) -> dict[str, Any]:
+    np_rows = payload.get("net_probe_state") or []
     return {
         "app_version": str(payload.get("app_version") or envelope.get("app_version") or ""),
         "exported_at": int(payload.get("exported_at") or envelope.get("created_at") or 0),
@@ -262,6 +290,7 @@ def _summarize(payload: dict[str, Any], envelope: dict[str, Any]) -> dict[str, A
             "shift_groups": len(payload.get("shift_groups") or []),
             "balance_groups": len(payload.get("balance_groups") or []),
             "dns_records": len(payload.get("dns_records") or []),
+            "net_probe": sum(1 for r in np_rows if int(r.get("enabled") or 0)),
             "bill_daily": len(payload.get("bill_daily") or []),
             "cost_days": len(payload.get("cost_days") or []),
             "cost_accounts": len(payload.get("cost_accounts") or []),
@@ -314,6 +343,7 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
     bill_daily = payload.get("bill_daily") or []
     cost_days = payload.get("cost_days") or []
     cost_accounts = payload.get("cost_accounts") or []
+    net_probe_state = payload.get("net_probe_state") or []
     in_settings = payload.get("settings") or {}
     if not isinstance(in_settings, dict):
         raise ValueError("备份中的设置项格式异常")
@@ -332,6 +362,7 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             "balance_state",
             "keepalives",
             "dns_records",
+            "net_probe_state",
             "servers",
             "flags",
             "eip_replacements",
@@ -342,7 +373,13 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             for table in ("bill_daily", "cost_days", "cost_accounts"):
                 conn.execute(f"DELETE FROM {table}")
 
-        # 恢复 settings（跳过管理员凭据与 2FA，保护当前登录会话）
+        # 恢复 settings（先清掉目标机除登录/2FA 外的旧配置，再写入备份值并补齐新版本默认项，
+        # 避免目标机残留配置污染恢复结果，同时保护当前管理员登录会话与 2FA）
+        skip_placeholders = ",".join("?" for _ in _SKIP_SETTINGS)
+        conn.execute(
+            f"DELETE FROM settings WHERE key NOT IN ({skip_placeholders})",
+            tuple(_SKIP_SETTINGS),
+        )
         for key, raw_val in in_settings.items():
             k = str(key or "").strip()
             if not k or k in _SKIP_SETTINGS:
@@ -353,6 +390,13 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                 "INSERT INTO settings(key, value) VALUES(?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (k, stored),
+            )
+        for def_k, def_v in db.DEFAULTS.items():
+            if def_k in _SKIP_SETTINGS:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
+                (def_k, def_v),
             )
 
         # 恢复 servers（保留原 ID，保证外键关系完整；用目标主密钥重新加密 AK Secret）
@@ -366,8 +410,9 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                 "  net_mode, probe_token_hash, probe_token, probe_last_at, "
                 "  traffic_used, traffic_api_gb, traffic_probe_gb, traffic_checked_at, "
                 "  monthly_cost, balance_amount, billing_currency, billing_cycle, billing_updated_at, "
+                "  cpu_cores, memory_mb, disk_gb, bandwidth_mbps, bandwidth_type, bandwidth_package_id, "
                 "  created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     int(item["id"]),
                     str(item.get("label") or ""),
@@ -394,6 +439,12 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     str(item.get("billing_currency") or ""),
                     str(item.get("billing_cycle") or ""),
                     int(item.get("billing_updated_at") or 0),
+                    int(item.get("cpu_cores") or 0),
+                    int(item.get("memory_mb") or 0),
+                    int(item.get("disk_gb") or 0),
+                    int(item.get("bandwidth_mbps") or 0),
+                    str(item.get("bandwidth_type") or ""),
+                    str(item.get("bandwidth_package_id") or ""),
                     now,
                 ),
             )
@@ -439,8 +490,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         for item in shift_members:
             conn.execute(
                 "INSERT INTO shift_members("
-                "  group_id, server_id, position, hours, enabled, slot_name, start_time, end_time, days"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  group_id, server_id, position, hours, enabled, slot_name, start_time, end_time, days, start_day, end_day"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     int(item["group_id"]),
                     int(item["server_id"]),
@@ -451,6 +502,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     str(item.get("start_time") or ""),
                     str(item.get("end_time") or ""),
                     int(item.get("days") or 0),
+                    int(item.get("start_day") or 0),
+                    int(item.get("end_day") or 0),
                 ),
             )
 
@@ -528,15 +581,19 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         for item in bill_daily:
             conn.execute(
                 "INSERT OR REPLACE INTO bill_daily("
-                "  account_key, billing_date, instance_id, billing_item, item_name, "
+                "  account_key, billing_date, instance_id, billing_item, billing_item_code, "
+                "  product_code, product_name, item_name, "
                 "  service_seconds, usage, usage_unit, pretax_amount, pretax_gross_amount, "
                 "  currency, subscription_type, fetched_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(item.get("account_key") or ""),
                     str(item.get("billing_date") or ""),
                     str(item.get("instance_id") or ""),
                     str(item.get("billing_item") or ""),
+                    str(item.get("billing_item_code") or ""),
+                    str(item.get("product_code") or ""),
+                    str(item.get("product_name") or ""),
                     str(item.get("item_name") or ""),
                     float(item.get("service_seconds") or 0),
                     float(item.get("usage") or 0),
@@ -562,8 +619,9 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         for item in cost_accounts:
             conn.execute(
                 "INSERT OR REPLACE INTO cost_accounts("
-                "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, "
+                "  overview_mtd, overview_cycle"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(item.get("account_key") or ""),
                     str(item.get("site") or ""),
@@ -573,6 +631,22 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     str(item.get("error") or ""),
                     int(item.get("error_at") or 0),
                     str(item.get("owner_id") or ""),
+                    item.get("overview_mtd"),
+                    str(item.get("overview_cycle") or ""),
+                ),
+            )
+
+        for item in net_probe_state:
+            conn.execute(
+                "INSERT OR REPLACE INTO net_probe_state("
+                "  server_id, enabled, auto_heal, script_cap, updated_at"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (
+                    int(item["server_id"]),
+                    int(item.get("enabled") or 0),
+                    int(item.get("auto_heal") if item.get("auto_heal") is not None else 1),
+                    int(item.get("script_cap") or 0),
+                    now,
                 ),
             )
 
@@ -580,5 +654,9 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+    # 清掉进程内余额/账单/口径缓存，避免恢复后短时间读到旧宿主机的内存缓存
+    aliyun.clear_caches()
+    probe.clear_caches()
 
     return _summarize(payload, envelope)

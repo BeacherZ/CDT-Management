@@ -153,6 +153,12 @@ def sync_net_mode(server_id: int, *, force: bool = False, record_event: bool = T
         return current_mode
 
 
+def clear_caches() -> None:
+    """清空进程内公网计费口径核对节流缓存（备份恢复后调用）。"""
+    with _net_mode_lock:
+        _net_mode_last_check.clear()
+
+
 def maybe_sync_net_mode_async(server_id: int) -> None:
     """探针心跳回调触发的非阻塞口径核对（每 5 分钟至多查一次阿里云，零阻塞心跳响应）。"""
     now = time.time()
