@@ -38,6 +38,7 @@ CDT_VERSION="__CDT_VERSION__"
 STATE_DIR=/etc/cdt-probe
 LIB_DIR=/usr/local/lib/cdt-probe
 STATE_FILE=/var/lib/cdt-probe/state.json
+TARGETS_FILE=/var/lib/cdt-probe/targets.json
 VNCONF=/etc/vnstat.conf
 VNCONF_BAK=/etc/vnstat.conf.cdt-probe.bak
 SERVICE=cdt-probe
@@ -1254,8 +1255,8 @@ chmod 600 "$STATE_DIR/token" "$STATE_DIR/base" "$STATE_DIR/iface" "$STATE_DIR/ow
 # 同步保存面板下发的反向三网探活目标配置（后续每次上报回执会自动热更新）
 NP_CFG="$(printf '%s' "$cfg" | jq -c '.net_probe // empty' 2>/dev/null || true)"
 if [ -n "$NP_CFG" ]; then
-  printf '%s\n' "$NP_CFG" > "/var/lib/cdt-probe/targets.json"
-  chmod 600 "/var/lib/cdt-probe/targets.json"
+  printf '%s\n' "$NP_CFG" > "$TARGETS_FILE"
+  chmod 600 "$TARGETS_FILE"
 fi
 
 if [ "$DO_RESET" -eq 1 ]; then
@@ -1762,10 +1763,10 @@ else
 fi
 
 NP_SUMMARY="已就绪（未开启，可在面板「模块 → 反向探针」按需开启）"
-if [ -f "$LIB_DIR/targets.json" ]; then
-  _np_en="$(jq -r 'if .enabled then "1" else "0" end' "$LIB_DIR/targets.json" 2>/dev/null || echo 0)"
-  _np_cnt="$(jq -r '(.targets // []) | length' "$LIB_DIR/targets.json" 2>/dev/null || echo 0)"
-  _np_names="$(jq -r '(.targets // []) | map(.label // .host) | join(" / ")' "$LIB_DIR/targets.json" 2>/dev/null || true)"
+if [ -f "$TARGETS_FILE" ]; then
+  _np_en="$(jq -r 'if .enabled then "1" else "0" end' "$TARGETS_FILE" 2>/dev/null || echo 0)"
+  _np_cnt="$(jq -r '(.targets // []) | length' "$TARGETS_FILE" 2>/dev/null || echo 0)"
+  _np_names="$(jq -r '(.targets // []) | map(.label // .host) | join(" / ")' "$TARGETS_FILE" 2>/dev/null || true)"
   if [ "$_np_en" = "1" ]; then
     if [ -n "$_np_names" ]; then
       NP_SUMMARY="已启用 · ${_np_cnt} 个节点（${_np_names}）"
