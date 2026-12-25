@@ -14,7 +14,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import (
@@ -1461,13 +1461,16 @@ def register(app: FastAPI) -> None:
         return {"items": repo.list_samples(server_id, max(1, min(hours, 720)))}
 
     @app.get("/api/v1/traffic/summary")
-    def traffic_summary(range: str = "month", user: str = Depends(require_admin)):  # noqa: ANN202, ARG001, A002
+    def traffic_summary(
+        span_kind: str = Query("month", alias="range"),
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
         """总览页流量全景图：按 24h（3h增量）/ 7d（日增量）/ month（本月累计）返回真实多实例分桶曲线。"""
         cfg = repo.get_settings()
         tz = _timezone(cfg.get("timezone") or "Asia/Shanghai")
         now_dt = dt.datetime.now(tz)
         now_ts = int(now_dt.timestamp())
-        kind = range if range in ("24h", "7d", "month") else "month"
+        kind = span_kind if span_kind in ("24h", "7d", "month") else "month"
         if kind == "24h":
             step_sec = 3 * 3600
             buckets = 8
@@ -1507,7 +1510,7 @@ def register(app: FastAPI) -> None:
                 for d in day_nums
             ]
             labels = [
-                "今日" if d == now_dt.day else f"{now_dt.month:02d}-{d:02d}"
+                "今日" if d == now_dt.day else f"{d}日"
                 for d in day_nums
             ]
             query_from = start_ts

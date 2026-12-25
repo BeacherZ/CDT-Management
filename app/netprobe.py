@@ -854,16 +854,24 @@ def describe_server(
     # 精准识别旧版探针：
     # - script_cap == -1：已观测到该实例的旧版脚本心跳（无 net_probe_v 且无 net_probe），立刻提示待重装；
     # - script_cap == 1：已确认新版脚本，刚开开关后最多等 2 轮心跳，绝不误报待重装；
-    # - script_cap == 0：面板刚升级还未见过心跳，宽限 150 秒（约 2 轮心跳）后再判待重装。
+    # - script_cap == 0：面板刚升级还未见过新版心跳：
+    #   · 运行中（active）：宽限 150 秒（约 2 轮心跳）后再判待重装；
+    #   · 停机/离线但历史曾上报过旧探针（stale 且 last_at > 0）：直接判待重装（开机后跑的仍是旧脚本）。
     upgrade_needed = bool(
         cfg["enabled"]
         and server_enabled
         and probe_info["enabled"]
-        and probe_info["state"] == "active"
+        and probe_info["state"] in ("active", "stale")
         and checked_at == 0
         and (
             script_cap == -1
-            or (script_cap == 0 and updated_at > 0 and (now - updated_at) >= 150)
+            or (
+                script_cap == 0
+                and (
+                    (probe_info["state"] == "stale" and int(probe_info.get("last_at") or 0) > 0)
+                    or (updated_at > 0 and (now - updated_at) >= 150)
+                )
+            )
         )
     )
     if not cfg["enabled"] or not server_enabled:

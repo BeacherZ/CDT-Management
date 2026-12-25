@@ -269,6 +269,20 @@ export default function CostAuditModal({
         </button>
       </div>
 
+      {/* 扫描覆盖项提示：清楚列出排查的 5 类隐形扣费来源 */}
+      <div className="audit-scope">
+        <span className="audit-scope-label">扫描范围</span>
+        <div className="audit-scope-tags">
+          <span title="未绑定 ECS 的弹性公网 IP（按小时收保有费）">闲置 EIP</span>
+          <span title="状态为待挂载的按量云盘（未删仍按容量计费）">未挂载云盘</span>
+          <span title="未被自定义镜像引用的独立快照（识别 5 GiB 免费额度）">非镜像快照</span>
+          <span title="停机后仍按规格计费的普通停机 ECS（KeepCharging）">普通停机 ECS</span>
+          <span title="通过近 30 天 BSS 日账单识别 OSS 及未纳管资源扣费，无需额外 OSS 权限">
+            账单残留项（OSS / 未纳管）
+          </span>
+        </div>
+      </div>
+
       {notice && (
         <div className="audit-banner is-ok audit-banner-between">
           <div className="audit-banner-left">

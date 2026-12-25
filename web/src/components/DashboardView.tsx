@@ -31,10 +31,14 @@ function smoothPath(pts: [number, number][]): string {
     const p1 = pts[i]
     const p2 = pts[i + 1]
     const p3 = pts[i + 2 < pts.length ? i + 2 : pts.length - 1]
+    // 单调限幅：控制点 Y 严格夹在相邻两点之间，彻底避免平段接陡升时曲线掉到 0 线下方或顶部过冲
+    const minY = Math.min(p1[1], p2[1])
+    const maxY = Math.max(p1[1], p2[1])
+    const clampY = (y: number) => Math.max(minY, Math.min(maxY, y))
     const cp1x = p1[0] + (p2[0] - p0[0]) / 6
-    const cp1y = p1[1] + (p2[1] - p0[1]) / 6
+    const cp1y = clampY(p1[1] + (p2[1] - p0[1]) / 6)
     const cp2x = p2[0] - (p3[0] - p1[0]) / 6
-    const cp2y = p2[1] - (p3[1] - p1[1]) / 6
+    const cp2y = clampY(p2[1] - (p3[1] - p1[1]) / 6)
     d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`
   }
   return d
@@ -158,18 +162,37 @@ export default function DashboardView({
   const trafficChart = useMemo(() => {
     const pal = isDark ? TOP_COLORS_DARK : TOP_COLORS_LIGHT
     const restColor = isDark ? '#71717A' : '#94A3B8'
+    const nowDt = new Date()
+    const pad2 = (v: number) => String(v).padStart(2, '0')
     const fallbackLabels =
       chartRange === '24h'
-        ? ['00:00', '03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00']
+        ? Array.from({ length: 8 }, (_, i) => {
+            const t = new Date(nowDt.getTime() - (7 - i) * 3 * 3600 * 1000)
+            return `${pad2(t.getHours())}:${pad2(t.getMinutes())}`
+          })
         : chartRange === '7d'
-          ? ['D-6', 'D-5', 'D-4', 'D-3', 'D-2', '昨日', '今日']
-          : ['1日', '5日', '10日', '15日', '20日', '今日']
-    const labels = trafficSummary?.labels?.length ? trafficSummary.labels : fallbackLabels
+          ? Array.from({ length: 7 }, (_, i) => {
+              if (i === 6) return '今日'
+              const t = new Date(nowDt.getFullYear(), nowDt.getMonth(), nowDt.getDate() - (6 - i))
+              return `${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
+            })
+          : (() => {
+              const span = Math.max(1, nowDt.getDate())
+              const days =
+                span <= 5
+                  ? Array.from({ length: span }, (_, i) => i + 1)
+                  : Array.from(
+                      new Set([1, span, ...Array.from({ length: Math.floor((span - 1) / 5) }, (_, i) => (i + 1) * 5)]),
+                    ).sort((a, b) => a - b)
+              return days.map((d) => (d === span ? '今日' : `${d}日`))
+            })()
+    const matchedSummary = trafficSummary?.range === chartRange ? trafficSummary : null
+    const labels = matchedSummary?.labels?.length ? matchedSummary.labels : fallbackLabels
     const n = labels.length
-    const isDelta = trafficSummary?.mode === 'delta' || chartRange !== 'month'
+    const isDelta = matchedSummary?.mode === 'delta' || chartRange !== 'month'
     const rawSeries =
-      trafficSummary?.series?.length
-        ? trafficSummary.series
+      matchedSummary?.series?.length
+        ? matchedSummary.series
         : servers.map((s) => ({
             server_id: s.id,
             label: s.label,
@@ -210,10 +233,10 @@ export default function DashboardView({
     const yStep = niceAxisStep(rawMax, 3, 1.15)
     const maxVal = yStep * 3
     const periodTotal =
-      trafficSummary?.period_total_gb !== undefined
-        ? trafficSummary.period_total_gb
+      matchedSummary?.period_total_gb !== undefined
+        ? matchedSummary.period_total_gb
         : layers.reduce((acc, l) => acc + l.data.reduce((s, v) => s + v, 0), 0)
-    const hasHistory = trafficSummary ? trafficSummary.has_history !== false : true
+    const hasHistory = matchedSummary ? matchedSummary.has_history !== false : true
     return { labels, n, layers, maxVal, aggregated: sorted.length > 4, isDelta, periodTotal, hasHistory }
   }, [trafficSummary, servers, chartRange, isDark])
 
