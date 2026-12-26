@@ -343,7 +343,7 @@ body {
 }
 
 .ab-icon-btn.on:hover {
-  background: color-mix(in srgb, var(--ink) 6.5%, transparent);
+  background: var(--bg-subtle);
   color: var(--accent);
 }
 
@@ -786,7 +786,7 @@ body {
 
 .cmd-item:hover,
 .cmd-item.active {
-  background: var(--accent-soft);
+  background: var(--bg-subtle, var(--fill-subtle));
   color: var(--ink);
 }
 

@@ -13,7 +13,7 @@ import type { ThemeMode } from './types'
 export type ResolvedTheme = 'light' | 'dark'
 
 const THEME_COLOR: Record<ResolvedTheme, string> = {
-  light: '#F2F3F7',
+  light: '#ECEFF4',
   dark: '#121214',
 }
 

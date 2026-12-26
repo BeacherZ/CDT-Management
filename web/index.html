@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!-- 默认浅色：主题由后端设置决定，由 theme.ts 在运行时改写这两个 meta -->
     <meta name="color-scheme" content="light" />
-    <meta name="theme-color" content="#F2F3F7" />
+    <meta name="theme-color" content="#ECEFF4" />
     <!-- 首屏防主题闪变：后端在返回 index.html 时把真实主题写进 __BOOT_THEME__
          （见 app/main.py 的 spa 路由），首屏直接用它，不再靠 localStorage 猜。
          localStorage / 系统偏好只作兜底：Vite 开发模式没有后端注入，仍走原逻辑。 -->
@@ -36,7 +36,7 @@
           var scheme = document.querySelector('meta[name="color-scheme"]')
           if (scheme) scheme.setAttribute('content', theme)
           var color = document.querySelector('meta[name="theme-color"]')
-          if (color) color.setAttribute('content', theme === 'dark' ? '#121214' : '#F2F3F7')
+          if (color) color.setAttribute('content', theme === 'dark' ? '#121214' : '#ECEFF4')
         } catch (e) {
           /* localStorage 被禁用（隐私模式）：退回 index.html 的默认浅色 */
         }

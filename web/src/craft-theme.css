@@ -9,36 +9,36 @@
   --smooth: cubic-bezier(0.22, 1, 0.36, 1);
   --ease: var(--smooth);
 
-  /* 画布与表面：全站卡片与列表卡片统一柔和哑光白 #F8FAFD（护眼不刺眼、全站零色差） */
-  --bg: #F1F2F6;
-  --bg-canvas: #F1F2F6;
-  --bg-surface: #F8FAFD;
-  --bg-subtle: #EDF0F5;
+  /* 画布与表面：冰川瓷白三阶配色（画布 #ECEFF4 → 停机卡 #F0F3F7 → 主/运行卡 #FCFDFE，等阶递增，纯净自然） */
+  --bg: #ECEFF4;
+  --bg-canvas: #ECEFF4;
+  --bg-surface: #FCFDFE;
+  --bg-subtle: #F2F5F8;
   --bg-elevated: #FFFFFF;
-  --bg-nav: rgba(248, 250, 253, 0.86);
+  --bg-nav: rgba(252, 253, 254, 0.90);
 
-  --panel: #F8FAFD;
-  --panel-solid: #F8FAFD;
-  --panel-soft: #EDF0F5;
-  --panel-inset: #EDF0F5;
-  --fill-subtle: #EDF0F5;
-  --fill-field: #EDF0F5;
+  --panel: #FCFDFE;
+  --panel-solid: #FCFDFE;
+  --panel-soft: #F2F5F8;
+  --panel-inset: #F2F5F8;
+  --fill-subtle: #F2F5F8;
+  --fill-field: #F2F5F8;
 
-  /* 线条 */
-  --line: #DFE3EC;
-  --line-strong: #CFD5E2;
-  --border-hairline: #DFE3EC;
-  --border-strong: #CFD5E2;
-  --hairline: rgba(255, 255, 255, 0.8);
+  /* 线条（与 #ECEFF4 画布丝滑衔接的柔和冰银细边） */
+  --line: #DDE3EC;
+  --line-strong: #C9D2DF;
+  --border-hairline: #DDE3EC;
+  --border-strong: #C9D2DF;
+  --hairline: rgba(255, 255, 255, 0.88);
 
-  /* 文字 */
-  --ink: #18181B;
-  --ink-soft: #3F3F46;
-  --muted: #52525B;
-  --muted-soft: #71717A;
-  --text-primary: #18181B;
-  --text-secondary: #52525B;
-  --text-muted: #71717A;
+  /* 文字（高清晰中性深炭灰） */
+  --ink: #1A1F29;
+  --ink-soft: #3B4252;
+  --muted: #5A6475;
+  --muted-soft: #7C8698;
+  --text-primary: #1A1F29;
+  --text-secondary: #5A6475;
+  --text-muted: #7C8698;
 
   /* 主强调色：纯净科技蓝（方案 1 Logo） */
   --accent: #2563EB;
@@ -71,21 +71,21 @@
   --run-1: #10B981;
   --run-2: #059669;
 
-  /* 实例卡片状态：运行中与全站卡片统一 #F8FAFD，停机与未绑定 DNS 行同步降一阶 #EEF1F6 保持清晰层次 */
-  --icard-run-bg: #F8FAFD;
-  --icard-run-bd: #DFE3EC;
-  --icard-stop-bg: #EEF1F6;
-  --icard-stop-bd: #D9DFE9;
+  /* 实例卡片状态：运行卡 #FCFDFE（+16阶清亮悬浮），停机卡 #F0F3F7（较运行卡明显降阶、仍轻浮于 #ECEFF4 画布之上） */
+  --icard-run-bg: #FCFDFE;
+  --icard-run-bd: #DDE3EC;
+  --icard-stop-bg: #F0F3F7;
+  --icard-stop-bd: #D2DAE4;
 
-  /* 圆角与弥散阴影 */
+  /* 圆角与物理悬浮投影（接触微影 + 收口下落浮影，大小卡片立体漂浮、边缘干净不发脏） */
   --radius-xl: 22px;
   --radius-lg: 20px;
   --radius-md: 12px;
   --radius-sm: 9px;
-  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-2: 0 2px 4px rgba(15, 23, 42, 0.025), 0 10px 26px -6px rgba(15, 23, 42, 0.06);
-  --shadow-3: 0 6px 14px rgba(15, 23, 42, 0.06), 0 18px 36px -10px rgba(15, 23, 42, 0.10);
-  --shadow-pop: 0 18px 44px rgba(15, 23, 42, 0.14);
+  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.045);
+  --shadow-2: 0 1px 2px rgba(15, 23, 42, 0.045), 0 6px 16px -4px rgba(15, 23, 42, 0.08);
+  --shadow-3: 0 4px 10px rgba(15, 23, 42, 0.06), 0 12px 26px -6px rgba(15, 23, 42, 0.11);
+  --shadow-pop: 0 14px 34px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.05);
 }
 
 :root[data-theme='dark'] {
@@ -169,16 +169,16 @@ body::before,
   background: none !important;
 }
 
-/* ------------------------------------------------------ 顶栏导航（严格复刻草稿） */
+/* ------------------------------------------------------ 顶栏导航（贴顶通栏，与卡片严格同色 #FCFDFE / #1A1A1E） */
 .ab-nav-wrap {
   border-bottom: 1px solid var(--border-hairline);
-  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.025);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .ab-nav-wrap::before {
-  background: var(--bg-nav);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--bg-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .ab-pill {
@@ -252,12 +252,21 @@ body::before,
 }
 
 .ab-auto-menu {
-  top: calc(100% - 4px);
+  top: calc(100% + 4px);
   border-radius: 16px;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--shadow-pop);
+  /* 负扩展向下方收口投影，杜绝向上方主菜单按钮区域溢出阴影灰斑 */
+  box-shadow:
+    0 4px 10px -4px rgba(15, 23, 42, 0.06),
+    0 12px 24px -10px rgba(15, 23, 42, 0.14);
   padding: 6px;
+}
+
+:root[data-theme='dark'] .ab-auto-menu {
+  box-shadow:
+    0 6px 14px -4px rgba(0, 0, 0, 0.42),
+    0 16px 32px -10px rgba(0, 0, 0, 0.58);
 }
 
 .ab-auto-option {
@@ -406,7 +415,7 @@ body::before,
   color: #18181B;
 }
 
-/* ------------------------------------------------------ 统一卡片表面（全站一致 #FAFBFD / #1A1A1E） */
+/* ------------------------------------------------------ 统一卡片表面（全站一致 #FCFDFE / #1A1A1E） */
 .card:not(.dns-row),
 .stat,
 .modal,
@@ -421,6 +430,12 @@ body::before,
   box-shadow: var(--shadow-2);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+}
+
+/* 与 .card 同级参与定位绘制，避免上方 .card（如工具栏）阴影覆盖压进下方大卡上沿 */
+.settings-body,
+.dns-list.dns-table-list {
+  position: relative;
 }
 
 .card::before,
@@ -482,12 +497,20 @@ body::before,
   background: color-mix(in srgb, var(--icard-stop-bg) 72%, var(--bg-subtle)) !important;
 }
 
-/* 实例卡片：运行中清亮、停机对齐 HTML 草稿 v16 哑光灰阶，流量条同步变灰 */
+/* 实例卡片：运行中清亮悬浮、停机柔和降阶微浮 */
 .card.server-card {
   background: var(--icard-stop-bg) !important;
   border-color: var(--icard-stop-bd) !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02) !important;
-  transition: transform 0.28s var(--spring), border-color 0.2s ease, background-color 0.2s ease;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.045) !important;
+  transition: transform 0.28s var(--spring), border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.22s ease;
+}
+
+:root:not([data-theme='dark']) .card.server-card:not(.is-live) {
+  --bg-subtle: #E6ECF3;
+  --fill-subtle: #E6ECF3;
+  --panel-inset: #E6ECF3;
+  --line: #D2DAE4;
+  --border-hairline: #D2DAE4;
 }
 
 .card.server-card:not(.is-live) .head strong {
@@ -511,13 +534,13 @@ body::before,
 .card.server-card:hover {
   transform: translateY(-2px);
   border-color: var(--icard-stop-bd) !important;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02) !important;
+  box-shadow: 0 3px 10px -2px rgba(15, 23, 42, 0.065) !important;
 }
 
 .card.server-card.is-live:hover {
   transform: translateY(-3px);
   border-color: var(--icard-run-bd) !important;
-  box-shadow: var(--shadow-2) !important;
+  box-shadow: var(--shadow-3) !important;
 }
 
 /* 实例卡片费用胶囊：本月 / 预测 / 余额三项等间距均布，刷新按钮贴右 */
@@ -642,8 +665,10 @@ body::before,
 .ab-tabbar,
 .ab-mobile-tools-menu,
 .ab-mobile-auto-menu {
-  background: var(--bg-nav);
+  background: var(--bg-surface);
   border-color: var(--border-hairline);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* ------------------------------------------------------ 按钮（Tech Blue 渐变主按钮 + 弹性反馈） */
@@ -956,11 +981,12 @@ body::before,
   padding: 15px 18px;
   gap: 6px;
   overflow: hidden;
-  transition: transform 0.28s var(--spring), border-color 0.2s ease;
+  transition: transform 0.28s var(--spring), border-color 0.2s ease, box-shadow 0.22s ease;
 }
 
 .deck-card:hover {
   transform: translateY(-2px);
+  box-shadow: var(--shadow-3);
 }
 
 .deck-top {
@@ -1274,7 +1300,7 @@ body::before,
 
 .host-mini-card {
   background: var(--bg-subtle);
-  border: 1px solid transparent;
+  border: 1px solid var(--border-hairline);
   border-radius: 11px;
   padding: 8px 10px;
   text-align: left;
@@ -1283,6 +1309,7 @@ body::before,
   justify-content: space-between;
   gap: 5px;
   color: var(--text-secondary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
   cursor: pointer;
   transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, transform 0.22s var(--spring), color 0.18s ease;
 }
@@ -1343,7 +1370,7 @@ body::before,
 .host-mini-card:hover {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.08);
   transform: translateY(-2px);
 }
 
@@ -1382,13 +1409,15 @@ body::before,
   flex-direction: column;
   gap: 4px;
   text-align: left;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
   cursor: pointer;
-  transition: background-color 0.18s ease, border-color 0.18s ease, transform 0.22s var(--spring);
+  transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, transform 0.22s var(--spring);
 }
 
 .cost-strip:hover {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
+  box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.08);
   transform: translateY(-1.5px);
 }
 
@@ -1756,6 +1785,7 @@ body::before,
 /* ≤ 768px：移动端核心布局精简、防溢出、贴边对齐 */
 @media (max-width: 768px) {
   .ab-pill {
+    height: 54px;
     padding: 0 14px;
   }
 

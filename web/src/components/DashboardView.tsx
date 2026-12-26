@@ -532,8 +532,8 @@ export default function DashboardView({
         <defs>
           {builtLayers.map((l, idx) => (
             <linearGradient key={idx} id={`tr-grad-${idx}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={l.color} stopOpacity="0.24" />
-              <stop offset="100%" stopColor={l.color} stopOpacity="0.02" />
+              <stop offset="0%" stopColor={l.color} stopOpacity="0.12" />
+              <stop offset="100%" stopColor={l.color} stopOpacity="0.01" />
             </linearGradient>
           ))}
         </defs>
@@ -690,12 +690,12 @@ export default function DashboardView({
       <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
         <defs>
           <linearGradient id="dash-cost-act" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={roseCol} stopOpacity="0.24" />
-            <stop offset="100%" stopColor={roseCol} stopOpacity="0.02" />
+            <stop offset="0%" stopColor={roseCol} stopOpacity="0.12" />
+            <stop offset="100%" stopColor={roseCol} stopOpacity="0.01" />
           </linearGradient>
           <linearGradient id="dash-cost-pred" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={amberCol} stopOpacity="0.20" />
-            <stop offset="100%" stopColor={amberCol} stopOpacity="0.02" />
+            <stop offset="0%" stopColor={amberCol} stopOpacity="0.11" />
+            <stop offset="100%" stopColor={amberCol} stopOpacity="0.01" />
           </linearGradient>
         </defs>
         {[0, 1, 2, 3].map((t) => {
@@ -837,12 +837,7 @@ export default function DashboardView({
           </button>
           <button
             type="button"
-            className={`unified-pill${
-              overview.notifications.enabled === false ||
-              overview.notifications.channels.length === 0
-                ? ' is-muted'
-                : ''
-            }`}
+            className={`unified-pill${overview.notifications.enabled === false ? ' is-muted' : ''}`}
             onClick={() => onNavigate('notify')}
             title="前往事件报告与通知渠道"
           >
