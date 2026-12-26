@@ -1501,21 +1501,26 @@ def register(app: FastAPI) -> None:
             month_start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             start_ts = int(month_start.timestamp())
             span = max(1, now_dt.day)
-            if span <= 5:
-                day_nums = list(range(1, span + 1))
+            if span == 1:
+                # 每月 1 号补月初起点（00:00）与当前时刻两点，避免单点画不出曲线
+                edges = [start_ts, now_ts]
+                labels = ["00:00", "今日"]
             else:
-                # 1 日 + 5 的倍数日 + 当日（与费用分析曲线横坐标节奏一致）
-                day_nums = sorted({1, span} | set(range(5, span, 5)))
-            edges = [
-                now_ts
-                if d == now_dt.day
-                else int(now_dt.replace(day=d, hour=23, minute=59, second=59, microsecond=0).timestamp())
-                for d in day_nums
-            ]
-            labels = [
-                "今日" if d == now_dt.day else f"{d}日"
-                for d in day_nums
-            ]
+                if span <= 5:
+                    day_nums = list(range(1, span + 1))
+                else:
+                    # 1 日 + 5 的倍数日 + 当日（与费用分析曲线横坐标节奏一致）
+                    day_nums = sorted({1, span} | set(range(5, span, 5)))
+                edges = [
+                    now_ts
+                    if d == now_dt.day
+                    else int(now_dt.replace(day=d, hour=23, minute=59, second=59, microsecond=0).timestamp())
+                    for d in day_nums
+                ]
+                labels = [
+                    "今日" if d == now_dt.day else f"{d}日"
+                    for d in day_nums
+                ]
             query_from = start_ts
             mode = "cumulative"
 

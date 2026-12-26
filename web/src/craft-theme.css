@@ -953,8 +953,8 @@ body::before,
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 16px 18px;
-  gap: 10px;
+  padding: 15px 18px;
+  gap: 6px;
   overflow: hidden;
   transition: transform 0.28s var(--spring), border-color 0.2s ease;
 }
@@ -1163,18 +1163,18 @@ body::before,
 
 .chart-stage {
   position: relative;
-  padding: 6px 2px 0;
+  padding: 0 2px;
   flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  min-height: 142px;
+  min-height: 122px;
 }
 
 .chart-safety-tag {
-  align-self: flex-end;
-  margin-right: 2px;
-  margin-bottom: -8px;
+  position: absolute;
+  top: 0;
+  right: 2px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1185,7 +1185,6 @@ body::before,
   padding: 2px 8px;
   border-radius: 999px;
   pointer-events: none;
-  position: relative;
   z-index: 2;
 }
 
@@ -1210,7 +1209,7 @@ body::before,
 
 .chart-svg {
   width: 100%;
-  height: 128px;
+  height: 122px;
   display: block;
   overflow: visible;
 }

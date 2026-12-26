@@ -240,6 +240,7 @@ export default function DashboardView({
             })
           : (() => {
               const span = Math.max(1, nowDt.getDate())
+              if (span === 1) return ['00:00', '今日']
               const days =
                 span <= 5
                   ? Array.from({ length: span }, (_, i) => i + 1)
@@ -400,12 +401,16 @@ export default function DashboardView({
       if (monthDays - d >= 3) axisTickDays.add(d)
     }
 
+    const useUsdAxis = !hasCNY && hasUSD && !convertUSD
+    const axisPrefix = useUsdAxis ? '$' : '¥'
+    const pointVal = (cn: number, us: number) => (useUsdAxis ? us : cn + us * usdToCny)
+
     let points: {
       day: number
       label: string
       cn: number
       us: number
-      totalCNY: number
+      totalVal: number
       isForecast: boolean
       showTick: boolean
     }[] = []
@@ -426,7 +431,7 @@ export default function DashboardView({
           label: p.date.slice(5),
           cn,
           us,
-          totalCNY: cn + us * usdToCny,
+          totalVal: pointVal(cn, us),
           isForecast: p.is_forecast,
           showTick: axisTickDays.has(p.day),
         }
@@ -445,7 +450,7 @@ export default function DashboardView({
           label: fmtDayLabel(d),
           cn,
           us,
-          totalCNY: cn + us * usdToCny,
+          totalVal: pointVal(cn, us),
           isForecast,
           showTick: axisTickDays.has(d),
         }
@@ -455,7 +460,7 @@ export default function DashboardView({
       0,
       points.reduce((last, p, i) => (!p.isForecast ? i : last), 0),
     )
-    const rawCostMax = Math.max(...points.map((p) => p.totalCNY), 0)
+    const rawCostMax = Math.max(...points.map((p) => p.totalVal), 0)
     const costStep = niceAxisStep(rawCostMax, 3, 1.25)
     const maxCurve = costStep * 3
 
@@ -463,6 +468,7 @@ export default function DashboardView({
       hasCost,
       hasCNY,
       hasUSD,
+      axisPrefix,
       cnyActual,
       cnyPred,
       usdActual,
@@ -480,7 +486,7 @@ export default function DashboardView({
       splitIdx,
       maxCurve,
     }
-  }, [costSnap, servers, overview.month_days, usdToCny])
+  }, [costSnap, servers, overview.month_days, usdToCny, convertUSD])
 
   const formatCostMix = (cn: number, us: number) => {
     if (convertUSD) return `¥${(cn + us * usdToCny).toFixed(2)}`
@@ -495,10 +501,10 @@ export default function DashboardView({
   const renderTrafficSvg = () => {
     const { labels, n, layers, maxVal } = trafficChart
     const W = 680
-    const H = 128
+    const H = 122
     const padL = 38
     const padR = 12
-    const padT = 18
+    const padT = 10
     const padB = 20
     const plotW = W - padL - padR
     const plotH = H - padT - padB
@@ -639,14 +645,14 @@ export default function DashboardView({
 
   // ---- 渲染右侧费用预测图 SVG ----
   const renderCostSvg = () => {
-    const { points, splitIdx, maxCurve, monthDays } = costData
+    const { points, splitIdx, maxCurve, monthDays, axisPrefix } = costData
     const n = points.length
     if (n < 2) return null
     const W = 520
-    const H = 128
+    const H = 122
     const padL = 42
     const padR = 14
-    const padT = 18
+    const padT = 10
     const padB = 20
     const plotW = W - padL - padR
     const plotH = H - padT - padB
@@ -658,10 +664,10 @@ export default function DashboardView({
 
     const actualPts: [number, number][] = points
       .slice(0, splitIdx + 1)
-      .map((p, i) => [xPos(i), yPos(p.totalCNY)])
+      .map((p, i) => [xPos(i), yPos(p.totalVal)])
     const forecastPts: [number, number][] = points
       .slice(splitIdx)
-      .map((p, i) => [xPos(splitIdx + i), yPos(p.totalCNY)])
+      .map((p, i) => [xPos(splitIdx + i), yPos(p.totalVal)])
 
     const actualLine = smoothPath(actualPts)
     const actualArea =
@@ -675,9 +681,9 @@ export default function DashboardView({
         : ''
 
     const splitX = xPos(splitIdx)
-    const splitY = yPos(points[splitIdx].totalCNY)
+    const splitY = yPos(points[splitIdx].totalVal)
     const endX = xPos(n - 1)
-    const endY = yPos(points[n - 1].totalCNY)
+    const endY = yPos(points[n - 1].totalVal)
     const hasEndLabel = n - 1 > splitIdx
 
     return (
@@ -714,7 +720,7 @@ export default function DashboardView({
                 fontSize={10.5}
                 className="mono"
               >
-                ¥{fmtAxisTick(val)}
+                {axisPrefix}{fmtAxisTick(val)}
               </text>
             </g>
           )
@@ -914,18 +920,17 @@ export default function DashboardView({
               </div>
             )}
             {renderTrafficSvg()}
-            {trafficHover && (
+            {trafficHover && (() => {
+              const stageW = trafficStageRef.current?.clientWidth ?? 560
+              const rawLeft =
+                trafficHover.svgX / 680 > 0.56
+                  ? (trafficHover.svgX / 680) * stageW - 216
+                  : (trafficHover.svgX / 680) * stageW + 12
+              const clampedLeft = Math.min(Math.max(8, rawLeft), Math.max(8, stageW - 224))
+              return (
               <div
                 className="chart-tooltip"
-                style={{
-                  top: 10,
-                  left: Math.max(
-                    8,
-                    (trafficHover.svgX / 680 > 0.56
-                      ? (trafficHover.svgX / 680) * (trafficStageRef.current?.clientWidth ?? 560) - 210
-                      : (trafficHover.svgX / 680) * (trafficStageRef.current?.clientWidth ?? 560) + 12),
-                  ),
-                }}
+                style={{ top: 10, left: clampedLeft }}
               >
                 <div className="tooltip-time">
                   <span>
@@ -952,7 +957,8 @@ export default function DashboardView({
                   </div>
                 ))}
               </div>
-            )}
+              )
+            })()}
           </div>
 
           <div className="tray-wrapper">
@@ -1114,8 +1120,8 @@ export default function DashboardView({
           <div className="chart-stage" ref={costStageRef}>
             {costReady && costData.points.length - 1 > costData.splitIdx && (() => {
               const endPt = costData.points[costData.points.length - 1]
-              const endY = 18 + 90 - (endPt.totalCNY / costData.maxCurve) * 90
-              const bottomPx = Math.min(104, Math.max(28, Math.round(128 - endY + 11)))
+              const endY = 10 + 92 - (endPt.totalVal / costData.maxCurve) * 92
+              const bottomPx = Math.min(98, Math.max(28, Math.round(122 - endY + 10)))
               return (
                 <div className="cost-end-label mono" style={{ bottom: bottomPx }}>
                   预测 {formatCostMix(endPt.cn, endPt.us)}
@@ -1123,18 +1129,17 @@ export default function DashboardView({
               )
             })()}
             {renderCostSvg()}
-            {costHover && costData.points[costHover.idx] && (
+            {costHover && costData.points[costHover.idx] && (() => {
+              const stageW = costStageRef.current?.clientWidth ?? 420
+              const rawLeft =
+                costHover.svgX / 520 > 0.52
+                  ? (costHover.svgX / 520) * stageW - 216
+                  : (costHover.svgX / 520) * stageW + 12
+              const clampedLeft = Math.min(Math.max(8, rawLeft), Math.max(8, stageW - 224))
+              return (
               <div
                 className="chart-tooltip"
-                style={{
-                  top: 10,
-                  left: Math.max(
-                    8,
-                    (costHover.svgX / 520 > 0.52
-                      ? (costHover.svgX / 520) * (costStageRef.current?.clientWidth ?? 420) - 210
-                      : (costHover.svgX / 520) * (costStageRef.current?.clientWidth ?? 420) + 12),
-                  ),
-                }}
+                style={{ top: 10, left: clampedLeft }}
               >
                 <div className="tooltip-time">
                   <span>
@@ -1182,7 +1187,8 @@ export default function DashboardView({
                   </div>
                 )}
               </div>
-            )}
+              )
+            })()}
           </div>
 
           <div className="tray-wrapper">
