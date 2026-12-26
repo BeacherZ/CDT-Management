@@ -1993,7 +1993,11 @@ def _account_summary(
     raw_ana_mtd = info.get("analysis_overview_mtd")
     has_analysis_ov = raw_ana_mtd is not None and str(info.get("analysis_cycle") or "") == cycle
     if has_analysis_ov:
-        analysis_mtd = max(ledger_mtd, max(0.0, float(raw_ana_mtd)))
+        # 直接采用上次分析时刻的官网月账单汇总（含阿里云抹零优惠 RoundDownDiscount），
+        # 不与未抹零的日账单求和 ledger_mtd 取 max，避免分析基准恒比官网已出多 0.01。
+        analysis_mtd = max(0.0, float(raw_ana_mtd))
+    elif has_overview:
+        analysis_mtd = mtd
     elif observed:
         analysis_mtd = ledger_mtd
     else:
@@ -2862,15 +2866,16 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             and str(row["billing_date"]) <= today_iso
             and str(row.get("instance_id") or "") in own_inst_ids
         )
-        # 组队建议的预算基准与费用预测对齐：使用上次分析时刻的已出基线，
-        # 避免 10 分钟轮询的新增已出与尚未扣除的剩余小时重复计费；
-        # 仍保留账号级基线差（如非日账单的预付费/EIP 保有费）。
+        # 组队建议的预算基准与费用预测对齐：使用上次分析时刻的官网已出基线（含抹零优惠），
+        # 避免 10 分钟轮询的新增已出与尚未扣除的剩余小时重复计费，也避免未抹零日账单之和顶高 0.01。
         if has_analysis_ov:
-            ana_acct_mtd: float | None = max(raw_acct_mtd, max(0.0, float(raw_ana_mtd)))
+            ana_acct_mtd: float | None = max(0.0, float(raw_ana_mtd))
+        elif ov_mtd is not None:
+            ana_acct_mtd = ov_mtd
         elif observed:
             ana_acct_mtd = raw_acct_mtd
         else:
-            ana_acct_mtd = ov_mtd
+            ana_acct_mtd = None
         if ana_acct_mtd is not None:
             month_mtd = ana_acct_mtd if not own_inst_ids else max(0.0, ana_acct_mtd - own_mtd)
         else:

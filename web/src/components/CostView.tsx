@@ -212,19 +212,16 @@ function ItemRow({
     liveMtd !== undefined &&
     Math.abs(liveMtd - baseMtd) >= 0.005
   const planTitle =
-    `预测本月 ${amount(item.projected_month, item.currency)}${item.projected_floored_by_live ? '（已按官网实时已出托底）' : ''}\n` +
-    `= ${hasLiveDelta ? '分析基准已出' : '本月已出'} ${amount(baseMtd, item.currency)}（${mtdBreak}${boundaryNote}）\n` +
+    `预测本月 ${amount(item.projected_month, item.currency)}${item.projected_floored_by_live ? '（已按当前最新已出兜底）' : ''}\n` +
+    `= ${hasLiveDelta ? '上次分析已出' : '本月已出'} ${amount(baseMtd, item.currency)}（${mtdBreak}${boundaryNote}）\n` +
     `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
     `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
     (hasLiveDelta
-      ? `\n官网实时已出 ${amount(liveMtd, item.currency)}（${
+      ? `\n当前最新已出 ${amount(liveMtd, item.currency)}（${
           item.projected_floored_by_live
-            ? '已高于上次分析预测，定时 / 手动重新分析后更新基准'
-            : '定时 / 手动重新分析后同步预测基准'
+            ? '已超过上次预测，点「重新分析」后重算'
+            : '下次定时或点「重新分析」后更新预测'
         }）`
-      : '') +
-    (waived
-      ? `\n国际站整月消费 ${amount(item.account_projected_month, item.currency)} < ${amount(item.waiver_threshold, item.currency)} 免单 → 预计实付 ${amount(item.projected_payable, item.currency)}`
       : '')
   const targetNote =
     item.instance_target !== null ? '自定义' : item.global_target !== null ? '全局' : ''
