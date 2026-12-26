@@ -515,8 +515,12 @@ export type CostItem = {
   secret_configured: boolean
   /** 本月已出账（折后应付，不含抹零行） */
   month_to_date: number | null
-  /** 预测月账单 = 已出账 + 剩余开机小时 × 开机单价 + 剩余停机小时 × 停机单价（按当前托管配置现算） */
+  /** 上次费用分析时刻的已出基准（用于与剩余小时数严格对齐，避免 10 分钟轮询引起预测漂移） */
+  analysis_month_to_date?: number | null
+  /** 预测月账单 = 分析基准已出 + 剩余开机小时 × 开机单价 + 剩余停机小时 × 停机单价（按当前托管配置现算） */
   projected_month: number | null
+  /** 官网实时已出已高于上次分析预测、由实时已出托底时为 true */
+  projected_floored_by_live?: boolean
   compute_month_to_date: number | null
   fixed_month_to_date: number | null
   /** 正常开机小时费：只取开机日（计算小时 > 0）的计算项实付 ÷ 计费小时，近 N 天加权均值 */

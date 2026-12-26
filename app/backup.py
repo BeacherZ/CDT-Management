@@ -228,6 +228,8 @@ def _collect_payload() -> dict[str, Any]:
             "owner_id": str(r["owner_id"] or ""),
             "overview_mtd": r["overview_mtd"],
             "overview_cycle": str(r["overview_cycle"] or ""),
+            "analysis_overview_mtd": r["analysis_overview_mtd"],
+            "analysis_cycle": str(r["analysis_cycle"] or ""),
         }
         for r in db.query("SELECT * FROM cost_accounts ORDER BY account_key ASC")
     ]
@@ -620,8 +622,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             conn.execute(
                 "INSERT OR REPLACE INTO cost_accounts("
                 "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, "
-                "  overview_mtd, overview_cycle"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  overview_mtd, overview_cycle, analysis_overview_mtd, analysis_cycle"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(item.get("account_key") or ""),
                     str(item.get("site") or ""),
@@ -633,6 +635,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     str(item.get("owner_id") or ""),
                     item.get("overview_mtd"),
                     str(item.get("overview_cycle") or ""),
+                    item.get("analysis_overview_mtd"),
+                    str(item.get("analysis_cycle") or ""),
                 ),
             )
 

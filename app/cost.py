@@ -542,18 +542,43 @@ def _save_state(
     owner_id: str = "",
     overview_mtd: float | None = None,
     overview_cycle: str = "",
+    analysis_overview_mtd: float | None = None,
+    analysis_cycle: str = "",
 ) -> None:
     db.execute(
-        "INSERT INTO cost_accounts(account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "INSERT INTO cost_accounts("
+        "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id, "
+        "  overview_mtd, overview_cycle, analysis_overview_mtd, analysis_cycle"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(account_key) DO UPDATE SET "
         "site=excluded.site, currency=excluded.currency, fetched_at=excluded.fetched_at, "
         "last_day=excluded.last_day, error=excluded.error, error_at=excluded.error_at, "
         "owner_id=CASE WHEN excluded.owner_id<>'' THEN excluded.owner_id ELSE cost_accounts.owner_id END, "
         "overview_mtd=CASE WHEN excluded.overview_mtd IS NOT NULL THEN excluded.overview_mtd ELSE cost_accounts.overview_mtd END, "
-        "overview_cycle=CASE WHEN excluded.overview_cycle<>'' THEN excluded.overview_cycle ELSE cost_accounts.overview_cycle END",
-        (key, site, currency, fetched_at, last_day, error, error_at, owner_id, overview_mtd, overview_cycle),
+        "overview_cycle=CASE WHEN excluded.overview_cycle<>'' THEN excluded.overview_cycle ELSE cost_accounts.overview_cycle END, "
+        "analysis_overview_mtd=CASE WHEN excluded.analysis_overview_mtd IS NOT NULL THEN excluded.analysis_overview_mtd ELSE cost_accounts.analysis_overview_mtd END, "
+        "analysis_cycle=CASE WHEN excluded.analysis_cycle<>'' THEN excluded.analysis_cycle ELSE cost_accounts.analysis_cycle END",
+        (
+            key,
+            site,
+            currency,
+            fetched_at,
+            last_day,
+            error,
+            error_at,
+            owner_id,
+            overview_mtd,
+            overview_cycle,
+            analysis_overview_mtd,
+            analysis_cycle,
+        ),
     )
+    if owner_id and analysis_overview_mtd is not None and analysis_cycle:
+        db.execute(
+            "UPDATE cost_accounts SET analysis_overview_mtd=?, analysis_cycle=? "
+            "WHERE owner_id=? AND site=?",
+            (analysis_overview_mtd, analysis_cycle, owner_id, site),
+        )
 
 
 def record_account_overview(
@@ -752,6 +777,8 @@ def refresh_account(
         error=error,
         error_at=now if error else 0,
         owner_id=owner_id,
+        analysis_overview_mtd=round(float(overview_mtd), 2) if overview_mtd is not None else None,
+        analysis_cycle=cur_cycle if overview_mtd is not None else "",
     )
     if overview_mtd is not None:
         record_account_overview(
@@ -1539,6 +1566,29 @@ def _unbilled_gap_day_nums(last_observed_s: str, today: dt.date) -> list[int]:
     return out
 
 
+def _analysis_anchor_day(
+    state: dict[str, Any] | None,
+    today: dt.date,
+    cycle: str,
+    tz: dt.tzinfo,
+) -> dt.date:
+    """上次费用分析（定时 / 手动）的锚定自然日（限当月且早于今天）。
+
+    00:00–定时分析前跨日窗口保持单价样本窗口稳定不跳动；
+    跨自然月（1 号 0 点）自动切回新月 today 归零重算。
+    """
+    fetched_at = int((state or {}).get("fetched_at") or 0)
+    if fetched_at <= 0:
+        return today
+    try:
+        anchor = dt.datetime.fromtimestamp(fetched_at, tz).date()
+    except (OverflowError, OSError, ValueError):
+        return today
+    if anchor.strftime("%Y-%m") == cycle and anchor < today:
+        return anchor
+    return today
+
+
 def _profile(
     server: dict[str, Any],
     rows: list[dict[str, Any]],
@@ -1549,6 +1599,7 @@ def _profile(
     price_days: int = DEFAULT_PRICE_DAYS,
     hosting: dict[str, Any] | None = None,
     now_hours: float | None = None,
+    rate_today: dt.date | None = None,
 ) -> dict[str, Any]:
     """实例费用画像：单价只用完整日算，预测按当天已出账账本 + 剩余时段算。
 
@@ -1605,9 +1656,11 @@ def _profile(
     for day, slot in daily.items():
         slot["fixed_seconds"] = fixed_seconds.get(day, 0.0)
 
+    rate_today_s = (rate_today or today).isoformat()
+
     def _is_complete_day(day: str) -> bool:
-        if day >= today_s:
-            return False  # 当天始终按部分日处理（满 24h 时剩余会自然归零）
+        if day >= rate_today_s:
+            return False  # 当天（及跨 0 点未刷新前的上次分析日）始终按部分日处理，避免跨午夜单价样本漂移
         if not has_fixed_history:
             return True
         return daily.get(day, {}).get("fixed_seconds", 0.0) >= 86340.0
@@ -1836,6 +1889,7 @@ def _account_summary(
     targets: dict[str, float] | None = None,
     member_items: list[dict[str, Any]] | None = None,
     now_hours: float | None = None,
+    rate_today: dt.date | None = None,
 ) -> dict[str, Any]:
     site, currency = _site_currency(key, state, rows, repo.normalize_site(servers[0].get("site")) if servers else "")
     items = _unique_member_items(member_items)
@@ -1893,13 +1947,14 @@ def _account_summary(
         if str(item.get("instance_id") or "") not in targeted_ids:
             pool_member_remaining += remain
     today_s = today.isoformat()
+    rate_today_s = (rate_today or today).isoformat()
     fixed_seconds = _fixed_seconds_by_day(rows)
     has_fixed = bool(fixed_seconds)
     all_days = sorted(daily_total)
     complete_days = [
         d
         for d in all_days
-        if d < today_s and (not has_fixed or fixed_seconds.get(d, 0.0) >= 86340.0)
+        if d < rate_today_s and (not has_fixed or fixed_seconds.get(d, 0.0) >= 86340.0)
     ]
     rate_source = complete_days if complete_days else all_days
     recent_days = rate_source[-max(1, price_days):]
@@ -1910,34 +1965,62 @@ def _account_summary(
     )
     future_days = max(0, month_days - today.day)
     acct_gap_days = len(_unbilled_gap_day_nums(latest_bill_day, today))
-    acct_today_billed = False
-    if today_s in daily_total:
-        sp = float(fixed_seconds.get(today_s) or 0.0)
-        acct_today_billed = sp > 0
-        cutoff = sp / 3600.0 if sp > 0 else 0.0
-        cutoff = max(0.0, min(24.0, cutoff))
-        today_units = (24.0 - cutoff) / 24.0
-    else:
-        today_units = 1.0
-    remaining_day_units = future_days + today_units + acct_gap_days
+    acct_today_billed = bool(today_s in daily_total and float(fixed_seconds.get(today_s) or 0.0) > 0)
+    partial_day_units = 0.0
+    for day_key in all_days:
+        if not day_key.startswith(cycle) or day_key > today_s:
+            continue
+        if day_key < rate_today_s and (not has_fixed or fixed_seconds.get(day_key, 0.0) >= 86340.0):
+            continue
+        sp = float(fixed_seconds.get(day_key) or 0.0)
+        cutoff = max(0.0, min(24.0, sp / 3600.0)) if sp > 0 else 0.0
+        partial_day_units += max(0.0, 24.0 - cutoff) / 24.0
+    today_unbilled_unit = 1.0 if today_s not in daily_total else 0.0
+    remaining_day_units = future_days + today_unbilled_unit + acct_gap_days + partial_day_units
+    ledger_mtd = mtd
+    ledger_pool_mtd = pool_mtd
     info = state or {}
-    # 若已拿到阿里云官网「月账单汇总（QueryBillOverview）」且属于当月，优先以官网汇总作为权威已出值
+    # 已出值：优先采用阿里云官网「月账单汇总（QueryBillOverview）」实时累加，与官网一分不差；
+    # 预测基线：锚定上次费用分析（定时/手动重新分析）时刻的账本基线，与 10 分钟轮询解耦，
+    # 彻底避免新入账小时费与剩余小时费重复计费导致的预测漂移，同时仍实时响应保活/换班排班修改。
     raw_ov_mtd = info.get("overview_mtd")
     has_overview = raw_ov_mtd is not None and str(info.get("overview_cycle") or "") == cycle
     if has_overview:
         ov_val = max(0.0, float(raw_ov_mtd))
-        delta = ov_val - mtd
+        delta = ov_val - ledger_mtd
         mtd = ov_val
-        pool_mtd = ov_val if not targeted_ids else max(0.0, pool_mtd + delta)
+        pool_mtd = ov_val if not targeted_ids else max(0.0, ledger_pool_mtd + delta)
+    raw_ana_mtd = info.get("analysis_overview_mtd")
+    has_analysis_ov = raw_ana_mtd is not None and str(info.get("analysis_cycle") or "") == cycle
+    if has_analysis_ov:
+        analysis_mtd = max(ledger_mtd, max(0.0, float(raw_ana_mtd)))
+    elif observed:
+        analysis_mtd = ledger_mtd
+    else:
+        analysis_mtd = mtd
+    analysis_pool_mtd = (
+        analysis_mtd
+        if not targeted_ids
+        else max(0.0, ledger_pool_mtd + (analysis_mtd - ledger_mtd))
+    )
     has_acct_base = bool(observed or has_overview)
-    projected = (
-        max(mtd, mtd + member_remaining + extra_daily_avg * remaining_day_units)
+    raw_projected = (
+        analysis_mtd + member_remaining + extra_daily_avg * remaining_day_units
+        if has_acct_base
+        else None
+    )
+    projected = max(mtd, raw_projected) if raw_projected is not None else None
+    projected_floored_by_live = bool(
+        raw_projected is not None and mtd > raw_projected + 1e-6
+    )
+    raw_pool_projected = (
+        analysis_pool_mtd + pool_member_remaining + extra_daily_avg * remaining_day_units
         if has_acct_base
         else None
     )
     pool_projected = (
-        max(pool_mtd, pool_mtd + pool_member_remaining + extra_daily_avg * remaining_day_units)
-        if has_acct_base
+        max(pool_mtd, raw_pool_projected)
+        if raw_pool_projected is not None
         else None
     )
     target_line = target_line_for(key, site, currency, targets)
@@ -1957,7 +2040,9 @@ def _account_summary(
         "target_line": target_line,
         "instance_count": len(unique_instances),
         "month_to_date": round(mtd, 6) if has_acct_base else None,
+        "analysis_month_to_date": round(analysis_mtd, 6) if has_acct_base else None,
         "projected_month": round(projected, 6) if projected is not None else None,
+        "projected_floored_by_live": projected_floored_by_live,
         # 国际站单月消费低于 $0.50 豁免：给出折前预测与预计实付（账号级）
         "waiver_threshold": waiver_threshold,
         "projected_payable": round(projected_payable, 6) if projected_payable is not None else None,
@@ -2031,6 +2116,7 @@ def item_curve(server_id: int) -> dict[str, Any]:
     site, currency = _site_currency(canonical, state, rows, fallback_site)
     global_target = target_line_for(canonical, site, currency, targets)
     server_hosting = hosting.get(int(server["id"]))
+    rate_today = _analysis_anchor_day(state, today, cycle, tz)
     profile = _profile(
         server,
         rows,
@@ -2040,6 +2126,7 @@ def item_curve(server_id: int) -> dict[str, Any]:
         price_days=price_days,
         hosting=server_hosting,
         now_hours=now_hours,
+        rate_today=rate_today,
     )
     inst_target = instance_targets.get(int(server["id"]))
     if inst_target is not None:
@@ -2092,13 +2179,20 @@ def item_curve(server_id: int) -> dict[str, Any]:
             targets=targets,
             member_items=[profile_with_meta],
             now_hours=now_hours,
+            rate_today=rate_today,
         )
         mtd = float(acct_sum.get("month_to_date") if acct_sum.get("month_to_date") is not None else inst_mtd)
         projected = float(acct_sum.get("projected_month") if acct_sum.get("projected_month") is not None else inst_projected)
+        base_mtd_for_other = float(
+            acct_sum.get("analysis_month_to_date")
+            if acct_sum.get("analysis_month_to_date") is not None
+            else inst_mtd
+        )
     else:
         mtd = inst_mtd
         projected = inst_projected
-    account_other_mtd = round(max(0.0, mtd - inst_mtd), 6) if account_scope else 0.0
+        base_mtd_for_other = inst_mtd
+    account_other_mtd = round(max(0.0, base_mtd_for_other - inst_mtd), 6) if account_scope else 0.0
     actual: list[dict[str, Any]] = []
     cum = 0.0
     for day in range(1, today.day + 1):
@@ -2242,6 +2336,7 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
         fallback_site = repo.normalize_site(bucket["servers"][0].get("site")) if bucket["servers"] else ""
         site, currency = _site_currency(canonical, state, rows, fallback_site)
         global_target = target_line_for(canonical, site, currency, targets)
+        rate_today = _analysis_anchor_day(state, today, cycle, tz)
         bucket_items: list[dict[str, Any]] = []
         for server in bucket["servers"]:
             profile = _profile(
@@ -2253,6 +2348,7 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
                 price_days=price_days,
                 hosting=hosting.get(int(server["id"])),
                 now_hours=now_hours,
+                rate_today=rate_today,
             )
             inst_target = instance_targets.get(int(server["id"]))
             if inst_target is not None:
@@ -2291,6 +2387,7 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
                 "site": site,
                 "currency": currency,
                 "items": bucket_items,
+                "rate_today": rate_today,
             }
         )
 
@@ -2311,6 +2408,7 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
             targets=targets,
             member_items=bucket["items"],
             now_hours=now_hours,
+            rate_today=bucket.get("rate_today"),
         )
         summary["keys"] = sorted(bucket["keys"])
         account_items.append(summary)
@@ -2335,15 +2433,21 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
         item["account_instance_count"] = acct_inst_count
         item["account_month_to_date"] = acct.get("month_to_date")
         item["account_projected_month"] = acct.get("projected_month")
-        # 单实例账号直接按阿里云官网「月账单汇总」口径展示已出与预测，避免与官网汇总和进度条打架；
+        # 单实例账号直接按阿里云官网「月账单汇总」口径展示实时已出，预测与账号其他项则按上次分析基准对齐，
+        # 避免 10 分钟轮询把本实例新出的账误算成「账号其他」或让预测值重复计费跳动；
         # 同账号多实例仍保留各实例独立费用，同时通过 account_* 字段透出账号汇总。
         if acct_inst_count == 1 and acct.get("month_to_date") is not None:
-            acct_mtd = float(acct["month_to_date"])
+            ana_mtd = acct.get("analysis_month_to_date")
             item["month_to_date"] = acct["month_to_date"]
+            item["analysis_month_to_date"] = ana_mtd if ana_mtd is not None else inst_mtd
             if acct.get("projected_month") is not None:
                 item["projected_month"] = acct["projected_month"]
-            item["account_other_mtd"] = round(max(0.0, acct_mtd - float(inst_mtd or 0.0)), 6)
+            item["projected_floored_by_live"] = bool(acct.get("projected_floored_by_live"))
+            base_for_other = float(ana_mtd) if ana_mtd is not None else float(inst_mtd or 0.0)
+            item["account_other_mtd"] = round(max(0.0, base_for_other - float(inst_mtd or 0.0)), 6)
         else:
+            item["analysis_month_to_date"] = inst_mtd
+            item["projected_floored_by_live"] = False
             item["account_other_mtd"] = 0.0
         # 国际站按账号整月消费判免单（< $0.50）：账号合计低于门槛时，各成员预计实付为 0
         threshold = acct.get("waiver_threshold")
@@ -2598,12 +2702,14 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         observed_days = sorted({str(row["billing_date"]) for row in rows})
         observed = len(observed_days)
         today_s = today.isoformat()
+        rate_today = _analysis_anchor_day(state, today, cycle, tz)
+        rate_today_s = rate_today.isoformat()
         fixed_seconds_map = _fixed_seconds_by_day(rows)
         has_fixed = bool(fixed_seconds_map)
         complete_days = [
             d
             for d in observed_days
-            if d < today_s and (not has_fixed or fixed_seconds_map.get(d, 0.0) >= 86340.0)
+            if d < rate_today_s and (not has_fixed or fixed_seconds_map.get(d, 0.0) >= 86340.0)
         ]
         rate_source_days = complete_days if complete_days else observed_days
         line = target_line_for(canonical, site, currency, targets)
@@ -2644,6 +2750,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                     price_days=price_days,
                     hosting=hosting.get(int(server["id"])),
                     now_hours=now_hours,
+                    rate_today=rate_today,
                 ),
             )
             for server in unique_servers
@@ -2740,6 +2847,8 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         raw_ov_mtd = (state or {}).get("overview_mtd")
         has_overview = raw_ov_mtd is not None and str((state or {}).get("overview_cycle") or "") == cycle
         ov_mtd = max(0.0, float(raw_ov_mtd)) if has_overview else None
+        raw_ana_mtd = (state or {}).get("analysis_overview_mtd")
+        has_analysis_ov = raw_ana_mtd is not None and str((state or {}).get("analysis_cycle") or "") == cycle
         raw_acct_mtd = sum(
             _f(row.get("pretax_amount"))
             for row in rows
@@ -2753,19 +2862,23 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             and str(row["billing_date"]) <= today_iso
             and str(row.get("instance_id") or "") in own_inst_ids
         )
-        # 预算扣除的本月已出必须对齐阿里云官网月账单汇总（已产生的 EIP 保有费等虽不计入未来地板，
-        # 但已实打实记入本月账单，不能再当成可支配余额）；单实例账号的成员已出同样对齐官网汇总。
-        if ov_mtd is not None:
-            month_mtd = ov_mtd if not own_inst_ids else max(0.0, ov_mtd - own_mtd)
+        # 组队建议的预算基准与费用预测对齐：使用上次分析时刻的已出基线，
+        # 避免 10 分钟轮询的新增已出与尚未扣除的剩余小时重复计费；
+        # 仍保留账号级基线差（如非日账单的预付费/EIP 保有费）。
+        if has_analysis_ov:
+            ana_acct_mtd: float | None = max(raw_acct_mtd, max(0.0, float(raw_ana_mtd)))
+        elif observed:
+            ana_acct_mtd = raw_acct_mtd
+        else:
+            ana_acct_mtd = ov_mtd
+        if ana_acct_mtd is not None:
+            month_mtd = ana_acct_mtd if not own_inst_ids else max(0.0, ana_acct_mtd - own_mtd)
         else:
             month_mtd = max(0.0, raw_acct_mtd - own_mtd)
 
         def _member_mtd(prof: dict[str, Any]) -> float:
-            if single_inst_acct:
-                if ov_mtd is not None:
-                    return ov_mtd
-                if observed:
-                    return raw_acct_mtd
+            if single_inst_acct and ana_acct_mtd is not None:
+                return ana_acct_mtd
             return float(prof.get("month_to_date") or 0.0)
 
         # 混合目标：实例目标成员的费用由它自己的目标管，账号里它们的固定项不再计入全局预算池地板

@@ -368,7 +368,9 @@ CREATE TABLE IF NOT EXISTS cost_accounts (
     error_at    INTEGER NOT NULL DEFAULT 0,
     owner_id    TEXT NOT NULL DEFAULT '',
     overview_mtd REAL,
-    overview_cycle TEXT NOT NULL DEFAULT ''
+    overview_cycle TEXT NOT NULL DEFAULT '',
+    analysis_overview_mtd REAL,
+    analysis_cycle TEXT NOT NULL DEFAULT ''
 );
 
 -- 反向探针：每台实例的独立开关（默认关闭）、实时延迟、逐级阻断确认计数与自动处置熔断记录。
@@ -620,6 +622,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
             # 阿里云 Billing → 月账单汇总（QueryBillOverview）权威已出金额与对应账期
             "overview_mtd": "REAL",
             "overview_cycle": "TEXT NOT NULL DEFAULT ''",
+            # 上次费用分析（定时 / 手动重新分析）那一刻的官网已出基线与账期，与 10 分钟轮询解耦防预测漂移
+            "analysis_overview_mtd": "REAL",
+            "analysis_cycle": "TEXT NOT NULL DEFAULT ''",
         },
         "bill_daily": {
             # 计费项稳定标识（BillingItemCode），不受账单语言影响；老数据补空串由名称兜底
