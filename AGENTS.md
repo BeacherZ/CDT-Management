@@ -17,6 +17,7 @@
 ## 推送前自检
 
 - 本地先跑前端构建：`cd web && npm run build`。
+- **备份兼容性核对**：凡新增/修改数据库表、字段、配置键或 `SENSITIVE_SETTINGS` 密钥，必须同步检查并更新 `app/backup.py`（导出、预览统计、原子恢复、旧版备份向下兼容及恢复后进程内缓存清理），避免跨宿主机恢复漏数据。
 - 提交前自查脱敏：手机号、真实用户名、真实邮箱、token/JWT、`cookie=`、私钥一律用假值。
 - workflow `paths-ignore` 含 `**.md`、`docs/**`、`.github/workflows/**`：只改 md 的推送不触发构建。
 
@@ -29,7 +30,7 @@
 
 - 新版本号：先单独提交改两处版本号——`app/settings.py` 的 `VERSION`、`web/package.json`；CI 会校验 tag 与版本号一致，不一致直接 fail。
 - 流程：提交 dev → `git push origin dev dev:main` → `git tag -a` → 推 tag；推 main 只验证能否编译，不推镜像；只有 tag 构建推 GHCR 并建 Release。
-- 重发同版本：推 main → 先删 Release 再删 tag → 删远端+本地 tag、新提交重打 → 新建 Release（body 为旧 body 追加一条）。
+- 重发同版本：推 main → 先删 Release 再删 tag → 删远端+本地 tag、新提交重打 → 推 tag 自动建新 Release（body 为旧 body 追加一条）；除非用户明确要求保留，重发成功后同步清理被替换的旧 `sha-<旧提交>` index 及其独占子 manifest。
 
 ## GitHub 访问
 
