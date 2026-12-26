@@ -1297,6 +1297,7 @@ def register(app: FastAPI) -> None:
         config = repo.get_settings()
         tz = _timezone(config.get("timezone") or "Asia/Shanghai")
         now = dt.datetime.now(tz)
+        notify_on = config.get("notify_enabled", "1") == "1"
         channels = notify.enabled_channels(config)
         keepalives = repo.list_keepalives()
         managed = _managed_map()
@@ -1349,6 +1350,7 @@ def register(app: FastAPI) -> None:
             # DNS 页的全部数据：记录名 + 绑定目标 + 上次同步结果
             "dns": dns.snapshot(config, now.timestamp()),
             "notifications": {
+                "enabled": notify_on,
                 "channels": channels,
                 "telegram": "telegram" in channels,
                 "email": "email" in channels,
@@ -1926,6 +1928,8 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/cost/refresh")
     def cost_refresh(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        if not billing.enabled():
+            raise HTTPException(status_code=400, detail="费用分析已关闭，请先开启总开关")
         return cost.start_refresh(source="manual")
 
     @app.get("/api/v1/cost/refresh/status")
@@ -2224,7 +2228,7 @@ def register(app: FastAPI) -> None:
         require_csrf(request)
         _check_eip_dns(repo.get_dns_record(record))
         config = repo.get_settings()
-        if config.get("ddns_enabled") != "1":
+        if config.get("ddns_enabled", "1") != "1":
             raise HTTPException(status_code=400, detail="DDNS 未启用，请先在解析页打开")
         result = dns.sync_record(record, config, force=True)
         return {"record": record, "status": result.status, "detail": result.detail, "ip": result.ip}
@@ -2233,7 +2237,7 @@ def register(app: FastAPI) -> None:
     def sync_all_dns(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
         config = repo.get_settings()
-        if config.get("ddns_enabled") != "1":
+        if config.get("ddns_enabled", "1") != "1":
             raise HTTPException(status_code=400, detail="DDNS 未启用，请先在解析页打开")
         return {"items": dns.reconcile(config, force=True)}
 
@@ -2273,7 +2277,7 @@ def register(app: FastAPI) -> None:
             "totp_recovery_remaining": len(_parse_recovery_hashes(config.get("totp_recovery_codes") or "[]")),
             "last_login_ip": config.get("last_login_ip") or "",
             "ddns": {
-                "enabled": config.get("ddns_enabled") == "1",
+                "enabled": config.get("ddns_enabled", "1") == "1",
                 "provider": config.get("ddns_provider") or "cloudflare",
                 "providers": _ddns_providers_view(config),
                 "cf_auth_mode": config.get("ddns_cf_auth_mode") or "token",

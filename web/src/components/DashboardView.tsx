@@ -837,15 +837,22 @@ export default function DashboardView({
           </button>
           <button
             type="button"
-            className={`unified-pill${overview.notifications.channels.length === 0 ? ' is-muted' : ''}`}
+            className={`unified-pill${
+              overview.notifications.enabled === false ||
+              overview.notifications.channels.length === 0
+                ? ' is-muted'
+                : ''
+            }`}
             onClick={() => onNavigate('notify')}
             title="前往事件报告与通知渠道"
           >
             <BellRing size={13} />
             <span>
-              {overview.notifications.channels.length > 0
-                ? `${overview.notifications.channels.join(' / ')} 在线`
-                : '未配置通知'}
+              {overview.notifications.enabled === false
+                ? '通知关闭'
+                : overview.notifications.channels.length > 0
+                  ? `${overview.notifications.channels.join(' / ')} 在线`
+                  : '未配置通知'}
             </span>
           </button>
         </div>

@@ -955,7 +955,12 @@ def get_fx_rate(config: dict[str, Any] | None = None, *, lazy_fetch: bool = True
     source = str(cfg.get(FX_SOURCE_KEY) or "")
     valid = 4.0 <= rate <= 12.0
     now = time.time()
-    if lazy_fetch and not settings.DRY_RUN and (not valid or updated_at <= 0 or now - updated_at > 86400):
+    if (
+        lazy_fetch
+        and not settings.DRY_RUN
+        and billing.enabled(cfg)
+        and (not valid or updated_at <= 0 or now - updated_at > 86400)
+    ):
         with _fx_boot_lock:
             if now - _fx_last_attempt >= 600:
                 _fx_last_attempt = now
@@ -990,11 +995,28 @@ def refresh_all(
         if track:
             _progress(text)
 
+    cfg = repo.get_settings()
+    if not billing.enabled(cfg):
+        _step("费用分析总开关已关闭，已跳过拉取")
+        if track:
+            with _refresh_lock:
+                _refresh_state.update(
+                    {"detail": "费用分析已关闭", "error": True, "done": True, "pending": False}
+                )
+        return {
+            "accounts": 0,
+            "failed_accounts": 0,
+            "fetched_days": 0,
+            "errors": ["费用分析已关闭"],
+            "skipped": "billing_disabled",
+            "event_id": 0,
+        }
+
     accounts = _accounts_by_key(repo.list_servers())
     fetched_days = 0
     errors: list[str] = []
     ok_accounts = 0
-    price_days = _price_days(repo.get_settings())
+    price_days = _price_days(cfg)
     result: dict[str, Any] = {"accounts": len(accounts), "fetched_days": 0, "errors": []}
     try:
         if accounts:

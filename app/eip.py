@@ -750,7 +750,7 @@ def preview(server_id: int, *, force: bool = False) -> dict[str, Any]:
 
 def _sync_dns(job: dict[str, Any], account: dict, config: dict[str, str]) -> None:
     data = job["data"]
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         _step(job, "DDNS 未启用")
         return
     cards = dns.books_for_cards()

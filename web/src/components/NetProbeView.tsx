@@ -65,7 +65,7 @@ function rttClass(rtt: number | null, ok: boolean): string {
   return 'is-ok'
 }
 
-export default function NetProbeView() {
+export default function NetProbeView({ onChanged }: { onChanged?: () => void } = {}) {
   const mask = useMask()
   const [snap, setSnap] = useState<NetProbeSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
@@ -132,6 +132,7 @@ export default function NetProbeView() {
     try {
       const data = await post<NetProbeSnapshot>('/api/v1/netprobe/settings', { enabled: next })
       setSnap(data)
+      onChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换总开关失败')
     } finally {
@@ -146,6 +147,7 @@ export default function NetProbeView() {
         enabled: next,
       })
       setSnap(data)
+      onChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换该实例反向探针失败')
     }

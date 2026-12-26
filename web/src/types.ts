@@ -366,6 +366,7 @@ export type Overview = {
   balances: BalanceGroup[]
   dns: DnsState
   notifications: {
+    enabled?: boolean
     channels: string[]
     telegram: boolean
     email: boolean

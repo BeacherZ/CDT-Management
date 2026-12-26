@@ -877,7 +877,7 @@ export default function DNSView({
                 </div>
 
                 <div className="dns-col-status" title={record.last_detail || undefined}>
-                  <Badge tone={meta.tone} dot>
+                  <Badge tone={meta.tone} dot pulse={record.state === 'synced' && dns.enabled}>
                     {meta.text}
                   </Badge>
                 </div>

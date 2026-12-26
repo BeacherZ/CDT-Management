@@ -1475,7 +1475,7 @@ def _sync_dns(
     group: dict[str, Any], target: dict[str, Any], config: dict[str, str]
 ) -> dns.DDNSReport:
     """组绑的记录 + 这台机器自己绑的记录一起指过来，与换班结算时一致。"""
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return dns.no_sync_report(config)
     ip = str(target.get("public_ip") or "")
     names, results = dns.sync_target_full(

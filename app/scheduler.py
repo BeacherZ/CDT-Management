@@ -417,7 +417,7 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                             ip=info.public_ip,
                             verify=True,
                         )
-                        if config.get("ddns_enabled") == "1"
+                        if config.get("ddns_enabled", "1") == "1"
                         else dns.no_sync_report(config)
                     )
                     ddns_status = ddns_report.status
@@ -466,7 +466,7 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 # 手动是用户点的动作，DDNS 这一段无论绑没绑、开没开都要写出来，
                 # 否则概览只剩「运行中」，和手动换班的完整流程对不上。
                 ddns_report = None
-                if config.get("ddns_enabled") != "1":
+                if config.get("ddns_enabled", "1") != "1":
                     # DDNS 关着的时候一步都别走：sync_record 会返回「⏸ 未启用」，
                     # 那句会被当成这条解析的结果写进进度，还会把 dns_records.last_status
                     # 覆盖掉 —— 原本「✅ 已同步」的记录变成「待同步」黄点，界面开始报假异常。
@@ -553,6 +553,8 @@ def _status_reached(info, pending: str) -> bool:
 def _maybe_daily_report() -> None:
     global _last_report_day
     config = repo.get_settings()
+    if config.get("notify_enabled", "1") != "1":
+        return
     if config.get("daily_report_enabled") != "1":
         return
     if repo.get_setting("initialized") != "1":

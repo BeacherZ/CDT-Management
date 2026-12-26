@@ -1292,9 +1292,13 @@ export default function App() {
           </>
         )}
 
-        {view === 'modules' && moduleTab === 'cost' && <CostView />}
+        {view === 'modules' && moduleTab === 'cost' && (
+          <CostView onChanged={() => void loadAll()} />
+        )}
 
-        {view === 'modules' && moduleTab === 'netprobe' && <NetProbeView />}
+        {view === 'modules' && moduleTab === 'netprobe' && (
+          <NetProbeView onChanged={() => void loadAll()} />
+        )}
 
         {view === 'modules' && moduleTab === 'ddns' && (
           <DNSView

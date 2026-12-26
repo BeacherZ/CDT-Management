@@ -2127,7 +2127,7 @@ class Engine:
 
         # 4) 当班已 Running：先确认公网 IP 就绪（DDNS 启用时）。
         #    ECS 开机后 IP 绑定有几秒延迟，IP 没就绪就等下一轮，避免把空 IP 写进解析。
-        ddns_enabled = config.get("ddns_enabled") == "1"
+        ddns_enabled = config.get("ddns_enabled", "1") == "1"
         has_ip = bool(str(duty.get("public_ip") or "").strip())
         if ddns_enabled and not has_ip:
             repo.upsert_run(
@@ -2743,7 +2743,7 @@ class Engine:
         # DDNS 整个关着：统一写成「⏸ 未启用」，一条记录都不碰。走 sync_record
         # 虽然也会返回同一个状态，但会顺手把 last_status 覆盖成「未启用」——
         # DNS 页原本「✅ 已同步」的记录突然变灰，像是这边出了问题。
-        if config.get("ddns_enabled") != "1":
+        if config.get("ddns_enabled", "1") != "1":
             return dns.no_sync_report(config)
         names, results = dns.sync_target_full(
             kind, target_id, config, ip=ip, verify=verify
@@ -3647,6 +3647,8 @@ class Engine:
     # -- 日报 -------------------------------------------------------------
     def daily_report(self) -> bool:
         config = repo.get_settings()
+        if config.get("notify_enabled", "1") != "1":
+            return False
         tz = _timezone(config.get("timezone") or "Asia/Shanghai")
         today = dt.datetime.now(tz).date().isoformat()
         flag = f"daily_report:{today}"

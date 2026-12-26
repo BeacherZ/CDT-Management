@@ -1333,7 +1333,7 @@ def sync(
     云上记录的真实值，一致就不写、直接算「未变化」。巡检对账不走这条
     （verify 默认关），否则每分钟一次读请求白花。
     """
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return DDNSResult(STATUS_DISABLED, ip=ip)
 
     name = _record_of(config, record)

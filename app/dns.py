@@ -557,7 +557,7 @@ def no_sync_report(config: dict[str, str]) -> DDNSReport:
     不碰记录状态、不打接口 —— DDNS 关着时更不能走 sync_record，它会顺手把
     记录的 last_status 刷成「未启用」，DNS 页开始报假状态。
     """
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return DDNSReport(
             ddns.STATUS_DISABLED, STATUS_DISABLED_BRIEF, ddns.STATUS_DISABLED, []
         )
@@ -635,7 +635,7 @@ def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any
 
     稳定的机器这里一次网络请求都不会发，所以放在每分钟的对账里也不心疼。
     """
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return []
 
     from . import eip  # 延迟导入：eip 反过来要用本模块
@@ -746,7 +746,7 @@ def bind(record: str, kind: str, target_id: int, config: dict[str, str] | None =
     # 绑完立刻同步一次：用户刚把域名指到这台机器/这个换班组，不该等到下一轮
     # 巡检（最长一分钟）才生效。目标没在跑就只写状态，不硬塞 IP。
     synced: ddns.DDNSResult | None = None
-    if config is not None and config.get("ddns_enabled") == "1":
+    if config is not None and config.get("ddns_enabled", "1") == "1":
         synced = sync_record(record, config)
         result["sync"] = {"status": synced.status, "detail": synced.detail, "ip": synced.ip}
 
@@ -806,7 +806,7 @@ def snapshot(config: dict[str, str], now_ts: float | None = None) -> dict[str, A
         )
 
     return {
-        "enabled": config.get("ddns_enabled") == "1",
+        "enabled": config.get("ddns_enabled", "1") == "1",
         "provider": ddns.default_provider(config),
         "configured": bool(ddns.configured_providers(config)),
         "configured_providers": ddns.configured_providers(config),

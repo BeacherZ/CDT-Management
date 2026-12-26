@@ -350,7 +350,7 @@ function ItemRow({
   )
 }
 
-export default function CostView() {
+export default function CostView({ onChanged }: { onChanged?: () => void } = {}) {
   const [snapshot, setSnapshot] = useState<CostSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [flow, setFlow] = useState<RefreshFlow | null>(null)
@@ -491,6 +491,12 @@ export default function CostView() {
         billing_enabled: next,
       })
       setSnapshot(data)
+      try {
+        window.sessionStorage.setItem('cdt:dash:cost', JSON.stringify(data))
+      } catch {
+        /* ignore */
+      }
+      onChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换费用分析总开关失败')
     } finally {
@@ -620,7 +626,8 @@ export default function CostView() {
                   type="button"
                   className="btn primary cost-refresh-btn"
                   onClick={() => void refresh()}
-                  disabled={refreshBusy}
+                  disabled={refreshBusy || !snapshot.billing_enabled}
+                  title={!snapshot.billing_enabled ? '费用分析已关闭，请先开启总开关' : undefined}
                 >
                   {refreshIcon}
                   {refreshLabel}

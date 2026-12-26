@@ -460,8 +460,8 @@ DEFAULTS: dict[str, str] = {
     "totp_secret": "",
     "totp_recovery_codes": "[]",
     "last_login_ip": "",
-    # DDNS
-    "ddns_enabled": "0",
+    # DDNS（总开关默认开启；未配置服务商凭据或未绑定记录时零外发请求）
+    "ddns_enabled": "1",
     "ddns_provider": "cloudflare",
     "ddns_cf_auth_mode": "token",
     "ddns_cf_token": "",
