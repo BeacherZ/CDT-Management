@@ -1009,14 +1009,13 @@ body {
 }
 
 .dns-table-list .dns-list-head {
-  padding-top: 11px;
-  padding-bottom: 11px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted-soft);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  background: var(--panel-soft);
+  padding-top: 9px;
+  padding-bottom: 9px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+  background: var(--bg-subtle, var(--panel-soft));
   border-bottom: 1px solid var(--line);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
