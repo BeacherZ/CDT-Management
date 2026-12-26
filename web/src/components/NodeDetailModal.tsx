@@ -83,7 +83,7 @@ export default function NodeDetailModal({
       : probeState === 'stale'
         ? '上报超时'
         : probeState === 'pending'
-          ? '待首次上报'
+          ? '等待上报'
           : '未启用'
   const probeModeLabel =
     probe?.net_mode === 'shared_bw' ? '出入取大' : '出方向'
@@ -121,19 +121,19 @@ export default function NodeDetailModal({
 
   const np = server.net_probe
   const npStatus: { text: string; color: string; title: string } = !probeEnabled
-    ? { text: '未安装', color: 'var(--text-muted)', title: '尚未安装 vnstat 探针，无法启用反向探针' }
+    ? { text: '未装探针', color: 'var(--text-muted)', title: '尚未安装 vnstat 流量探针，无法开启反向探针' }
     : !np?.enabled
-      ? { text: '未启用', color: 'var(--text-muted)', title: '反向探针全局总开关未开启' }
+      ? { text: '未开启', color: 'var(--text-muted)', title: '反向探针全局总开关未开启' }
       : !np.server_enabled
-        ? { text: '未启用', color: 'var(--text-muted)', title: '该实例未单独开启反向探针（可在模块 → 反向探针中开启）' }
+        ? { text: '未开启', color: 'var(--text-muted)', title: '该实例未开启反向探针（可在模块 → 反向探针中开启）' }
         : np.state === 'ok'
           ? {
-              text: '正常',
+              text: '连通正常',
               color: 'var(--green)',
               title:
                 np.targets.length > 0
                   ? np.targets.map((t) => `${t.label} ${t.ok ? (t.rtt_ms !== null ? `${t.rtt_ms}ms` : '通') : '超时'}`).join(' · ')
-                  : '国内三网探活正常',
+                  : '探活节点全部正常',
             }
           : np.state === 'degraded'
             ? {
@@ -142,15 +142,15 @@ export default function NodeDetailModal({
                 title:
                   np.targets.length > 0
                     ? np.targets.map((t) => `${t.label} ${t.ok ? (t.rtt_ms !== null ? `${t.rtt_ms}ms` : '通') : '超时'}`).join(' · ')
-                    : '部分国内运营商探测超时',
+                    : '部分探活节点探测超时',
               }
             : np.state === 'blocked'
-              ? { text: '三网阻断', color: 'var(--red)', title: '国内三网连续多轮不可达' }
+              ? { text: '确认阻断', color: 'var(--red)', title: '全部探活节点连续多轮不可达' }
               : np.state === 'suspected'
                 ? {
                     text: `复核中 ${np.fail_streak}/${np.confirm_rounds}`,
                     color: 'var(--amber)',
-                    title: '三网全部超时，正在逐级复核防误判',
+                    title: '全部探活节点超时，正在逐级复核防误判',
                   }
                 : np.state === 'local_down'
                   ? { text: '本机外网异常', color: 'var(--amber)', title: '海外基准节点同时不通，判定为本机网络异常' }
@@ -361,7 +361,7 @@ export default function NodeDetailModal({
           </div>
           {server.net_probe?.enabled && server.net_probe.server_enabled && server.net_probe.targets.length > 0 && (
             <div className="nd-np-strip">
-              <span className="nd-kv-label">三网延迟</span>
+              <span className="nd-kv-label">探活延迟</span>
               <div className="np-pills is-compact">
                 {server.net_probe.targets.map((t) => (
                   <span

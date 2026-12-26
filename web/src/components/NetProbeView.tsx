@@ -26,13 +26,16 @@ const ACTION_LABELS: Record<NetProbeAction, string> = {
 }
 
 const ACTION_HINTS: Record<NetProbeAction, string> = {
-  alert: '确认三网全部不可达且海外基准正常时，仅推送告警通知并记录事件，不做任何自动变更。',
+  alert: '确认全部探活节点不可达且海外基准正常时，仅推送告警通知并记录事件，不做任何自动变更。',
   failover: '若该实例为联合换班组或均衡组当前当班机，自动切换至组内其他健康成员并同步 DDNS；单机保活或无可用备机时降级为仅告警。',
   replace_eip: '满足全部安全护栏后自动执行 4 步无损换 EIP 并同步 DDNS（受每日熔断上限与冷却时间保护）；预检未通过时降级为仅告警。',
 }
 
 function stateBadge(item: NetProbeItem): { tone: Tone; text: string; pulse?: boolean } {
-  if (item.enabled && !item.server_enabled) {
+  if (!item.probe_enabled) {
+    return { tone: 'gray', text: '未装探针' }
+  }
+  if (!item.enabled || !item.server_enabled) {
     return { tone: 'gray', text: '未开启' }
   }
   const map: Record<NetProbeState, { tone: Tone; text: string; pulse?: boolean }> = {
@@ -42,7 +45,7 @@ function stateBadge(item: NetProbeItem): { tone: Tone; text: string; pulse?: boo
     pending: { tone: 'blue', text: '等待上报' },
     stale: { tone: 'amber', text: '上报超时' },
     idle: { tone: 'gray', text: '未运行' },
-    ok: { tone: 'green', text: '三网正常', pulse: true },
+    ok: { tone: 'green', text: '连通正常', pulse: true },
     degraded: { tone: 'amber', text: '部分异常' },
     suspected: {
       tone: 'amber',
@@ -310,7 +313,7 @@ export default function NetProbeView() {
                   <span>实例</span>
                   <span>站点地域</span>
                   <span>状态</span>
-                  <span>国内节点延迟</span>
+                  <span>探活节点延迟</span>
                   <span>处置策略</span>
                   <span>反向探针</span>
                 </div>
@@ -343,17 +346,19 @@ export default function NetProbeView() {
                           {badge.text}
                         </Badge>
                         <span className="np-meta-time">
-                          {active && item.checked_at
-                            ? timeAgo(item.checked_at)
-                            : !item.probe_enabled
-                              ? '未装探针'
+                          {!item.probe_enabled
+                            ? '需装流量探针'
+                            : !cfg?.enabled
+                              ? '总开关已关'
                               : !item.server_enabled
                                 ? '默认关闭'
-                                : '尚未上报'}
+                                : item.checked_at
+                                  ? timeAgo(item.checked_at)
+                                  : '尚未上报'}
                         </span>
                       </div>
 
-                      <div className="np-cell-targets" data-label="国内节点延迟">
+                      <div className="np-cell-targets" data-label="探活节点延迟">
                         <div className="np-pills">
                           {active && item.targets.length > 0 ? (
                             item.targets.map((t) => (
@@ -368,14 +373,7 @@ export default function NetProbeView() {
                               </span>
                             ))
                           ) : (
-                            <span
-                              className="np-empty-hint"
-                              style={
-                                active && item.upgrade_needed
-                                  ? { color: 'var(--amber)', fontWeight: 500 }
-                                  : undefined
-                              }
-                            >
+                            <span className="np-empty-hint">
                               {!item.probe_enabled
                                 ? '需先在实例设置中启用 vnstat 探针'
                                 : !cfg?.enabled
@@ -397,7 +395,7 @@ export default function NetProbeView() {
                         {cfg && cfg.action !== 'alert' && active && item.probe_enabled ? (
                           <label
                             className="np-auto-toggle"
-                            title="关闭后即使确认三网全断也仅发告警，不对此实例自动切班或换 IP"
+                            title="关闭后即使确认阻断也仅发告警，不对此实例自动切班或换 IP"
                           >
                             <span>自动</span>
                             <button
@@ -605,7 +603,7 @@ export default function NetProbeView() {
             </div>
 
             <div className="field">
-              <label>确认三网阻断后的处置策略</label>
+              <label>确认阻断后的处置策略</label>
               <Segmented
                 value={draftAction}
                 options={[

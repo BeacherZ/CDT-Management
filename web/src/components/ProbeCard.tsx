@@ -10,7 +10,7 @@ import { gb } from './ui'
    按钮也是同一条轴（生成令牌 → 已启用，停用探针 → 未启用）。 */
 const STATE_TEXT: Record<string, string> = {
   disabled: '未启用',
-  pending: '已启用 · 待上报',
+  pending: '已启用 · 等待上报',
   stale: '已启用 · 上报超时',
   active: '已启用',
 }

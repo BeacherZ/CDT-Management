@@ -678,35 +678,7 @@ export default function DashboardView({
     const splitY = yPos(points[splitIdx].totalCNY)
     const endX = xPos(n - 1)
     const endY = yPos(points[n - 1].totalCNY)
-    const estW = (s: string) =>
-      Array.from(s).reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 11 : 6.6), 0)
-    const splitText = `${points[splitIdx].day}日 已出 ${formatCostMix(points[splitIdx].cn, points[splitIdx].us)}`
-    const endText = `预测 ${formatCostMix(points[n - 1].cn, points[n - 1].us)}`
-    const splitW = estW(splitText)
-    const endW = estW(endText)
     const hasEndLabel = n - 1 > splitIdx
-    const endLabelX = endX - 4
-    const endLabelY = Math.max(padT + 10, endY - 10)
-    const splitAnchor: 'start' | 'end' = splitX - 8 - splitW >= padL ? 'end' : 'start'
-    const splitLabelX = splitAnchor === 'end' ? splitX - 8 : splitX + 8
-    const splitLeft = splitAnchor === 'end' ? splitLabelX - splitW : splitLabelX
-    const splitRight = splitAnchor === 'end' ? splitLabelX : splitLabelX + splitW
-    const endLeft = endLabelX - endW
-    const endRight = endLabelX
-    let splitLabelY = Math.max(padT + 10, splitY - 10)
-    if (
-      hasEndLabel &&
-      splitLeft < endRight + 8 &&
-      splitRight > endLeft - 8 &&
-      Math.abs(splitLabelY - endLabelY) < 16
-    ) {
-      // 优先上移到预测标签上方（红线左上方为空白区，不压曲线）；顶部空间不足再下移
-      if (endLabelY - 15 >= padT + 4) {
-        splitLabelY = endLabelY - 15
-      } else {
-        splitLabelY = Math.min(padT + plotH - 6, Math.max(splitY + 19, endLabelY + 17))
-      }
-    }
 
     return (
       <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
@@ -766,51 +738,18 @@ export default function DashboardView({
             )}
             <line
               x1={splitX}
-              y1={padT}
+              y1={Math.min(padT + plotH, splitY + 3.5)}
               x2={splitX}
               y2={padT + plotH}
               stroke="var(--border-strong)"
               strokeDasharray="3 3"
-              strokeWidth={1.2}
+              strokeWidth={1.1}
             />
-            <circle cx={splitX} cy={splitY} r={3.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={2.2} />
-            <g pointerEvents="none">
-              <text
-                x={splitLabelX}
-                y={splitLabelY}
-                textAnchor={splitAnchor}
-                fill={roseCol}
-                stroke="var(--bg-surface)"
-                strokeWidth={3.5}
-                strokeLinejoin="round"
-                style={{ paintOrder: 'stroke' }}
-                fontSize={10.5}
-                fontWeight={650}
-                className="mono"
-              >
-                {splitText}
-              </text>
-            </g>
+            <circle cx={splitX} cy={splitY} r={2.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={1.8} />
             {hasEndLabel && (
               <>
+                <circle cx={endX} cy={endY} r={6.5} fill={amberCol} fillOpacity={0.18} />
                 <circle cx={endX} cy={endY} r={3.6} fill={amberCol} stroke="var(--bg-surface)" strokeWidth={1.8} />
-                <g pointerEvents="none">
-                  <text
-                    x={endLabelX}
-                    y={endLabelY}
-                    textAnchor="end"
-                    fill={amberCol}
-                    stroke="var(--bg-surface)"
-                    strokeWidth={3.5}
-                    strokeLinejoin="round"
-                    style={{ paintOrder: 'stroke' }}
-                    fontSize={10.5}
-                    fontWeight={650}
-                    className="mono"
-                  >
-                    {endText}
-                  </text>
-                </g>
               </>
             )}
           </>
@@ -1137,13 +1076,11 @@ export default function DashboardView({
               </div>
               <div className="hero-sub-lines mono">
                 <span>
+                  {costData.points[costData.splitIdx]
+                    ? `${costData.points[costData.splitIdx].day}日 `
+                    : ''}
                   已出 {formatCostMix(costData.cnyActual, costData.usdActual)}
                   <span className="hide-xs"> · 余 {costData.remainDays} 天</span>
-                  {costData.waivedAccounts > 0 && (
-                    <span className="hero-sub-waiver">
-                      {' '}· 国际站 {formatUsdCell(costData.waivedUsdSaved)} 免单
-                    </span>
-                  )}
                 </span>
               </div>
             </div>
@@ -1175,6 +1112,16 @@ export default function DashboardView({
           </div>
 
           <div className="chart-stage" ref={costStageRef}>
+            {costReady && costData.points.length - 1 > costData.splitIdx && (() => {
+              const endPt = costData.points[costData.points.length - 1]
+              const endY = 18 + 90 - (endPt.totalCNY / costData.maxCurve) * 90
+              const bottomPx = Math.min(104, Math.max(28, Math.round(128 - endY + 11)))
+              return (
+                <div className="cost-end-label mono" style={{ bottom: bottomPx }}>
+                  预测 {formatCostMix(endPt.cn, endPt.us)}
+                </div>
+              )
+            })()}
             {renderCostSvg()}
             {costHover && costData.points[costHover.idx] && (
               <div
@@ -1213,13 +1160,19 @@ export default function DashboardView({
                   <div className="tooltip-row">
                     <span className="tooltip-name">
                       <span className="chart-dot" style={{ background: 'var(--craft-sky)' }} />
-                      国际站（{costData.intlCount} 台
-                      {costData.waivedAccounts > 0
-                        ? costData.usdPayable > 0
-                          ? ' · 部分免单'
-                          : ' · 免单'
-                        : ''}
-                      ）
+                      <span>
+                        国际站（{costData.intlCount} 台 ·{' '}
+                        {costData.waivedAccounts > 0 && costData.usdPayable === 0 ? (
+                          <span style={{ color: 'var(--green)', fontWeight: 550 }}>全部免单</span>
+                        ) : costData.waivedAccounts > 0 && costData.usdPayable > 0 ? (
+                          <span style={{ color: 'var(--amber)', fontWeight: 550 }}>部分免单</span>
+                        ) : costData.usdPayable > 0 ? (
+                          <span style={{ color: 'var(--red)', fontWeight: 550 }}>按量实付</span>
+                        ) : (
+                          '按量实付'
+                        )}
+                        ）
+                      </span>
                     </span>
                     <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                       {convertUSD
@@ -1291,7 +1244,7 @@ export default function DashboardView({
                     </span>
                   ) : costData.hasUSD && costData.usdPayable > 0 ? (
                     <span
-                      className="cost-strip-act is-partial"
+                      className="cost-strip-act is-over"
                       title="国际站账号整月预测已超过 $0.50 免单线，需按量实付"
                     >
                       按量实付

@@ -1762,16 +1762,16 @@ else
   MONTH_SUB="${MONTH_SUB}）"
 fi
 
-NP_SUMMARY="已就绪（未开启，可在面板「模块 → 反向探针」按需开启）"
+NP_SUMMARY="未开启（可在面板「模块 → 反向探针」按需开启）"
 if [ -f "$TARGETS_FILE" ]; then
   _np_en="$(jq -r 'if .enabled then "1" else "0" end' "$TARGETS_FILE" 2>/dev/null || echo 0)"
   _np_cnt="$(jq -r '(.targets // []) | length' "$TARGETS_FILE" 2>/dev/null || echo 0)"
   _np_names="$(jq -r '(.targets // []) | map(.label // .host) | join(" / ")' "$TARGETS_FILE" 2>/dev/null || true)"
   if [ "$_np_en" = "1" ]; then
     if [ -n "$_np_names" ]; then
-      NP_SUMMARY="已启用 · ${_np_cnt} 个节点（${_np_names}）"
+      NP_SUMMARY="已开启 · ${_np_cnt} 个节点（${_np_names}）"
     else
-      NP_SUMMARY="已启用 · ${_np_cnt} 个国内节点（随心跳自动探测）"
+      NP_SUMMARY="已开启 · ${_np_cnt} 个节点（随心跳自动探测）"
     fi
   fi
 fi
@@ -1780,10 +1780,10 @@ echo
 printf '  %s── 安装完成 ──%s\n' "$C_GB" "$C_R"
 if awk -v q="$QUOTA" 'BEGIN{exit !(q>0)}'; then QUOTA_TXT=" · ${QUOTA} GB/月"; else QUOTA_TXT=""; fi
 if [ -z "$MODE_LABEL" ]; then MODE_TXT=""; else MODE_TXT=" · ${MODE_LABEL}（${USE_NOTE}）"; fi
-printf '  %s实例%s    %s\n' "$C_C" "$C_R" "${LABEL:-未知} · ${POOL_CN}${QUOTA_TXT}"
-printf '  %s网卡%s    %s\n' "$C_C" "$C_R" "${IFACE_CSV}${MODE_TXT}"
-printf '  %svnstat%s  %s\n' "$C_C" "$C_R" "${VN_VER} · ${VN_RUN} · 落库 ${INTERVAL_TXT} · ${TZ_STATE}"
-printf '  %s本月%s    %s%s\n' "$C_C" "$C_R" "$MONTH_MAIN" "$MONTH_SUB"
-printf '  %s上报%s    %s\n' "$C_C" "$C_R" "${SCHED_TXT} · ${REPORT_TXT}"
-printf '  %s探活%s    %s\n' "$C_C" "$C_R" "$NP_SUMMARY"
+printf '  %s实例%s      %s\n' "$C_C" "$C_R" "${LABEL:-未知} · ${POOL_CN}${QUOTA_TXT}"
+printf '  %s网卡%s      %s\n' "$C_C" "$C_R" "${IFACE_CSV}${MODE_TXT}"
+printf '  %svnstat%s    %s\n' "$C_C" "$C_R" "${VN_VER} · ${VN_RUN} · 落库 ${INTERVAL_TXT} · ${TZ_STATE}"
+printf '  %s本月%s      %s%s\n' "$C_C" "$C_R" "$MONTH_MAIN" "$MONTH_SUB"
+printf '  %s上报%s      %s\n' "$C_C" "$C_R" "${SCHED_TXT} · ${REPORT_TXT}"
+printf '  %s反向探针%s  %s\n' "$C_C" "$C_R" "$NP_SUMMARY"
 echo
