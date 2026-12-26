@@ -216,7 +216,7 @@ export default function ServersView({
           <h1>实例管理</h1>
           <p>
             这里登记的是「阿里云账号 + 一台 ECS 实例」。AccessKey Secret 用本机主密钥加密后存
-            SQLite，界面上不显示，只在编辑弹窗里能换。
+            SQLite，界面上不显示，可在编辑弹窗里更换。
           </p>
         </div>
         <div className="page-actions">

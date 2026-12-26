@@ -346,10 +346,11 @@ body::before,
 
 .page-head h1 {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 10px;
   font-size: 20px;
+  line-height: 1.3;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
@@ -362,7 +363,7 @@ body::before,
   height: 20px;
   border-radius: 3px;
   flex-shrink: 0;
-  background: linear-gradient(180deg, #FB7185 0%, #F59E0B 50%, #3B82F6 100%);
+  background: var(--accent-grad);
 }
 
 .page-head > div:first-child > p {
@@ -373,19 +374,25 @@ body::before,
 }
 
 .dash-page-head {
-  align-items: center !important;
-  margin-bottom: 12px;
+  align-items: flex-start !important;
+  margin-bottom: 14px;
+}
+
+.dash-page-head .page-actions {
+  padding-top: 0;
 }
 
 .dash-head-inline {
-  display: inline-flex;
-  align-items: baseline;
+  display: flex;
+  align-items: flex-end;
   gap: 12px;
   flex-wrap: wrap;
 }
 
 .dash-head-time {
   font-size: 12.5px;
+  line-height: 1.3;
+  padding-bottom: 2px;
   color: var(--text-muted);
 }
 
@@ -630,17 +637,274 @@ body::before,
 .slot-top .duty-tag,
 .slot-side .duty-tag,
 .inst-owner-line .duty-tag,
+.gm-inst-name .duty-tag,
 :root[data-theme='dark'] .slot-top .duty-tag,
 :root[data-theme='dark'] .slot-side .duty-tag,
-:root[data-theme='dark'] .inst-owner-line .duty-tag {
+:root[data-theme='dark'] .inst-owner-line .duty-tag,
+:root[data-theme='dark'] .gm-inst-name .duty-tag {
   color: #FFFFFF;
   background: linear-gradient(135deg, #10B981 0%, #059669 100%);
+}
+
+.gm-inst-name .duty-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.55;
+  flex-shrink: 0;
 }
 
 .duty-tag.duty-tag-balance,
 :root[data-theme='dark'] .duty-tag.duty-tag-balance {
   color: #FFFFFF;
   background: var(--accent-grad);
+}
+
+/* ------------------------------------------------------ 联合换班 / 流量均衡：一体化嵌入式成员列表卡（方案 A 无横幅版） */
+.card.group-deck {
+  padding: 0;
+  overflow: hidden;
+}
+
+.group-deck-top {
+  padding: 16px 20px 14px;
+}
+
+.group-head-main {
+  display: contents;
+}
+
+/* 联合换班时间轴：与换班语义绿（⇄ / 正常排班中 / 当班胶囊）统一，与右侧蓝色流量进度条清晰区分 */
+.timeline-seg:not(.is-gap) {
+  background: color-mix(in srgb, var(--green) 24%, var(--bg-subtle));
+}
+
+.timeline-seg.duty {
+  background: linear-gradient(90deg, #10B981 0%, #059669 100%);
+  box-shadow: 0 0 10px -2px color-mix(in srgb, var(--green) 42%, transparent);
+}
+
+.group-meta-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+
+.group-meta-duty {
+  margin-left: auto;
+}
+
+.group-deck-note {
+  margin-top: 9px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--amber) 28%, transparent);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.group-member-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.group-member-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(152px, 0.95fr) minmax(195px, 1.3fr) minmax(146px, 0.9fr) minmax(136px, 0.85fr) minmax(215px, 1.25fr);
+  align-items: center;
+  gap: 14px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border-hairline);
+  transition: background-color 0.16s ease;
+}
+
+.group-member-row:last-child {
+  border-bottom: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .group-member-row:hover {
+    background: var(--bg-subtle);
+  }
+}
+
+.group-member-row.is-off {
+  opacity: 0.62;
+}
+
+/* 当班行：左侧细竖条精准定位，不割裂整卡一体感 */
+.group-member-row.is-duty::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--green);
+}
+
+.group-member-row.is-bal.is-duty::before {
+  background: var(--blue);
+}
+
+.gm-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.gm-slot-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gm-slot-rank {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.gm-slot-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gm-inst {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.gm-inst-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.gm-inst-name strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gm-inst-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gm-status,
+.gm-ip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.gm-meter {
+  min-width: 0;
+  width: 100%;
+}
+
+.group-deck-foot {
+  padding: 10px 20px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--muted-soft);
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.5;
+}
+
+/* 1080px 以下略收紧 5 列间距，避免过早换行 */
+@media (max-width: 1080px) {
+  .group-member-row {
+    grid-template-columns: minmax(128px, 0.9fr) minmax(156px, 1.2fr) auto auto minmax(168px, 1.15fr);
+    gap: 10px;
+    padding: 11px 16px;
+  }
+}
+
+/* ≤ 820px：成员列表自动转为整洁的 3 行左右对齐移动端块 */
+@media (max-width: 820px) {
+  .group-deck-top {
+    padding: 13px 14px 11px;
+  }
+
+  .group-deck-foot {
+    padding: 10px 14px;
+  }
+
+  .group-member-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+    padding: 12px 14px;
+  }
+
+  .gm-slot {
+    grid-column: 1;
+    grid-row: 1;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .gm-status {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .gm-inst {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .gm-ip {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    align-self: start;
+  }
+
+  .gm-meter {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    padding-top: 2px;
+  }
 }
 
 /* 清理旧绿色残留：流量进度条、开关滑块、深色选中标签文字 */
@@ -826,6 +1090,17 @@ body::before,
   border-color: rgba(161, 161, 170, 0.18);
 }
 
+/* 费用分析「近 N 天单价」信息胶囊：对齐 IP / 实例 ID 胶囊的轻量字重与柔和浅底，不发粗发黑 */
+.cost-cell-source .badge {
+  font-weight: 450;
+}
+
+.cost-cell-source .badge.gray {
+  color: var(--muted);
+  background: var(--panel-inset);
+  border-color: var(--line);
+}
+
 /* 站点标签：中国站翠绿 / 国际站靛蓝 */
 .site-tag {
   color: var(--green);
@@ -965,6 +1240,10 @@ body::before,
 }
 
 /* ------------------------------------------------------ 总览页 7:5 流量 & 费用全景大卡 */
+.mobile-kpi-grid {
+  display: none;
+}
+
 .telemetry-grid {
   display: grid;
   grid-template-columns: 7fr 5fr;
@@ -1696,7 +1975,174 @@ body::before,
   }
 }
 
-/* ≤ 820px：总览页「实例状态」切换为独立卡片模式，外层 .inst-list 彻底透明且不裁切阴影 */
+/* ≤ 880px：反向探针切换为总览同款独立浮动卡片模式，外层容器透明无双层边框 */
+@media (max-width: 880px) {
+  .card.cost-table-card:has(.np-table) {
+    overflow: visible !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .card.cost-table-card:has(.np-table)::before {
+    display: none;
+  }
+
+  .np-table {
+    gap: 10px !important;
+  }
+
+  .np-line-head {
+    display: none !important;
+  }
+
+  .np-line {
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    align-items: center !important;
+    gap: 8px 10px !important;
+    padding: 12px 13px !important;
+    border: 1px solid var(--icard-run-bd) !important;
+    border-radius: var(--radius-lg) !important;
+    background: var(--icard-run-bg) !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  .np-line:last-child {
+    border-bottom: 1px solid var(--icard-run-bd) !important;
+  }
+
+  .np-line.is-disabled,
+  .np-line.is-no_probe,
+  .np-line.is-idle {
+    background: var(--icard-stop-bg) !important;
+    border-color: var(--icard-stop-bd) !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+  }
+
+  :root:not([data-theme='dark']) .np-line.is-disabled,
+  :root:not([data-theme='dark']) .np-line.is-no_probe,
+  :root:not([data-theme='dark']) .np-line.is-idle {
+    --bg-subtle: #E6ECF3;
+    --fill-subtle: #E6ECF3;
+    --panel-inset: #E6ECF3;
+    --line: #D2DAE4;
+    --border-hairline: #D2DAE4;
+  }
+
+  /* 第 1 行：探针状态胶囊 + 上报时间（左）｜ 逐台开关（右） */
+  .np-line .np-cell-status {
+    grid-column: 1 !important;
+    grid-row: 1 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    flex-wrap: wrap;
+    gap: 6px !important;
+  }
+
+  .np-line .np-cell-status::before,
+  .np-line .np-cell-switch::before,
+  .np-line .cost-cell-site::before,
+  .np-line .np-cell-targets::before {
+    display: none !important;
+  }
+
+  .np-line .np-cell-switch {
+    grid-column: 2 !important;
+    grid-row: 1 !important;
+    justify-self: end;
+    justify-content: flex-end !important;
+  }
+
+  /* 第 2 行：实例名（左）｜ 公网 IP（右） */
+  .np-line .cost-cell-main {
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    min-width: 0;
+  }
+
+  .np-line .cost-cell-main strong {
+    font-size: 14.5px;
+    font-weight: 700;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .np-line .cost-cell-main .cost-meta {
+    flex-shrink: 0;
+    max-width: 52%;
+  }
+
+  .np-line .cost-cell-main .cost-instance {
+    font-size: 11px;
+    max-width: 100%;
+  }
+
+  /* 第 3 行：站点标签（左）｜ 地域（右） */
+  .np-line .cost-cell-site {
+    grid-column: 1 / -1 !important;
+    grid-row: 3 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    padding: 0 !important;
+    border: 0 !important;
+  }
+
+  /* 第 4 行：国内三网延迟托盘（浅底圆角块，自动换行） */
+  .np-line .np-cell-targets {
+    grid-column: 1 / -1 !important;
+    grid-row: 4 !important;
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    gap: 6px !important;
+  }
+
+  .np-line .np-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+  }
+
+  /* 第 5 行：处置策略（左）｜ 自动开关 / 熔断计数 / 重置（右对齐聚合） */
+  .np-line .np-cell-actions {
+    grid-column: 1 / -1 !important;
+    grid-row: 5 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    flex-wrap: wrap;
+    gap: 8px !important;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .np-line .np-cell-actions::before {
+    margin-right: auto;
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--text-muted);
+  }
+}
+
+/* ≤ 820px：总览「实例状态」、DDNS 解析、费用分析统一为独立浮动卡片模式 */
 @media (max-width: 820px) {
   .card.inst-list {
     overflow: visible !important;
@@ -1717,68 +2163,399 @@ body::before,
     box-shadow: var(--shadow-2) !important;
   }
 
-  /* 费用分析手机列表行：精排 4 行对齐，零错位 */
-  .cost-line {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    gap: 8px 10px !important;
-    padding: 12px 14px !important;
+  /* DDNS 列表：拆掉外层大卡，每条记录独立成卡（与总览实例状态卡片同源） */
+  .dns-list.dns-table-list {
+    overflow: visible !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    gap: 10px !important;
   }
 
-  .cost-line .cost-cell-main {
-    grid-column: 1 / -1;
-    gap: 4px;
-  }
-
-  .cost-line .cost-cell-site {
-    grid-column: 1 / -1;
-    flex-direction: row !important;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-bottom: 6px;
-    border-bottom: 1px dashed var(--border-hairline);
-  }
-
-  .cost-line .cost-cell-site::before {
+  .dns-list.dns-table-list::before {
     display: none;
   }
 
-  .cost-cell-target {
-    grid-column: 1 / -1;
-    flex-direction: row !important;
-    align-items: center !important;
-    justify-content: space-between;
-    gap: 10px;
-    padding-top: 4px;
+  .dns-table-list .dns-list-head {
+    display: none !important;
   }
 
-  .cost-cell-target .cost-target-input {
-    width: 164px;
-    max-width: 64%;
+  .dns-table-list .dns-row {
+    grid-template-columns: minmax(108px, auto) minmax(0, 1fr) auto !important;
+    align-items: center !important;
+    gap: 8px 8px !important;
+    padding: 12px 13px !important;
+    border: 1px solid var(--icard-stop-bd) !important;
+    border-radius: var(--radius-lg) !important;
+    background: var(--icard-stop-bg) !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+  }
+
+  .dns-table-list .dns-row:last-child {
+    border-bottom: 1px solid var(--icard-stop-bd) !important;
+    border-radius: var(--radius-lg) !important;
+  }
+
+  .dns-table-list .dns-row.is-live,
+  .dns-table-list .dns-row.is-live:last-child {
+    background: var(--icard-run-bg) !important;
+    border: 1px solid var(--icard-run-bd) !important;
+    border-radius: var(--radius-lg) !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  :root:not([data-theme='dark']) .dns-table-list .dns-row:not(.is-live) {
+    --bg-subtle: #E6ECF3;
+    --fill-subtle: #E6ECF3;
+    --panel-inset: #E6ECF3;
+    --line: #D2DAE4;
+    --border-hairline: #D2DAE4;
+  }
+
+  .dns-table-list .dns-row:hover {
+    background: var(--icard-stop-bg) !important;
+    border-color: var(--icard-stop-bd) !important;
+  }
+
+  .dns-table-list .dns-row.is-live:hover {
+    background: var(--icard-run-bg) !important;
+    border-color: var(--icard-run-bd) !important;
+  }
+
+  .dns-table-list .dns-row:has(.bind-picker.is-open),
+  .dns-table-list .dns-row:has(.provider-picker.is-open) {
+    position: relative;
+    z-index: 30;
+  }
+
+  /* 第 1 行：同步状态（左）｜ 刷新与删除按钮（右） */
+  .dns-table-list .dns-col-status {
+    grid-column: 1 / 3 !important;
+    grid-row: 1 !important;
+    justify-self: start !important;
+  }
+
+  .dns-table-list .dns-row-actions {
+    grid-column: 3 !important;
+    grid-row: 1 !important;
+    justify-self: end !important;
+  }
+
+  /* 第 2 行：域名完整展示（左）｜ CDN 标签（右） */
+  .dns-table-list .dns-col-domain {
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .dns-table-list .dns-col-domain .drag-handle {
+    display: none;
+  }
+
+  .dns-table-list .dns-name {
+    font-size: 13.5px;
+    font-weight: 650;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-primary);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .dns-table-list .dns-tag {
+    margin-left: auto;
     flex-shrink: 0;
   }
 
-  .cost-cell-source {
-    grid-column: 1 / 2 !important;
-    flex-direction: column !important;
-    align-items: flex-start !important;
-    gap: 3px !important;
-    padding-top: 4px;
+  /* 第 3 行：服务商选择器（左）｜ 绑定目标选择器（右，等高齐边） */
+  .dns-table-list .dns-col-provider {
+    grid-column: 1 !important;
+    grid-row: 3 !important;
+    justify-self: stretch !important;
+    max-width: none !important;
+    min-width: 0;
   }
 
-  .cost-cell-source::before {
+  .dns-table-list .dns-bind.dns-col-bind {
+    grid-column: 2 / 4 !important;
+    grid-row: 3 !important;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .dns-table-list .provider-trigger,
+  .dns-table-list .bind-trigger {
+    height: 34px;
+    font-size: 12.5px !important;
+    padding: 0 8px 0 10px;
+  }
+
+  .dns-table-list .provider-menu {
+    left: 0 !important;
+    right: auto !important;
+    min-width: 156px;
+  }
+
+  .dns-table-list .bind-menu {
+    right: 0 !important;
+    left: auto !important;
+    min-width: 224px;
+    max-width: calc(100vw - 54px);
+  }
+
+  /* 第 4 行：解析 IP（左）｜ 最近同步时间（右） */
+  .dns-table-list .dns-ip {
+    grid-column: 1 / 3 !important;
+    grid-row: 4 !important;
+    justify-self: start !important;
+    flex-wrap: wrap;
+    white-space: normal;
+    gap: 4px 6px;
+    min-width: 0;
+  }
+
+  .dns-table-list .dns-ip code {
+    font-size: 11.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+
+  .dns-table-list .dns-ip .want {
+    white-space: nowrap;
+  }
+
+  .dns-table-list .dns-time {
+    grid-column: 3 !important;
+    grid-row: 4 !important;
+    justify-self: end !important;
+    text-align: right !important;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .dns-table-list .dns-error {
+    grid-column: 1 / -1 !important;
+    grid-row: 5 !important;
+  }
+
+  /* 费用分析列表：拆掉外层大卡，每台实例独立成卡，左右齐边 */
+  .card.cost-table-card:has(.cost-table-list) {
+    overflow: visible !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .card.cost-table-card:has(.cost-table-list)::before {
     display: none;
   }
 
-  .cost-cell-proj {
-    grid-column: 2 / 3 !important;
-    align-items: flex-end !important;
-    text-align: right;
-    padding-top: 4px;
+  .cost-table-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
-  .cost-cell-proj .cost-budget-bar {
-    margin-left: auto !important;
+  .cost-line-head {
+    display: none !important;
+  }
+
+  .cost-line {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    align-items: start !important;
+    gap: 8px 10px !important;
+    padding: 12px 13px !important;
+    border: 1px solid var(--border-subtle) !important;
+    border-radius: var(--radius-lg) !important;
+    background: var(--bg-surface) !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  .cost-line + .cost-line {
+    border-top: 1px solid var(--border-subtle) !important;
+  }
+
+  .cost-line:not(.cost-line-head):hover {
+    background: var(--bg-surface) !important;
+  }
+
+  /* 第 1 行：站点标签（左）｜ 地域（右） */
+  .cost-line .cost-cell-site {
+    grid-column: 1 / -1 !important;
+    grid-row: 1 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    padding: 0 !important;
+    border: 0 !important;
+  }
+
+  .cost-line .cost-cell-site::before,
+  .cost-line .cost-cell-source::before {
+    display: none !important;
+  }
+
+  /* 第 2 行：实例名（左）｜ 实例 ID（右） */
+  .cost-line .cost-cell-main {
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    min-width: 0;
+  }
+
+  .cost-line .cost-cell-main strong {
+    font-size: 14.5px;
+    font-weight: 700;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cost-line .cost-cell-main .cost-meta {
+    flex-shrink: 0;
+    max-width: 52%;
+  }
+
+  .cost-line .cost-cell-main .cost-instance {
+    font-size: 11px;
+    max-width: 100%;
+  }
+
+  /* 第 3 行：预测本月高亮浅底条（标题左 + 金额状态右，已出与进度条满宽） */
+  .cost-line .cost-cell-proj {
+    grid-column: 1 / -1 !important;
+    grid-row: 3 !important;
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    row-gap: 3px;
+    column-gap: 8px;
+    padding: 9px 11px !important;
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    text-align: left !important;
+  }
+
+  .cost-line .cost-cell-proj::before {
+    grid-column: 1;
+    grid-row: 1;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .cost-line .cost-cell-proj .cost-proj-main {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cost-line .cost-cell-proj .cost-proj-main b {
+    font-size: 16px;
+    font-weight: 750;
+  }
+
+  .cost-line .cost-cell-proj .cost-proj-foot {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    text-align: left;
+  }
+
+  .cost-line .cost-cell-proj .cost-budget-bar {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 3px 0 0 !important;
+  }
+
+  /* 第 4 行：正常开机 / 停机小时费 左右双列齐边 */
+  .cost-line > .cost-cell-num:nth-child(3) {
+    grid-column: 1 !important;
+    grid-row: 4 !important;
+    align-items: flex-start !important;
+    text-align: left !important;
+    gap: 2px;
+  }
+
+  .cost-line > .cost-cell-num:nth-child(4) {
+    grid-column: 2 !important;
+    grid-row: 4 !important;
+    align-items: flex-end !important;
+    text-align: right !important;
+    gap: 2px;
+  }
+
+  .cost-line > .cost-cell-num:nth-child(3) b,
+  .cost-line > .cost-cell-num:nth-child(4) b {
+    font-size: 13.5px;
+  }
+
+  /* 第 5 行：目标上限（左标题 + 右对齐输入框） */
+  .cost-line .cost-cell-target {
+    grid-column: 1 / -1 !important;
+    grid-row: 5 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 10px !important;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .cost-line .cost-cell-target::before {
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--text-secondary);
+  }
+
+  .cost-line .cost-cell-target .cost-target-input {
+    width: 168px;
+    max-width: 62%;
+    height: 32px;
+    padding: 0 9px;
+    font-size: 13px !important;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  /* 第 6 行：单价采样天数（左）｜ 账本截至时间（右） */
+  .cost-line .cost-cell-source {
+    grid-column: 1 / -1 !important;
+    grid-row: 6 !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    padding-top: 0 !important;
+  }
+
+  .cost-line .cost-cell-source > span:last-child {
+    font-size: 11.5px;
+    text-align: right;
   }
 }
 
@@ -1808,20 +2585,46 @@ body::before,
   .page-head > div:first-child > p {
     padding-left: 14px;
     font-size: 12px;
-    line-height: 1.45;
-    margin-top: 3px;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    line-height: 1.5;
+    margin-top: 4px;
   }
 
   .page-head .page-actions {
     width: 100%;
     justify-content: flex-start;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
     padding-top: 0;
+  }
+
+  .page-head .page-actions:not(:has(.view-toggle)) > .btn {
+    flex: 1 1 0;
+    justify-content: center;
+    height: 36px;
+  }
+
+  .page-head .page-actions:has(.view-toggle) > .btn {
+    margin-left: auto;
+  }
+
+  /* 仅含单个主按钮的页头（单机保活 / 联合换班 / 流量均衡等）：标题与按钮同行左右齐边，不撑满整行 */
+  .page-head:has(> .page-actions > .btn:only-child) {
+    flex-direction: row;
+    align-items: center !important;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .page-head:has(> .page-actions > .btn:only-child) .page-actions {
+    width: auto;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .page-head:has(> .page-actions > .btn:only-child) .page-actions > .btn {
+    flex: 0 0 auto;
+    height: 34px;
+    padding: 0 14px;
   }
 
   /* 总览页页头：标题与右侧胶囊左右紧凑同行，时间缩成精简副行 */
@@ -1864,219 +2667,204 @@ body::before,
     white-space: nowrap;
   }
 
-  /* 总览页两张全景大卡：上下两行精简紧凑呈现 */
-  .telemetry-grid {
-    gap: 12px;
-    margin-bottom: 14px;
-  }
-
-  .deck-card {
-    padding: 13px 14px 10px;
-    gap: 8px;
-    border-radius: 18px;
-  }
-
-  .deck-top {
-    gap: 8px;
-    align-items: flex-start;
-  }
-
-  .deck-title {
-    font-size: 14px;
-  }
-
-  /* 手机端去掉非交互蓝底胶囊，改成清爽纯文字副标 */
-  .deck-title-row .chip-subtle {
-    background: transparent;
-    color: var(--text-muted);
-    padding: 0;
-    border-radius: 0;
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-
-  .hero-num {
-    font-size: 22px;
-  }
-
-  .hero-quota {
-    font-size: 11.5px;
-  }
-
-  .hero-sub-lines {
-    font-size: 11.5px;
-    margin-top: 2px;
-  }
-
-  .hero-sub-lines > span {
-    white-space: normal;
-    line-height: 1.45;
-  }
-
-  .deck-seg-btn {
-    padding: 3px 8px;
-    font-size: 11px;
-  }
-
-  .deck-toggle-btn {
-    padding: 3px 9px;
-    font-size: 11px;
-  }
-
-  /* 手机端总览页大卡片精简：直接隐藏两张大卡的曲线区与时间跨度切换，让首屏直接露出实例状态卡片 */
+  /* 手机端总览页 A1 极简双列对称卡片（隐藏桌面 7:5 全景大卡，整卡可点直达实例管理 / 费用分析） */
   .hide-mobile,
-  .telemetry-grid .chart-stage,
-  .telemetry-grid .deck-seg {
+  .telemetry-grid {
     display: none !important;
   }
 
-  /* 方案 A：去内框套娃，改 iOS 细线分组（2×2 托管入口 + 2 行站点明细） */
-  .tray-wrapper {
-    padding-top: 0;
-    margin-top: 2px;
-  }
-
-  .host-mini-grid {
+  .mobile-kpi-grid {
+    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0;
+    gap: 10px;
+    margin-bottom: 14px;
   }
 
-  .host-mini-card {
-    background: transparent;
-    border: none;
-    border-radius: 0;
-    box-shadow: none;
-    padding: 9px 4px 8px;
-    gap: 3px;
-  }
-
-  .host-mini-card:nth-child(odd) {
-    padding-right: 12px;
-    border-right: 1px solid var(--border-hairline);
-  }
-
-  .host-mini-card:nth-child(even) {
-    padding-left: 12px;
-  }
-
-  .host-mini-card:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--border-hairline);
-  }
-
-  .host-mini-card:nth-child(n + 3) {
-    padding-bottom: 2px;
-  }
-
-  .host-mini-card:hover,
-  :root[data-theme='dark'] .host-mini-card:hover {
-    background: transparent;
-    border-color: var(--border-hairline);
-    transform: none;
-    box-shadow: none;
-  }
-
-  .host-mini-card:hover .host-mini-label,
-  .host-mini-card:hover .host-mini-val {
+  .mobile-kpi-card {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    padding: 13px 13px 12px;
+    border-radius: 18px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 9px;
+    cursor: pointer;
     color: var(--text-primary);
+    transition: transform 0.18s var(--spring), opacity 0.15s ease;
   }
 
-  .host-mini-card:hover .host-mini-ico {
-    color: var(--hc-color, var(--accent));
-    transform: none;
+  .mobile-kpi-card:active {
+    transform: scale(0.98);
+    opacity: 0.88;
   }
 
-  .host-mini-card:hover .host-mini-sub {
-    color: var(--text-muted);
-  }
-
-  .host-mini-card:active {
-    opacity: 0.72;
-  }
-
-  .host-mini-val {
-    font-size: 15px;
-  }
-
-  /* 费用卡底部 2 条站点汇总：无框细线双行列表 */
-  .cost-strip-tray {
-    grid-template-columns: 1fr;
-    gap: 0;
-  }
-
-  .cost-strip {
-    background: transparent;
-    border: none;
-    border-radius: 0;
-    box-shadow: none;
-    flex-direction: row;
+  .mobile-kpi-head {
+    display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 0;
-    gap: 8px;
+    gap: 4px;
+    width: 100%;
     min-width: 0;
   }
 
-  .cost-strip + .cost-strip {
-    border-top: 1px solid var(--border-hairline);
+  .mobile-kpi-title {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text-secondary);
+    white-space: nowrap;
   }
 
-  .cost-strip:last-child {
-    padding-bottom: 2px;
-  }
-
-  .cost-strip:hover {
-    background: transparent;
-    border-color: var(--border-hairline);
-    transform: none;
-  }
-
-  .cost-strip:active {
-    opacity: 0.72;
-  }
-
-  .cost-strip-top {
+  .mobile-kpi-badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 10.5px;
+    font-weight: 650;
+    line-height: 1.4;
+    padding: 1px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
     flex-shrink: 0;
-    gap: 6px;
   }
 
-  .cost-strip-name {
+  .mobile-kpi-badge.is-blue {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .mobile-kpi-badge.is-green {
+    background: var(--green-soft);
+    color: var(--green);
+  }
+
+  .mobile-kpi-badge.is-amber {
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+
+  .mobile-kpi-badge.is-red {
+    background: var(--red-soft);
+    color: var(--red);
+  }
+
+  .mobile-kpi-badge.is-gray {
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+  }
+
+  .mobile-kpi-val {
+    font-size: 22px;
+    font-weight: 780;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-kpi-val.is-rose {
+    color: var(--craft-rose);
+  }
+
+  .mobile-kpi-val.is-compact {
+    font-size: 16.5px;
+    letter-spacing: -0.02em;
+  }
+
+  .mobile-kpi-unit {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-left: 2px;
+  }
+
+  .mobile-kpi-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .mobile-kpi-ellipsis {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 联合换班 / 流量均衡卡片头：手机端对称四行齐边
+     第 1 行：图标 + 组名（左）｜ 状态胶囊（右）
+     第 2 行：倒计时（左）｜ 立即换班/均衡 + 编辑 + 删除（右）
+     第 3 行：排班规则（左）｜ 参与台数（右）
+     第 4 行：DDNS（左）｜ 域名胶囊（右） */
+  .group-head {
+    flex-wrap: wrap !important;
+    row-gap: 8px !important;
+    column-gap: 8px !important;
+    align-items: center;
+  }
+
+  .group-head-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .group-head-main h3 {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .group-head-main .badge {
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .group-countdown.in-head {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 4px;
     font-size: 12px;
     white-space: nowrap;
   }
 
-  .cost-strip-waiver {
-    font-size: 10px;
-    padding: 1px 6px;
-  }
-
-  .cost-strip-nums {
-    font-size: 11.5px;
-    gap: 8px;
-    justify-content: flex-end;
-    white-space: nowrap;
-  }
-
-  .cost-strip-act {
-    white-space: nowrap;
-  }
-
-  /* 联合换班 / 流量均衡卡片头：手机端组名独占首行，操作按钮落第二行，组名不再被截成「港新联...」 */
-  .group-head {
-    flex-wrap: wrap !important;
-    row-gap: 8px !important;
-  }
-
-  .group-head h3 {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: visible;
+  .group-countdown.in-meta {
+    display: none !important;
   }
 
   .group-head .group-actions {
-    flex-basis: 100%;
-    margin-left: 0 !important;
+    flex-basis: auto !important;
+    margin-left: auto !important;
     justify-content: flex-end;
-    padding-top: 2px;
+    padding-top: 0;
+  }
+
+  .group-meta-bar {
+    justify-content: space-between;
+    gap: 6px 10px;
+    margin-top: 10px;
+  }
+
+  .group-meta-bar .ddns-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex: 1 0 100%;
+    width: 100%;
+    gap: 8px;
   }
 
   /* 实例管理卡片头：超窄屏更宽松不挤碰 */
@@ -2088,130 +2876,82 @@ body::before,
     gap: 1px;
   }
 
-  /* 总览页区块头：手机端隐藏冗余描述，保持严格单行 */
+  /* 总览页区块头：手机端隐藏冗余描述与右侧跳转链接，保持极简单行 */
   .dash-section-head {
     margin: 16px 0 8px;
     flex-wrap: nowrap;
   }
 
-  .dash-section-desc {
+  .dash-section-desc,
+  .dash-section-link {
     display: none;
   }
 
-  /* 各模块顶部工具条（DNS / 费用分析 / 反向探针 / 事件报告）紧凑两行 */
+  /* 四个模块顶部悬浮栏（DDNS / 费用分析 / 反向探针 / 事件报告）统一三行对称排版：
+     第 1 行：状态标题（左）｜ 总开关（右）
+     第 2 行：状态 / 服务商 / 渠道标签（独立整行自动换行，不与按钮混排）
+     第 3 行：操作按钮整行等比平铺，左右贴齐卡片内边距 */
   .dns-provider-bar {
-    padding: 12px 14px !important;
+    flex-direction: column;
+    align-items: stretch !important;
+    padding: 13px 14px !important;
     gap: 10px !important;
+  }
+
+  .dns-provider-bar-main {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .dns-provider-master {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    flex-direction: row-reverse;
+  }
+
+  .dns-provider-master-label {
+    font-size: 14px;
+    font-weight: 650;
   }
 
   .dns-provider-bar-right {
     width: 100%;
+    margin-left: 0;
+    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-start !important;
-    gap: 6px !important;
+    justify-content: stretch !important;
+    gap: 8px !important;
+  }
+
+  .dns-provider-bar .dns-provider-chips {
+    flex: 1 0 100%;
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
   }
 
   .dns-provider-bar-right .btn {
-    padding: 6px 11px;
-    font-size: 12px;
-  }
-
-  .dns-provider-bar-right .btn.primary {
-    margin-left: auto;
-  }
-
-  /* 费用分析 / 反向探针手机端精简掉非关键装饰胶囊，给操作按钮腾位 */
-  .cost-topbar .dns-provider-chips,
-  .np-topbar .dns-provider-chips {
-    display: none;
-  }
-
-  /* DNS 列表行手机端 4 行清晰卡片：域名完整、服务商完整、IP 与箭头不拆行 */
-  .dns-table-list .dns-row {
-    grid-template-columns: minmax(0, 1fr) auto auto !important;
-    padding: 11px 12px !important;
-    gap: 8px 8px !important;
-  }
-
-  .dns-table-list .dns-col-domain {
-    grid-column: 1 / 3 !important;
-    grid-row: 1 !important;
+    flex: 1 1 auto;
     min-width: 0;
-  }
-
-  .dns-table-list .dns-name {
-    font-size: 12.5px;
-    max-width: 100%;
-  }
-
-  .dns-table-list .dns-col-status {
-    grid-column: 3 !important;
-    grid-row: 1 !important;
-    justify-self: end;
-  }
-
-  .dns-table-list .dns-bind {
-    grid-column: 1 / -1 !important;
-    grid-row: 2 !important;
-  }
-
-  .dns-table-list .dns-ip {
-    grid-column: 1 / -1 !important;
-    grid-row: 3 !important;
-    flex-wrap: wrap;
-    white-space: normal;
-    gap: 4px 6px;
-  }
-
-  .dns-table-list .dns-ip .want {
+    justify-content: center;
+    height: 35px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 5px;
     white-space: nowrap;
   }
 
-  .dns-table-list .dns-col-provider {
-    grid-column: 1 !important;
-    grid-row: 4 !important;
-    justify-self: start !important;
-    max-width: none !important;
+  .dns-provider-bar-right .btn.primary {
+    margin-left: 0;
   }
 
-  .dns-table-list .provider-menu {
-    left: 0 !important;
-    right: auto !important;
-  }
-
-  .dns-table-list .dns-time {
-    grid-column: 2 !important;
-    grid-row: 4 !important;
-    justify-self: end;
-    font-size: 11.5px;
-  }
-
-  .dns-table-list .dns-row-actions {
-    grid-column: 3 !important;
-    grid-row: 4 !important;
-    justify-self: end;
-  }
-
-  /* 反向探针列表行手机端卡片化精排 */
-  .np-line {
-    padding: 12px 14px !important;
-    gap: 7px !important;
-  }
-
-  .np-line > [data-label] {
-    font-size: 12px;
-  }
-
-  .np-cell-switch {
-    justify-content: space-between !important;
-  }
-
-  .np-pills.is-compact {
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-
-  /* 事件流与事件报告中心：手机端分类栏横向单行滚动，悬停与分隔线贴齐左右卡边 */
+  /* 事件流与事件报告中心：手机端分类栏与实例管理筛选栏一致自动换行全显示，不左右滑动 */
   .card-pad {
     padding: 14px;
   }
@@ -2262,21 +3002,15 @@ body::before,
     max-width: 100%;
     min-width: 0;
     box-sizing: border-box;
-    flex-wrap: nowrap !important;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    padding-bottom: 2px;
-  }
-
-  .events-filters::-webkit-scrollbar {
-    display: none;
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+    gap: 6px;
   }
 
   .events-filter-pill {
     flex-shrink: 0;
-    padding: 4px 10px;
-    font-size: 11.5px;
+    padding: 5px 10px;
+    font-size: 12px;
   }
 
   .events-toolbar-right {

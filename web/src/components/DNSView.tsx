@@ -673,8 +673,7 @@ export default function DNSView({
         <div>
           <h1>DDNS</h1>
           <p>
-            一条域名只绑一台机器（或一个组），但一台机器、一个组都可以挂多条域名。
-            没绑的记录一律不动；机器一开机，指向它的所有记录一起更新。
+            支持 Cloudflare、阿里云 DNS、DNSPod 与自定义 Webhook，一条记录绑定实例、换班组或均衡组，换 IP、换班或均衡切换后公网 IP 变动自动无感同步。
           </p>
         </div>
         <div className="page-actions">

@@ -81,12 +81,7 @@ export default function BalanceView({
         <div>
           <h1>流量均衡</h1>
           <p>
-            把多台实例编成一组，域名始终指向累计用得最少的那台。每到整点的评估点比较一次，
-            当班比最少的那台多出设定差值才切换，避免域名频繁抖动。
-            适合包年包月、不缺机器只缺流量的场景；成员设了「下班后停机」就在换人时停掉，
-            设保持运行就留着。换人只拉起接替的那台，其余成员只停不拉，
-            所有成员状态真正到位后才结束事件、发报告。
-            当班流量到阈值或被多次拉起失败，会自动交给当前用得最少的成员。
+            多台实例编成一组平摊免费流量包，每到评估整点比对累计用量，当班超出最低成员达差值阈值时自动切换并同步 DDNS；成员可分别设下班停机或保持运行。
           </p>
         </div>
         <div className="page-actions">
@@ -106,7 +101,6 @@ export default function BalanceView({
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {groups.map((group) => {
-            const duty = group.members.find((member) => member.is_duty)
             const badge = phaseBadge(group)
             const countdownOf = (place: 'head' | 'meta') =>
               group.next_eval_at > 0 && group.enabled ? (
@@ -120,103 +114,113 @@ export default function BalanceView({
                 </span>
               ) : null
             return (
-              <div className="card card-pad" key={group.id}>
-                <div className="group-head">
-                  <Scale size={16} style={{ color: 'var(--blue)' }} />
-                  <h3>{group.name}</h3>
-                  <Badge tone={badge.tone} pulse={badge.pulse}>
-                    {badge.text}
-                  </Badge>
-                  {countdownOf('head')}
-                  {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
-                  <div className="group-actions">
-                    <button
-                      className="btn sm switch-btn"
-                      title="立即交给当前累计用得最少的成员，不等评估点"
-                      disabled={busyId === group.id}
-                      onClick={() => onSwitch(group)}
-                    >
-                      {busyId === group.id ? (
-                        <LoaderCircle size={13} className="spin" />
-                      ) : (
-                        <Zap size={13} />
-                      )}
-                      立即均衡
-                    </button>
-                    <button className="btn ghost icon sm" title="编辑" onClick={() => onEdit(group)}>
-                      <Pencil size={14} />
-                    </button>
-                    <button
-                      className="btn ghost icon sm"
-                      title="解散均衡组"
-                      onClick={() => onDelete(group)}
-                    >
-                      <Trash2 size={14} style={{ color: 'var(--red)' }} />
-                    </button>
+              <div className="card group-deck" key={group.id}>
+                <div className="group-deck-top">
+                  <div className="group-head">
+                    <div className="group-head-main">
+                      <Scale size={16} style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                      <h3>{group.name}</h3>
+                      <Badge tone={badge.tone} pulse={badge.pulse}>
+                        {badge.text}
+                      </Badge>
+                    </div>
+                    {countdownOf('head')}
+                    {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
+                    <div className="group-actions">
+                      <button
+                        className="btn sm switch-btn"
+                        title="立即交给当前累计用得最少的成员，不等评估点"
+                        disabled={busyId === group.id}
+                        onClick={() => onSwitch(group)}
+                      >
+                        {busyId === group.id ? (
+                          <LoaderCircle size={13} className="spin" />
+                        ) : (
+                          <Zap size={13} />
+                        )}
+                        立即均衡
+                      </button>
+                      <button className="btn ghost icon sm" title="编辑" onClick={() => onEdit(group)}>
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        className="btn ghost icon sm"
+                        title="解散均衡组"
+                        onClick={() => onDelete(group)}
+                      >
+                        <Trash2 size={14} style={{ color: 'var(--red)' }} />
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 14,
-                    marginTop: 10,
-                    fontSize: 12,
-                    color: 'var(--muted)',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span>
-                    <Clock3 size={11} style={{ verticalAlign: -1 }} /> 每 {intervalLabel(group.interval_minutes)} 整点评估一次，差值 {group.diff_gb} GB 才切
-                  </span>
-                  <span>共 {group.members.filter((member) => member.enabled).length} 台参与</span>
-                  {group.ddns_record && (
-                    <span className="ddns-item" title="DDNS 记录始终指向当班实例">
-                      DDNS
-                      <span className="dns-chip">
-                        <Globe2 size={10} />
-                        <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
-                      </span>
+                  <div className="group-meta-bar">
+                    <span>
+                      <Clock3 size={11} style={{ verticalAlign: -1 }} /> 每 {intervalLabel(group.interval_minutes)} 整点评估一次，差值 {group.diff_gb} GB 才切
                     </span>
-                  )}
-                  {countdownOf('meta')}
-                  <span style={{ marginLeft: 'auto' }}>
-                    当班 <b style={{ color: 'var(--blue)' }}>{duty?.label ?? '—'}</b>
-                  </span>
+                    <span>共 {group.members.filter((member) => member.enabled).length} 台参与</span>
+                    {group.ddns_record && (
+                      <span className="ddns-item" title="DDNS 记录始终指向当班实例">
+                        DDNS
+                        <span className="dns-chip">
+                          <Globe2 size={10} />
+                          <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
+                        </span>
+                      </span>
+                    )}
+                    {countdownOf('meta')}
+                  </div>
+
+                  {group.note && <div className="group-deck-note">{group.note}</div>}
                 </div>
 
-                {group.note && (
-                  <div style={{ marginTop: 8, fontSize: 12, color: 'var(--amber)' }}>{group.note}</div>
-                )}
-
-                <div className="slot-grid">
+                {/* 嵌入式成员列表：去套框、去中段灰横幅，整张卡浑然一体 */}
+                <div className="group-member-list">
                   {group.members.map((member) => (
                     <div
                       key={member.id}
-                      className={`slot slot-body${member.is_duty ? ' is-duty' : ''}${member.enabled ? '' : ' is-off'}`}
+                      className={`group-member-row is-bal${member.is_duty ? ' is-duty' : ''}${
+                        member.enabled ? '' : ' is-off'
+                      }`}
                     >
-                      <div className="slot-main">
-                        <div className="slot-top">
-                          <span>第 {member.position + 1} 位</span>
+                      <div className="gm-slot">
+                        <div className="gm-slot-top">
+                          <span className="gm-slot-rank">第 {member.position + 1} 位</span>
                           {!member.enabled && <Badge tone="gray">已禁用</Badge>}
                           {member.over_limit && <Badge tone="amber">到阈值</Badge>}
                         </div>
-                        <div className="slot-name">{member.label || `#${member.server_id}`}</div>
-                        <div className="slot-line">
-                          <Badge tone={statusTone(member.instance_status)} pulse={member.instance_status === 'Running'}>
-                            {statusLabel(member.instance_status, '')}
-                          </Badge>
-                          <code>{member.instance_id ? mask.id(member.instance_id) : '未填实例'}</code>
-                        </div>
+                        <span className="gm-slot-sub">
+                          {member.off_action === 'stop' ? '下班停机' : '下班保持运行'}
+                        </span>
                       </div>
-                      <div className="slot-side">
-                        {member.is_duty && <span className="duty-tag duty-tag-balance">当班</span>}
-                        <div className="slot-ip">
-                          <span className="addr-chip" title="公网 IP">
-                            {member.public_ip ? mask.ip(member.public_ip) : '无公网 IP'}
-                          </span>
+
+                      <div className="gm-inst">
+                        <div className="gm-inst-name">
+                          <strong title={member.label || `#${member.server_id}`}>
+                            {member.label || `#${member.server_id}`}
+                          </strong>
+                          {member.is_duty && <span className="duty-tag duty-tag-balance">当班</span>}
                         </div>
+                        <code className="gm-inst-id">
+                          {member.instance_id ? mask.id(member.instance_id) : '未填实例'}
+                        </code>
+                      </div>
+
+                      <div className="gm-status">
+                        <Badge
+                          tone={statusTone(member.instance_status)}
+                          pulse={member.instance_status === 'Running'}
+                        >
+                          {statusLabel(member.instance_status, '')}
+                        </Badge>
+                      </div>
+
+                      <div className="gm-ip">
+                        <span className="addr-chip" title="公网 IP">
+                          {member.public_ip ? mask.ip(member.public_ip) : '无公网 IP'}
+                        </span>
+                      </div>
+
+                      <div className="gm-meter">
                         <Meter
                           used={member.traffic_used}
                           quota={member.quota_gb}
@@ -228,20 +232,8 @@ export default function BalanceView({
                   ))}
                 </div>
 
-                <div
-                  className="rotate-order"
-                  style={{
-                    marginTop: 10,
-                    fontSize: 12,
-                    color: 'var(--muted-soft)',
-                    display: 'flex',
-                    flexWrap: 'nowrap',
-                    alignItems: 'flex-start',
-                    gap: 5,
-                    lineHeight: 1.5,
-                  }}
-                >
-                  <ArrowRight size={11} style={{ flexShrink: 0, marginTop: 3 }} />
+                <div className="group-deck-foot rotate-order">
+                  <ArrowRight size={11} style={{ flexShrink: 0, marginTop: 2 }} />
                   <span style={{ minWidth: 0 }}>
                     下班动作：{' '}
                     {group.members

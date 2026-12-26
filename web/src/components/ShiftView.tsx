@@ -142,10 +142,7 @@ export default function ShiftView({
         <div>
           <h1>联合换班</h1>
           <p>
-            把多台实例编成一组，按排班周期轮流当班，同一时刻只保留一台在线，其余节省停机。
-            一天一轮按当天 0–24 点的时刻表换（没排到的时段是空档），一月一轮按天换。
-            故障转移：当班流量到阈值，或当班连续 3 次拉不起来，就交给组内用量最低的成员顶上；
-            接替的成员也拉不起来，继续换下一个；全都超限就全局熔断停机。DDNS 换班时跟着切。
+            多台实例编成一组按日或按月轮流当班，同一时刻仅保留一台运行、其余节省停机以降低成本；当班到阈值或连续拉起失败时自动故障转移，换班同步切换 DDNS。
           </p>
         </div>
         <div className="page-actions">
@@ -164,7 +161,6 @@ export default function ShiftView({
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {groups.map((group) => {
-            const duty = group.members.find((member) => member.is_duty)
             const monthCycle = group.cycle === 'month'
             // 空档长度由后端算好（时刻表按分钟、月表按当月天数且已按 28/29/30/31 截断），
             // 前端只管画：月模式用天数，时刻表用小时，小时累加模式恒为 0。
@@ -189,175 +185,173 @@ export default function ShiftView({
               )
             }
             return (
-              <div className="card card-pad" key={group.id}>
-                <div className="group-head">
-                  <Repeat size={16} style={{ color: 'var(--green)' }} />
-                  <h3>{group.name}</h3>
-                  <Badge tone={groupStateTone(group.state)} pulse={groupStatePulse(group.state)}>
-                    {group.state_label}
-                  </Badge>
-                  {/* 倒计时跟在状态胶囊后面：它和「正常排班中」是同一件事的两面，
-                      放在下面那行元信息末尾离得太远，扫一眼看不到还剩多久。
-                      手机上标题行塞不下（组名会被挤没），同一个组件在元信息行再放一份，
-                      由 CSS 二选一显示 */}
-                  {countdownOf('head')}
-                  {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
-                  <div className="group-actions">
-                    <button
-                      className="btn sm switch-btn"
-                      title={
-                        group.gap
-                          ? '空档期全组停机，没有可换的当班'
-                          : '立即换到下一台：拉起下一台、停掉当前当班、同步 DDNS'
-                      }
-                      disabled={busyId === group.id || group.gap}
-                      onClick={() => onSwitch(group)}
-                    >
-                      {busyId === group.id ? (
-                        <LoaderCircle size={13} className="spin" />
-                      ) : (
-                        <Zap size={13} />
-                      )}
-                      立即换班
-                    </button>
-                    <button className="btn ghost icon sm" title="编辑" onClick={() => onEdit(group)}>
-                      <Pencil size={14} />
-                    </button>
-                    <button
-                      className="btn ghost icon sm"
-                      title="解散换班组"
-                      onClick={() => onDelete(group)}
-                    >
-                      <Trash2 size={14} style={{ color: 'var(--red)' }} />
-                    </button>
+              <div className="card group-deck" key={group.id}>
+                <div className="group-deck-top">
+                  <div className="group-head">
+                    <div className="group-head-main">
+                      <Repeat size={16} style={{ color: 'var(--green)', flexShrink: 0 }} />
+                      <h3>{group.name}</h3>
+                      <Badge tone={groupStateTone(group.state)} pulse={groupStatePulse(group.state)}>
+                        {group.state_label}
+                      </Badge>
+                    </div>
+                    {countdownOf('head')}
+                    {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
+                    <div className="group-actions">
+                      <button
+                        className="btn sm switch-btn"
+                        title={
+                          group.gap
+                            ? '空档期全组停机，没有可换的当班'
+                            : '立即换到下一台：拉起下一台、停掉当前当班、同步 DDNS'
+                        }
+                        disabled={busyId === group.id || group.gap}
+                        onClick={() => onSwitch(group)}
+                      >
+                        {busyId === group.id ? (
+                          <LoaderCircle size={13} className="spin" />
+                        ) : (
+                          <Zap size={13} />
+                        )}
+                        立即换班
+                      </button>
+                      <button className="btn ghost icon sm" title="编辑" onClick={() => onEdit(group)}>
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        className="btn ghost icon sm"
+                        title="解散换班组"
+                        onClick={() => onDelete(group)}
+                      >
+                        <Trash2 size={14} style={{ color: 'var(--red)' }} />
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                {/* 时间轴：一天一轮按 0–24 点真实时钟铺开，一月一轮按当月日历铺开；
-                    没排到的时段 / 日子画成斜纹空档 */}
-                <div className="timeline" style={{ marginTop: 14 }}>
-                  {monthCycle ? (
-                    monthTimeline(group.members, monthDays).map((segment, index) => (
-                      <div
-                        key={`${segment.from}-${index}`}
-                        className={`timeline-seg${segment.member ? (segment.member.is_duty ? ' duty' : '') : ' is-gap'}`}
-                        style={{ flexGrow: segment.to - segment.from + 1 }}
-                        title={
-                          segment.member
-                            ? `${segment.member.server?.label ?? '?'} · ${segment.from}–${segment.to} 日`
-                            : `空档 ${segment.from}–${segment.to} 日，全组停机`
-                        }
-                      />
-                    ))
-                  ) : (
-                    dayTimeline(group.members).map((segment, index) => (
-                      <div
-                        key={`${segment.from}-${index}`}
-                        className={`timeline-seg${segment.member ? (segment.member.is_duty ? ' duty' : '') : ' is-gap'}`}
-                        style={{ flexGrow: segment.to - segment.from }}
-                        title={
-                          segment.member
-                            ? `${segment.member.server?.label ?? '?'} · ${timelineClock(segment.from)}–${timelineClock(segment.to)}`
-                            : `空档 ${timelineClock(segment.from)}–${timelineClock(segment.to)}，全组停机`
-                        }
-                      />
-                    ))
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 14,
-                    marginTop: 10,
-                    fontSize: 12,
-                    color: 'var(--muted)',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span>
-                    <Clock3 size={11} style={{ verticalAlign: -1 }} />{' '}
-                    {monthCycle ? `本月 ${monthDays} 天，按天轮换` : `一天排班 ${hoursText(group.cycle_hours)}`}
-                  </span>
-                  {gapUnits > 0 && (
-                    <span title="排班表没安排当班的时段，全组按实例停机模式停机">空档 {gapText}</span>
-                  )}
-                  <span>
-                    共 {group.members.filter((member) => member.enabled).length} 台参与
-                  </span>
-                  {group.ddns_record && (
-                    <span className="ddns-item" title="DDNS 记录始终指向当班实例">
-                      DDNS
-                      <span className="dns-chip">
-                        <Globe2 size={10} />
-                        <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
-                      </span>
+                  <div className="group-meta-bar">
+                    <span>
+                      <Clock3 size={11} style={{ verticalAlign: -1 }} />{' '}
+                      {monthCycle ? `本月 ${monthDays} 天，按天轮换` : `一天排班 ${hoursText(group.cycle_hours)}`}
                     </span>
-                  )}
-                  {countdownOf('meta')}
-                  <span style={{ marginLeft: 'auto' }}>
-                    {group.gap ? (
-                      <>
-                        当班 <b style={{ color: 'var(--muted)' }}>空档中</b>
-                      </>
-                    ) : (
-                      <>
-                        当班 <b style={{ color: 'var(--green)' }}>{duty?.server?.label ?? '—'}</b>
-                      </>
+                    {gapUnits > 0 && (
+                      <span title="排班表没安排当班的时段，全组按实例停机模式停机">空档 {gapText}</span>
                     )}
-                  </span>
+                    <span>
+                      共 {group.members.filter((member) => member.enabled).length} 台参与
+                    </span>
+                    {group.ddns_record && (
+                      <span className="ddns-item" title="DDNS 记录始终指向当班实例">
+                        DDNS
+                        <span className="dns-chip">
+                          <Globe2 size={10} />
+                          <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
+                        </span>
+                      </span>
+                    )}
+                    {countdownOf('meta')}
+                  </div>
+
+                  {/* 时间轴：一天一轮按 0–24 点真实时钟铺开，一月一轮按当月日历铺开；
+                      没排到的时段 / 日子画成斜纹空档 */}
+                  <div className="timeline" style={{ marginTop: 12 }}>
+                    {monthCycle ? (
+                      monthTimeline(group.members, monthDays).map((segment, index) => (
+                        <div
+                          key={`${segment.from}-${index}`}
+                          className={`timeline-seg${segment.member ? (segment.member.is_duty ? ' duty' : '') : ' is-gap'}`}
+                          style={{ flexGrow: segment.to - segment.from + 1 }}
+                          title={
+                            segment.member
+                              ? `${segment.member.server?.label ?? '?'} · ${segment.from}–${segment.to} 日`
+                              : `空档 ${segment.from}–${segment.to} 日，全组停机`
+                          }
+                        />
+                      ))
+                    ) : (
+                      dayTimeline(group.members).map((segment, index) => (
+                        <div
+                          key={`${segment.from}-${index}`}
+                          className={`timeline-seg${segment.member ? (segment.member.is_duty ? ' duty' : '') : ' is-gap'}`}
+                          style={{ flexGrow: segment.to - segment.from }}
+                          title={
+                            segment.member
+                              ? `${segment.member.server?.label ?? '?'} · ${timelineClock(segment.from)}–${timelineClock(segment.to)}`
+                              : `空档 ${timelineClock(segment.from)}–${timelineClock(segment.to)}，全组停机`
+                          }
+                        />
+                      ))
+                    )}
+                  </div>
+
+                  {group.note && <div className="group-deck-note">{group.note}</div>}
                 </div>
 
-                {group.note && (
-                  <div style={{ marginTop: 8, fontSize: 12, color: 'var(--amber)' }}>
-                    {group.note}
-                  </div>
-                )}
-
-                {/* 成员列表：两两并排（窄屏回落一列） */}
-                <div className="slot-grid">
+                {/* 嵌入式成员列表：去套框、去中段灰横幅，整张卡浑然一体，任意成员数都不拉伸变形 */}
+                <div className="group-member-list">
                   {group.members.map((member) => {
                     const server = member.server
+                    const periodText = monthCycle
+                      ? member.span_label || '本月未排班'
+                      : slotPeriod(member.slot_name, member.start_time, member.end_time) ||
+                        hoursText(member.hours)
                     if (!server) {
                       return (
-                        <div key={member.id} className="slot" style={{ opacity: 0.6 }}>
-                          <div className="slot-name">实例已被删除</div>
+                        <div key={member.id} className="group-member-row is-off">
+                          <div className="gm-slot">
+                            <div className="gm-slot-top">
+                              <span className="gm-slot-rank">第 {member.position + 1} 位</span>
+                            </div>
+                            <span className="gm-slot-sub mono">{periodText}</span>
+                          </div>
+                          <div className="gm-inst">
+                            <div className="gm-inst-name">
+                              <strong>实例已被删除</strong>
+                            </div>
+                          </div>
                         </div>
                       )
                     }
                     return (
                       <div
                         key={member.id}
-                        className={`slot slot-body${member.is_duty ? ' is-duty' : ''}`}
+                        className={`group-member-row${member.is_duty ? ' is-duty' : ''}${
+                          member.enabled ? '' : ' is-off'
+                        }`}
                       >
-                        <div className="slot-main">
-                          <div className="slot-top">
-                            <span>
-                              第 {member.position + 1} 位
-                              {monthCycle
-                                ? ` · ${member.span_label || '本月未排班'}`
-                                : slotPeriod(member.slot_name, member.start_time, member.end_time)
-                                  ? ` · ${slotPeriod(member.slot_name, member.start_time, member.end_time)}`
-                                  : ` · ${hoursText(member.hours)}`}
-                            </span>
+                        <div className="gm-slot">
+                          <div className="gm-slot-top">
+                            <span className="gm-slot-rank">第 {member.position + 1} 位</span>
                             {!member.enabled && <Badge tone="gray">已禁用</Badge>}
                           </div>
-                          <div className="slot-name">{server.label}</div>
-                          <div className="slot-line">
-                            <Badge tone={statusTone(server.instance_status)} pulse={server.instance_status === 'Running'}>
-                              {statusLabel(server.instance_status, server.stopped_mode)}
-                            </Badge>
-                            <code>{server.instance_id ? mask.id(server.instance_id) : '未填实例'}</code>
-                          </div>
+                          <span className="gm-slot-sub mono">{periodText}</span>
                         </div>
-                        <div className="slot-side">
-                          {member.is_duty && <span className="duty-tag">当班</span>}
-                          <div className="slot-ip">
-                            <span className="addr-chip" title="公网 IP">
-                              {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
-                            </span>
+
+                        <div className="gm-inst">
+                          <div className="gm-inst-name">
+                            <strong title={server.label}>{server.label}</strong>
+                            {member.is_duty && <span className="duty-tag">当班</span>}
                           </div>
+                          <code className="gm-inst-id" title={server.instance_id ? mask.id(server.instance_id) : undefined}>
+                            {server.instance_id ? mask.id(server.instance_id) : '未填实例'}
+                          </code>
+                        </div>
+
+                        <div className="gm-status">
+                          <Badge
+                            tone={statusTone(server.instance_status)}
+                            pulse={server.instance_status === 'Running'}
+                          >
+                            {statusLabel(server.instance_status, server.stopped_mode)}
+                          </Badge>
+                        </div>
+
+                        <div className="gm-ip">
+                          <span className="addr-chip" title="公网 IP">
+                            {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
+                          </span>
+                        </div>
+
+                        <div className="gm-meter">
                           <Meter
                             used={server.traffic_used}
                             quota={server.quota_gb}
@@ -371,35 +365,27 @@ export default function ShiftView({
                 </div>
 
                 {group.members.filter((member) => member.enabled).length > 1 && (
-                  <div
-                    className="rotate-order"
-                    style={{
-                      marginTop: 10,
-                      fontSize: 12,
-                      color: 'var(--muted-soft)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 5,
-                    }}
-                  >
-                    <ArrowRight size={11} />
-                    轮换顺序：{' '}
-                    {group.members
-                      .filter((member) => member.enabled)
-                      .map(
-                        (member) =>
-                          `${member.server?.label ?? '?'}(${
-                            monthCycle
-                              ? // 本月没排到日子（段整段落在月末之外，如 2 月填 29–31）时
-                                // 不能退回「N 天」：天数还在，这个月却一天都不当班，
-                                // 成员行写着「本月未排班」、这里写「2 天」会自相矛盾
-                                member.span_label || '本月未排班'
-                              : hoursText(member.hours)
-                          })`,
-                      )
-                      .join(' → ')}
-                    {/* 一月一轮的每天几点开机由组级运行窗口决定，日期段本身看不出 */}
-                    {monthCycle && `，${windowLabel(group)}`}
+                  <div className="group-deck-foot rotate-order">
+                    <ArrowRight size={11} style={{ flexShrink: 0 }} />
+                    <span>
+                      轮换顺序：{' '}
+                      {group.members
+                        .filter((member) => member.enabled)
+                        .map(
+                          (member) =>
+                            `${member.server?.label ?? '?'}(${
+                              monthCycle
+                                ? // 本月没排到日子（段整段落在月末之外，如 2 月填 29–31）时
+                                  // 不能退回「N 天」：天数还在，这个月却一天都不当班，
+                                  // 成员行写着「本月未排班」、这里写「2 天」会自相矛盾
+                                  member.span_label || '本月未排班'
+                                : hoursText(member.hours)
+                            })`,
+                        )
+                        .join(' → ')}
+                      {/* 一月一轮的每天几点开机由组级运行窗口决定，日期段本身看不出 */}
+                      {monthCycle && `，${windowLabel(group)}`}
+                    </span>
                   </div>
                 )}
               </div>

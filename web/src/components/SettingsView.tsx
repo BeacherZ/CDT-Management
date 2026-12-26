@@ -487,7 +487,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
           <div>
             <h1>事件报告</h1>
             <p>
-              管理通知渠道与推送事件规则，按类型查看近期全部系统与自动化事件记录（默认保留最新 {REPORT_EVENT_LIMIT} 条）。
+              支持 Telegram、邮件、Webhook、Bark 多渠道同时开启，自动推送换班、均衡、超限、阻断、余额预警与每日汇总，并按类型检索近期全部系统事件（保留最新 {REPORT_EVENT_LIMIT} 条）。
             </p>
           </div>
         </div>

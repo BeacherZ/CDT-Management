@@ -11,11 +11,12 @@
 浅色 / 深色自适应主题（右上角一键切换，点击查看大图）
 
 <p align="center">
-  <a href="docs/screenshots/02-dashboard.png"><img src="docs/screenshots/02-dashboard.png" width="48.2%" alt="总览（浅色）"></a>
+  <a href="docs/screenshots/02-dashboard.png"><img src="docs/screenshots/02-dashboard.png" width="48.2%" align="top" alt="总览（浅色）"></a>
   <a href="docs/screenshots/03-dashboard-dark.png"><img src="docs/screenshots/03-dashboard-dark.png" width="48.2%" align="top" alt="总览（深色）"></a>
 </p>
 
-手机端（自适应布局，点击查看大图）
+<details>
+<summary>手机端预览（自适应布局，点击展开）</summary>
 
 <p align="center">
   <a href="docs/screenshots/04-mobile-dashboard.png"><img src="docs/screenshots/04-mobile-dashboard.png" width="23.84%" align="top" alt="手机端总览（浅色）"></a>
@@ -23,6 +24,8 @@
   <a href="docs/screenshots/06-mobile-instances.png"><img src="docs/screenshots/06-mobile-instances.png" width="23.84%" align="top" alt="手机端实例管理（浅色）"></a>
   <a href="docs/screenshots/07-mobile-instances-dark.png"><img src="docs/screenshots/07-mobile-instances-dark.png" width="23.84%" align="top" alt="手机端实例管理（深色）"></a>
 </p>
+
+</details>
 
 ## ✨ 主要功能
 

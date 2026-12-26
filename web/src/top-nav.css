@@ -419,10 +419,15 @@ body {
 
 @media (max-width: 768px) {
   .ab-foot {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
     padding: 8px 14px 86px;
+    font-size: 11.5px;
+  }
+  .ab-foot-meta {
+    gap: 6px 8px;
   }
 }
 

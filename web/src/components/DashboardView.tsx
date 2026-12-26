@@ -853,6 +853,80 @@ export default function DashboardView({
         </div>
       </div>
 
+      {/* 手机端（≤768px）精简 A1 双列对称卡片：点击流量跳实例管理，点击费用跳费用分析 */}
+      {(() => {
+        const mobileCostText =
+          costData.hasCNY && costData.usdPayable > 0
+            ? `¥${costData.cnyPred.toFixed(2)}+$${costData.usdPayable.toFixed(2)}`
+            : costData.hasCNY
+              ? `¥${costData.cnyPred.toFixed(2)}`
+              : costData.hasUSD
+                ? `$${costData.usdPayable.toFixed(2)}`
+                : '¥0.00'
+        const mobileCostCompact = mobileCostText.length > 9
+        const costBadge =
+          costSnap?.billing_enabled === false
+            ? { cls: 'is-gray', text: '已关闭' }
+            : costData.hasUSD && costData.waivedAccounts > 0 && costData.usdPayable === 0
+              ? { cls: 'is-green', text: '$ 全免' }
+              : costData.hasUSD && costData.waivedAccounts > 0 && costData.usdPayable > 0
+                ? { cls: 'is-amber', text: '$ 减免' }
+                : costData.hasUSD && costData.usdPayable > 0
+                  ? { cls: 'is-red', text: '$ 实付' }
+                  : { cls: 'is-gray', text: `余 ${costData.remainDays} 天` }
+        const mobileActualMix =
+          costData.hasCNY && costData.hasUSD
+            ? `¥${costData.cnyActual.toFixed(2)}+$${costData.usdActual.toFixed(2)}`
+            : costData.hasUSD
+              ? `$${costData.usdActual.toFixed(2)}`
+              : `¥${costData.cnyActual.toFixed(2)}`
+        return (
+          <section className="mobile-kpi-grid" aria-label="移动端总览摘要">
+            <button
+              type="button"
+              className="card mobile-kpi-card"
+              onClick={() => onNavigate('servers')}
+              title="前往实例管理"
+            >
+              <div className="mobile-kpi-head">
+                <span className="mobile-kpi-title">本月流量</span>
+                <span className="mobile-kpi-badge is-blue mono">{totalPct}%</span>
+              </div>
+              <div className="mobile-kpi-val mono" style={{ color: trafficNumColor }}>
+                {totalTraffic.toFixed(2)}
+                <span className="mobile-kpi-unit">GB</span>
+              </div>
+              <div className="mobile-kpi-foot mono">
+                <span>/ {totalQuota} GB</span>
+                <span>
+                  {running}/{servers.length} 运行
+                </span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              className="card mobile-kpi-card"
+              onClick={() => onNavigate('cost')}
+              title="前往费用分析"
+            >
+              <div className="mobile-kpi-head">
+                <span className="mobile-kpi-title">费用预测</span>
+                <span className={`mobile-kpi-badge ${costBadge.cls}`}>{costBadge.text}</span>
+              </div>
+              <div
+                className={`mobile-kpi-val is-rose mono${mobileCostCompact ? ' is-compact' : ''}`}
+              >
+                {mobileCostText}
+              </div>
+              <div className="mobile-kpi-foot mono">
+                <span className="mobile-kpi-ellipsis">已出 {mobileActualMix}</span>
+              </div>
+            </button>
+          </section>
+        )
+      })()}
+
       {/* 7:5 流量全景 & 费用分析（含免单说明）大卡片 */}
       <section className="telemetry-grid">
         <div className="card deck-card">

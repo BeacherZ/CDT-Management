@@ -1354,8 +1354,7 @@ export default function App() {
         <div className="ab-foot-meta">
           <span className="tabular">
             同步间隔 {settings.reconcile_interval}s
-            {Number(settings.reconcile_offset) > 0 ? `（第 ${settings.reconcile_offset}s）` : ''} ·{' '}
-            {overview.timezone}
+            {Number(settings.reconcile_offset) > 0 ? `（第 ${settings.reconcile_offset}s）` : ''}
           </span>
           <span className="mono ab-foot-ver">
             <Zap size={11} />
