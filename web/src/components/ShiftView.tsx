@@ -199,7 +199,7 @@ export default function ShiftView({
                     {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
                     <div className="group-actions">
                       <button
-                        className="btn sm switch-btn"
+                        className="btn sm switch-btn is-shift"
                         title={
                           group.gap
                             ? '空档期全组停机，没有可换的当班'

@@ -157,7 +157,7 @@ export default function NodeDetailModal({
                   : np.state === 'stale'
                     ? { text: '上报超时', color: 'var(--amber)', title: '超过 5 分钟未收到反向探针心跳' }
                     : np.state === 'idle'
-                      ? { text: '未运行', color: 'var(--text-muted)', title: '实例未运行，暂停反向探测' }
+                      ? { text: '已停机', color: 'var(--text-muted)', title: '实例已停机，暂停反向探测' }
                       : np.state === 'upgrade_needed' || np.upgrade_needed
                         ? { text: '待重装探针', color: 'var(--amber)', title: '当前为旧版 vnstat 探针，请在「编辑配置 → 流量探针」重跑安装命令即可无损升级' }
                         : { text: '等待上报', color: 'var(--accent)', title: '已开启反向探针，等待下一次心跳上报' }

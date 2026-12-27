@@ -874,12 +874,16 @@ def describe_server(
             )
         )
     )
+    inst_status = str(server.get("instance_status") or "")
+    is_stopped = inst_status in ("Stopped", "Stopping")
     if not cfg["enabled"] or not server_enabled:
         effective_state = "disabled"
     elif not probe_info["enabled"]:
         effective_state = "no_probe"
     elif upgrade_needed:
         effective_state = "upgrade_needed"
+    elif is_stopped:
+        effective_state = "idle"
     elif checked_at == 0:
         effective_state = "pending"
     elif stale:

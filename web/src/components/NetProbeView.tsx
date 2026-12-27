@@ -44,7 +44,7 @@ function stateBadge(item: NetProbeItem): { tone: Tone; text: string; pulse?: boo
     upgrade_needed: { tone: 'amber', text: '待重装探针' },
     pending: { tone: 'blue', text: '等待上报' },
     stale: { tone: 'amber', text: '上报超时' },
-    idle: { tone: 'gray', text: '未运行' },
+    idle: { tone: 'gray', text: '已停机' },
     ok: { tone: 'green', text: '连通正常', pulse: true },
     degraded: { tone: 'amber', text: '部分异常' },
     suspected: {
@@ -362,7 +362,7 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
 
                       <div className="np-cell-targets" data-label="探活节点延迟">
                         <div className="np-pills">
-                          {active && item.targets.length > 0 ? (
+                          {active && item.state !== 'idle' && item.targets.length > 0 ? (
                             item.targets.map((t) => (
                               <span
                                 className={`np-pill ${rttClass(t.rtt_ms, t.ok)} tabular`}
@@ -384,7 +384,9 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
                                     ? '打开右侧开关后将在下次心跳开始探测'
                                     : item.upgrade_needed
                                       ? '旧版探针运行中，重跑安装命令即可上报'
-                                      : '等待下一次 60 秒心跳上报延迟…'}
+                                      : item.state === 'idle'
+                                        ? '实例已停机，暂停反向探测'
+                                        : '等待下一次 60 秒心跳上报延迟…'}
                             </span>
                           )}
                         </div>
