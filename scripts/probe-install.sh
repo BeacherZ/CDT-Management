@@ -1117,7 +1117,7 @@ ask_offset() {
   fi
   if [ -n "$API_GB" ]; then
     say "  接口读数 ${API_GB} GB（本池合计 · ${USE_NOTE} · $(api_age "$API_AT")）"
-    say "  本月计费流量（GB），回车 = ${API_DEFAULT_GB}（实例静置几小时后更准）"
+    say "  本月计费流量（GB），回车 = ${API_DEFAULT_GB}（后续接口值高于探针值，心跳会自动向上补差）"
   elif [ -n "$cur" ]; then
     say "  本月计费流量（GB，${USE_NOTE}），回车 = 保留当前 ${cur_total:-$cur}"
   else

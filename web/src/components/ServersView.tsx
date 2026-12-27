@@ -283,8 +283,8 @@ export default function ServersView({
       {servers.length === 0 ? (
         <div className="card">
           <Empty icon={<ServerIcon size={20} />} title="还没有实例">
-            添加后可以把它放进「单机保活」或「联合换班」。建议使用只授予 ECS 启停/查询与 CDT
-            只读权限的 RAM 子账号。
+            添加后可以把它放进「单机保活」、「联合换班」或「流量均衡」。建议使用只授予 ECS
+            启停/查询与 CDT 只读权限的 RAM 子账号。
           </Empty>
         </div>
       ) : viewMode === 'list' ? (

@@ -55,19 +55,15 @@ container_image_id() {
     docker inspect -f '{{.Image}}' "$NAME" 2>/dev/null || true
 }
 
-format_build() {
-    local ver="${1:-}" rev="${2:-}"
+format_ver() {
+    local ver="${1:-}"
     [ "$ver" = "<no value>" ] && ver=""
-    [ "$rev" = "<no value>" ] && rev=""
-    if [ -n "$ver" ] && [ -n "$rev" ] && [ "$rev" != "unknown" ]; then
-        printf '%s (%s)' "$ver" "$(short "$rev")"
-    elif [ -n "$ver" ]; then
-        printf '%s' "$ver"
-    elif [ -n "$rev" ] && [ "$rev" != "unknown" ]; then
-        printf '%s' "$(short "$rev")"
-    else
-        printf '未知'
-    fi
+    case "$ver" in
+        '') printf '未知' ;;
+        v*|V*) printf '%s' "$ver" ;;
+        [0-9]*) printf 'v%s' "$ver" ;;
+        *) printf '%s' "$ver" ;;
+    esac
 }
 
 inherit_container_config() {
@@ -298,8 +294,8 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
     CUR_REV="$(container_revision)"
     CUR_ID="$(container_image_id)"
     RUNNING="$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)"
-    CUR_TEXT="$(format_build "$CUR" "$CUR_REV")"
-    LATEST_TEXT="$(format_build "$LATEST" "$LATEST_REV")"
+    CUR_TEXT="$(format_ver "$CUR")"
+    LATEST_TEXT="$(format_ver "$LATEST")"
     if [ -n "$CUR_ID" ] && [ "$CUR_ID" = "$LATEST_ID" ] && [ "$RUNNING" = "true" ]; then
         say "已安装，当前版本 ${CUR_TEXT}，已是最新，容器不动"
         [ -n "${URL_SHOWN:-}" ] || show_url
@@ -307,7 +303,15 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
     elif [ -n "$CUR_ID" ] && [ "$CUR_ID" = "$LATEST_ID" ]; then
         say "已安装，当前版本 ${CUR_TEXT} 未运行，重新启动"
     elif [ -n "$CUR" ] && [ "$CUR" = "$LATEST" ]; then
-        say "检测到同版本镜像有变动（${CUR_TEXT} → ${LATEST_TEXT}）"
+        CUR_REV_S="$(short "$CUR_REV")"
+        LATEST_REV_S="$(short "$LATEST_REV")"
+        if [ -n "$CUR_REV" ] && [ "$CUR_REV" != "unknown" ] && [ "$CUR_REV" != "<no value>" ] \
+            && [ -n "$LATEST_REV" ] && [ "$LATEST_REV" != "unknown" ] && [ "$LATEST_REV" != "<no value>" ] \
+            && [ "$CUR_REV_S" != "$LATEST_REV_S" ]; then
+            say "检测到同版本镜像有变动（${LATEST_TEXT} · 构建 ${CUR_REV_S} → ${LATEST_REV_S}）"
+        else
+            say "检测到同版本镜像有变动（${LATEST_TEXT}）"
+        fi
         if tty_ok; then
             confirm_same=""
             printf '是否更新到最新镜像？[Y/n]（10 秒不选默认更新）：'
@@ -366,7 +370,7 @@ if [ "$ready" = 1 ]; then
     if [ -n "$OLD_IMG_ID" ] && [ "$OLD_IMG_ID" != "$LATEST_ID" ]; then
         docker rmi "$OLD_IMG_ID" >/dev/null 2>&1 || true
     fi
-    say "装好了，版本 $(format_build "$LATEST" "$LATEST_REV")"
+    say "装好了，版本 $(format_ver "$LATEST")"
     show_url
     say "首次打开会引导设置管理员账号"
     say "重跑这条命令可以升级或卸载"
