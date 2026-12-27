@@ -4,30 +4,32 @@
 #   curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | bash
 #
 # 可覆盖的变量：
-#   PORT=18282            宿主机端口，默认 8282
-#   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-management
+#   PORT=18282            宿主机端口，默认 8282（升级时未传则自动继承原容器端口）
+#   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-management（升级时未传则自动继承原目录）
 #   NO_DOCKER_INSTALL=1   没装 Docker 时不要自动装，直接报错退出
-#   FORCE=1               已是最新版本也强制重建容器
 #   IMAGE=...             自备镜像地址（默认 ghcr.io/beacherz/cdt-management:latest）
 #   UNINSTALL=1           卸载本项目（容器、镜像、数据目录一起删，要确认）
 #   UNINSTALL=docker      连 Docker 一起卸
 #
 # 已装过时重跑同一条命令，会先在终端里选：1 检查更新 / 2 卸载 / 3 卸载并卸 Docker。
-# 非交互环境（没有终端）不询问，直接比对版本升级。
+# 非交互环境（没有终端）不询问，直接比对镜像升级。
 set -euo pipefail
 
 IMAGE="${IMAGE:-ghcr.io/beacherz/cdt-management:latest}"
 NAME="cdt-management"
+PORT_EXPLICIT="${PORT:+1}"
+DIR_EXPLICIT="${DIR:+1}"
 PORT="${PORT:-8282}"
 DIR="${DIR:-/opt/docker/cdt-management}"
 VER_LABEL="cn.cdt-management.version"
+REV_LABEL="org.opencontainers.image.revision"
 
 say() { printf '\033[32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die() { printf '\033[31m错误:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# label 里是构建号（可能是 40 位 sha），终端里只显示前 8 位
-short() { printf '%s' "${1:-未知}" | cut -c1-8; }
+# commit / 构建号只显示前 7 位，与 sha-xxxxxxx 保持一致
+short() { printf '%s' "${1:-未知}" | cut -c1-7; }
 
 image_version() {
     docker image inspect -f "{{index .Config.Labels \"$VER_LABEL\"}}" "$IMAGE" 2>/dev/null || true
@@ -35,6 +37,53 @@ image_version() {
 
 container_version() {
     docker inspect -f "{{index .Config.Labels \"$VER_LABEL\"}}" "$NAME" 2>/dev/null || true
+}
+
+image_revision() {
+    docker image inspect -f "{{index .Config.Labels \"$REV_LABEL\"}}" "$IMAGE" 2>/dev/null || true
+}
+
+container_revision() {
+    docker inspect -f "{{index .Config.Labels \"$REV_LABEL\"}}" "$NAME" 2>/dev/null || true
+}
+
+image_id() {
+    docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true
+}
+
+container_image_id() {
+    docker inspect -f '{{.Image}}' "$NAME" 2>/dev/null || true
+}
+
+format_build() {
+    local ver="${1:-}" rev="${2:-}"
+    [ "$ver" = "<no value>" ] && ver=""
+    [ "$rev" = "<no value>" ] && rev=""
+    if [ -n "$ver" ] && [ -n "$rev" ] && [ "$rev" != "unknown" ]; then
+        printf '%s (%s)' "$ver" "$(short "$rev")"
+    elif [ -n "$ver" ]; then
+        printf '%s' "$ver"
+    elif [ -n "$rev" ] && [ "$rev" != "unknown" ]; then
+        printf '%s' "$(short "$rev")"
+    else
+        printf '未知'
+    fi
+}
+
+inherit_container_config() {
+    if [ -z "$PORT_EXPLICIT" ]; then
+        local old_port
+        old_port="$(docker inspect -f '{{range $p, $conf := .HostConfig.PortBindings}}{{if eq $p "8080/tcp"}}{{(index $conf 0).HostPort}}{{end}}{{end}}' "$NAME" 2>/dev/null || true)"
+        case "$old_port" in
+            ''|*[!0-9]*) ;;
+            *) PORT="$old_port" ;;
+        esac
+    fi
+    if [ -z "$DIR_EXPLICIT" ]; then
+        local old_dir
+        old_dir="$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' "$NAME" 2>/dev/null || true)"
+        [ -n "$old_dir" ] && DIR="$old_dir"
+    fi
 }
 
 public_ip() {
@@ -140,7 +189,10 @@ ask_action() {
     printf '\n'
     printf '  1) 检查更新（默认）\n  2) 卸载本项目：容器、镜像和数据一起删\n  3) 全部卸载：连 Docker 也一起卸\n'
     printf '请选择 [1-3]，10 秒不选默认 1：'
-    read -r -t 10 choice 2>/dev/null < /dev/tty || choice=""
+    if ! read -r -t 10 choice 2>/dev/null < /dev/tty; then
+        choice=""
+        printf '\n'
+    fi
     case "$choice" in
         2)
             printf '\n'
@@ -186,6 +238,10 @@ uninstall_docker() {
 [ "$(id -u)" -eq 0 ] ||
     die "请用 root 运行：curl -fsSL <本脚本地址> | sudo bash"
 
+if have_project; then
+    inherit_container_config
+fi
+
 case "${UNINSTALL:-0}" in
     0) ;;
     1 | project | yes)
@@ -205,7 +261,7 @@ case "${UNINSTALL:-0}" in
         ;;
 esac
 
-if [ "${FORCE:-0}" != "1" ] && have_project && tty_ok; then
+if have_project && tty_ok; then
     ask_action
 fi
 
@@ -233,16 +289,46 @@ if ! docker pull "$IMAGE"; then
     docker pull "$IMAGE" || die "镜像拉取失败。可以自己 build（见 README），或用 IMAGE=你的镜像地址 重跑。"
 fi
 LATEST="$(image_version)"
+LATEST_REV="$(image_revision)"
+LATEST_ID="$(image_id)"
+OLD_IMG_ID=""
 
 if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
     CUR="$(container_version)"
+    CUR_REV="$(container_revision)"
+    CUR_ID="$(container_image_id)"
     RUNNING="$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)"
-    if [ "${FORCE:-0}" != "1" ] && [ -n "$CUR" ] && [ "$CUR" = "$LATEST" ] && [ "$RUNNING" = "true" ]; then
-        say "已安装，当前构建 $(short "$CUR")，已是最新，容器不动（要强制重建加 FORCE=1）"
+    CUR_TEXT="$(format_build "$CUR" "$CUR_REV")"
+    LATEST_TEXT="$(format_build "$LATEST" "$LATEST_REV")"
+    if [ -n "$CUR_ID" ] && [ "$CUR_ID" = "$LATEST_ID" ] && [ "$RUNNING" = "true" ]; then
+        say "已安装，当前版本 ${CUR_TEXT}，已是最新，容器不动"
         [ -n "${URL_SHOWN:-}" ] || show_url
         exit 0
+    elif [ -n "$CUR_ID" ] && [ "$CUR_ID" = "$LATEST_ID" ]; then
+        say "已安装，当前版本 ${CUR_TEXT} 未运行，重新启动"
+    elif [ -n "$CUR" ] && [ "$CUR" = "$LATEST" ]; then
+        say "检测到同版本镜像有变动（${CUR_TEXT} → ${LATEST_TEXT}）"
+        if tty_ok; then
+            confirm_same=""
+            printf '是否更新到最新镜像？[Y/n]（10 秒不选默认更新）：'
+            if ! read -r -t 10 confirm_same 2>/dev/null < /dev/tty; then
+                confirm_same=""
+                printf '\n'
+            fi
+            case "$confirm_same" in
+                n|N|no|NO|No|否)
+                    say "已取消，容器不动"
+                    [ -n "${URL_SHOWN:-}" ] || show_url
+                    exit 0
+                    ;;
+            esac
+        fi
+        say "开始更新"
+        OLD_IMG_ID="$CUR_ID"
+    else
+        say "已安装：当前 ${CUR_TEXT} → 最新 ${LATEST_TEXT}，开始升级"
+        OLD_IMG_ID="$CUR_ID"
     fi
-    say "已安装：当前 $(short "$CUR") → 最新 $(short "$LATEST")，开始升级"
     docker rm -f "$NAME" >/dev/null
 fi
 
@@ -277,7 +363,10 @@ for _ in $(seq 1 40); do
 done
 
 if [ "$ready" = 1 ]; then
-    say "装好了，构建 $(short "$LATEST")"
+    if [ -n "$OLD_IMG_ID" ] && [ "$OLD_IMG_ID" != "$LATEST_ID" ]; then
+        docker rmi "$OLD_IMG_ID" >/dev/null 2>&1 || true
+    fi
+    say "装好了，版本 $(format_build "$LATEST" "$LATEST_REV")"
     show_url
     say "首次打开会引导设置管理员账号"
     say "重跑这条命令可以升级或卸载"

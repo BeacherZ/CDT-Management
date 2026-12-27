@@ -1739,13 +1739,23 @@ def register(app: FastAPI) -> None:
         # 相加），单机单地域时才等于本机用量，脚本里要写清楚口径。
         api_gb = server.get("traffic_api_gb")
         api_gb = None if api_gb is None else float(api_gb)
+        quota_gb = float(server.get("quota_gb") or 0)
+        default_offset_gb = ""
+        if api_gb is not None:
+            if api_gb <= 0:
+                default_offset_gb = "0"
+            else:
+                bumped = probe.bump_fourth_decimal(api_gb)
+                if quota_gb > 0 and api_gb <= quota_gb and bumped > quota_gb:
+                    bumped = quota_gb
+                default_offset_gb = f"{bumped:.4f}"
         return {
             "ok": True,
             "server_id": int(server["id"]),
             "label": str(server.get("label") or ""),
             "region_id": region,
             "pool": aliyun.pool_of(region),
-            "quota_gb": float(server.get("quota_gb") or 0),
+            "quota_gb": quota_gb,
             "threshold_gb": float(server.get("threshold_gb") or 0),
             "net_mode": effective_mode,
             "net_mode_label": probe.MODE_LABELS[effective_mode],
@@ -1753,6 +1763,7 @@ def register(app: FastAPI) -> None:
             "interval": PROBE_REPORT_INTERVAL,
             "api_gb": api_gb,
             "api_gb_text": "" if api_gb is None else repr(api_gb),
+            "default_offset_gb": default_offset_gb,
             "api_at": int(server.get("traffic_checked_at") or 0),
             "net_probe": netprobe.agent_payload(server_id=int(server["id"])),
         }
@@ -1771,7 +1782,10 @@ def register(app: FastAPI) -> None:
         signature = (
             int(report["rx"]),
             int(report["tx"]),
-            round(float(report.get("offset_gb") or 0), 3),
+            round(float(report.get("offset_gb") or 0), 4),
+            None
+            if server.get("traffic_api_gb") is None
+            else round(float(server.get("traffic_api_gb") or 0), 4),
         )
         with _probe_lock:
             last = _probe_last_report.get(server_id)

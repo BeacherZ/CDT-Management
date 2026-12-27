@@ -835,6 +835,30 @@ API_GB="$(printf '%s' "$API_GB" | tr -d ' \t\r\n')"
 API_AT="$(cfg_get api_at)"
 case "$API_AT" in ''|*[!0-9]*) API_AT=0 ;; esac
 
+# 默认校准值：截断到小数点后四位再给第四位直接 +1（如 3.710746... -> 3.7108），
+# 保证不因截断或浮点误差刚校完就低于接口值。优先用面板下发的 default_offset_gb，
+# 老版本面板没下发时本地用纯字符串十进制算法兜底（零浮点误差）。
+bump_fourth_gb() {
+  awk -v s="${1:-}" 'BEGIN{
+    if (s == "" || s + 0 <= 0) { print "0"; exit }
+    if (index(s, "e") || index(s, "E")) s = sprintf("%.9f", s + 0)
+    n = split(s, p, ".")
+    ip = (p[1] == "" ? 0 : p[1] + 0)
+    fp = (n >= 2 ? p[2] : "") "0000"
+    fp = substr(fp, 1, 4)
+    val = ip * 10000 + (fp + 0) + 1
+    printf "%.4f", val / 10000
+  }'
+}
+
+API_DEFAULT_GB="$(cfg_get default_offset_gb | tr -d ' \t\r\n')"
+if [ -z "$API_DEFAULT_GB" ] && [ -n "$API_GB" ]; then
+  API_DEFAULT_GB="$(bump_fourth_gb "$API_GB")"
+  if awk -v a="$API_GB" -v d="$API_DEFAULT_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && a<=q && d>q)}'; then
+    API_DEFAULT_GB="$QUOTA"
+  fi
+fi
+
 # 读数有多旧：接口是慢数据，几小时前的值拿来当参考要让人知道
 api_age() {
   [ "${1:-0}" -gt 0 ] || { printf '查询时间未知'; return 0; }
@@ -902,7 +926,7 @@ NET_MODE="$(cfg_get net_mode)"
 [ -n "$NET_MODE" ] || NET_MODE=eip
 BASE_GB="$(awk -v m="$NET_MODE" -v rx="$V_RX" -v tx="$V_TX" 'BEGIN{
   v = (m == "shared_bw") ? (rx > tx ? rx : tx) : tx
-  printf "%.2f", v / 1073741824
+  printf "%.6f", v / 1073741824
 }')"
 
 # 口径文案。两套口径说的是同一个数：面板 fold() 之后计入配额的那个量。
@@ -1069,9 +1093,9 @@ ask_offset() {
     # sudo 换了输入通道、又反查不到原终端：键位到不了这里，摆提示符只是让人
     # 白等，直接按「回车」处理，并把取值说清楚。
     if sudo_pty_split; then
-      if [ -n "$API_GB" ] && ! awk -v o="$API_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
-        OFFSET="$API_GB"; OFFSET_IS_TOTAL=1
-        warn "sudo 隔开了输入通道（use_pty），直接用接口读数：本月计费 ${API_GB} GB"
+      if [ -n "$API_DEFAULT_GB" ] && ! awk -v o="$API_DEFAULT_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
+        OFFSET="$API_DEFAULT_GB"; OFFSET_IS_TOTAL=1
+        warn "sudo 隔开了输入通道（use_pty），直接用接口读数：本月计费 ${API_DEFAULT_GB} GB"
       elif [ -n "$cur" ]; then
         OFFSET="$cur"
         warn "sudo 隔开了输入通道（use_pty），沿用当前：本月计费 ${cur_total:-$cur} GB"
@@ -1093,7 +1117,7 @@ ask_offset() {
   fi
   if [ -n "$API_GB" ]; then
     say "  接口读数 ${API_GB} GB（本池合计 · ${USE_NOTE} · $(api_age "$API_AT")）"
-    say "  本月计费流量（GB），回车 = ${API_GB}（实例静置几小时后更准）"
+    say "  本月计费流量（GB），回车 = ${API_DEFAULT_GB}（实例静置几小时后更准）"
   elif [ -n "$cur" ]; then
     say "  本月计费流量（GB，${USE_NOTE}），回车 = 保留当前 ${cur_total:-$cur}"
   else
@@ -1109,10 +1133,10 @@ ask_offset() {
     fi
     ans="$(printf '%s' "$ans" | tr -d ' \t\r')"
     if [ -z "$ans" ]; then
-      # 回车直接用接口读数：它是最省事的起点，比让人自己去看面板准得多。
+      # 回车直接用「接口值第四位 +1」：比原值略高 0~0.0001 GB，避免刚校完就低于接口值。
       # 同池多机时接口是合计值，可能超过本机配额 —— 那就退回保留原值。
-      if [ -n "$API_GB" ] && ! awk -v o="$API_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
-        OFFSET="$API_GB"
+      if [ -n "$API_DEFAULT_GB" ] && ! awk -v o="$API_DEFAULT_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
+        OFFSET="$API_DEFAULT_GB"
         OFFSET_IS_TOTAL=1
       else
         if [ -n "$API_GB" ]; then
@@ -1175,7 +1199,13 @@ if [ "$OFFSET_SET" -eq 0 ]; then
       'if .offset_month==$m then (.offset_kind // "total") else "" end' \
       "$STATE_FILE" 2>/dev/null || true)"
     if [ -n "$KEPT" ] && [ "$KEPT_KIND" != "diff" ]; then
-      KEPT="$(awk -v t="$KEPT" -v b="$BASE_GB" 'BEGIN{v=t-b; if(v<0)v=0; printf "%.2f", v}')"
+      KEPT="$(awk -v t="$KEPT" -v b="$BASE_GB" 'BEGIN{
+        v = t - b
+        if (v <= 0) { printf "0.0000"; exit }
+        u = int(v * 10000 - 1e-9)
+        if (u < v * 10000 - 1e-9) u++
+        printf "%.4f", u / 10000
+      }')"
     fi
   fi
   if [ "$INSTALLED" -eq 1 ]; then
@@ -1213,14 +1243,17 @@ fi
 normalize_offset() {
   OFFSET_TOTAL="$OFFSET"
   if [ "$OFFSET_IS_TOTAL" -eq 1 ]; then
+    # 差额向上取整到 0.0001 GB，确保 base + offset >= OFFSET_TOTAL，不因四舍五入掉回接口值以下
     OFFSET="$(awk -v t="$OFFSET_TOTAL" -v b="$BASE_GB" 'BEGIN{
       v = t - b
-      if (v < 0) v = 0
-      printf "%.2f", v
+      if (v <= 0) { printf "0.0000"; exit }
+      u = int(v * 10000 - 1e-9)
+      if (u < v * 10000 - 1e-9) u++
+      printf "%.4f", u / 10000
     }')"
   else
     # 回车保留的旧差值：已用量要加回 vnstat 已记的部分，只用于提示
-    OFFSET_TOTAL="$(awk -v o="$OFFSET" -v b="$BASE_GB" 'BEGIN{printf "%.2f", o + b}')"
+    OFFSET_TOTAL="$(awk -v o="$OFFSET" -v b="$BASE_GB" 'BEGIN{printf "%.4f", o + b}')"
   fi
 }
 normalize_offset
@@ -1268,17 +1301,17 @@ if [ ! -f "$STATE_FILE" ]; then
   # 与面板的显示时区无关（面板时区是用户可改的）。
   MONTH="$(month_bj)"
   jq -n --arg m "$MONTH" --argjson o "$OFFSET" \
-    '{month:$m, peak_gb:0, offset_gb:$o, offset_month:$m, peak_at:0, offset_kind:"diff"}' > "$STATE_FILE"
+    '{month:$m, peak_gb:0, offset_gb:$o, offset_month:$m, peak_at:0, offset_kind:"diff", auto_calib_count:0, auto_calib_month:$m}' > "$STATE_FILE"
 else
   # 账本已存在（重装、或改了 --offset 重跑）：本月修正值无条件写回。
   # 条件不能写成「OFFSET > 0」—— 用户想把修正值清掉时填的就是 0，按 >0 判断
   # 会把旧值留在账本里，report.sh 照旧把上个月的修正值加进读数，等于清不掉。
   # 跨月也照写 —— peak 由 report.sh 按月份自己归零，offset 跟 offset_month 走，
-  # 这里只需要把月份改成当月。
+  # 这里只需要把月份改成当月；同月的 auto_calib_count 原样保留，跨月自动归零。
   MONTH="$(month_bj)"
   tmp_state="$(mktemp)"
   if jq --arg m "$MONTH" --argjson o "$OFFSET" \
-      '.offset_gb=$o | .offset_month=$m | .offset_kind="diff"' "$STATE_FILE" > "$tmp_state" 2>/dev/null; then
+      '.offset_gb=$o | .offset_month=$m | .offset_kind="diff" | if .auto_calib_month==$m then .auto_calib_count=(.auto_calib_count // 0) else (.auto_calib_count=0 | .auto_calib_month=$m) end' "$STATE_FILE" > "$tmp_state" 2>/dev/null; then
     mv "$tmp_state" "$STATE_FILE"
   else
     rm -f "$tmp_state"
@@ -1455,12 +1488,15 @@ done
 if [ -f "$STATE_FILE" ]; then
   PEAK="$(jq -r --arg m "$MONTH" 'if .month==$m then (.peak_gb // 0) else 0 end' "$STATE_FILE" 2>/dev/null || echo 0)"
   OFFSET="$(jq -r --arg m "$MONTH" 'if .offset_month==$m then (.offset_gb // 0) else 0 end' "$STATE_FILE" 2>/dev/null || echo 0)"
+  AUTO_CNT="$(jq -r --arg m "$MONTH" 'if .auto_calib_month==$m then (.auto_calib_count // 0) else 0 end' "$STATE_FILE" 2>/dev/null || echo 0)"
 else
   PEAK=0
   OFFSET=0
+  AUTO_CNT=0
 fi
 [ -n "$PEAK" ] || PEAK=0
 [ -n "$OFFSET" ] || OFFSET=0
+case "$AUTO_CNT" in ''|*[!0-9]*) AUTO_CNT=0 ;; esac
 
 # 本月的条目不存在时不再跳过上报。以前是 `exit 2`：月初北京时间 0 点 vnstat
 # 归零，到第一笔流量出现之前面板一条上报都收不到，5 分钟就把健康机器标成过期。
@@ -1615,19 +1651,36 @@ if [ "$OK" = "true" ]; then
   # 则会在下月 offset 归零时凭空掉下去。
   NEWBASE="$(printf '%s' "$RESP" | jq -r '.base_gb // 0')"
   NEWPEAK="$(awk -v a="$PEAK" -v b="$NEWBASE" 'BEGIN{print (b>a?b:a)}')"
+  # 服务端检测到 API 值高于探针值时，会按「API 第四位 +1」计算新补差并随回执下发，
+  # 这里同步写回本地 state.json，确保后续新增流量从修正后的基线继续累加，并累计本月次数。
+  WRITE_OFFSET="$OFFSET"
+  WRITE_AUTO_CNT="$AUTO_CNT"
+  SYNC_NOTE=""
+  SYNC_OFF="$(printf '%s' "$RESP" | jq -r 'if .sync_offset_gb != null then (.sync_offset_gb | tostring) else empty end' 2>/dev/null || true)"
+  case "$SYNC_OFF" in
+    ''|*[!0-9.]*|*.*.*|.|.*|*.) ;;
+    *)
+      WRITE_OFFSET="$SYNC_OFF"
+      if awk -v a="$OFFSET" -v b="$SYNC_OFF" 'BEGIN{exit !(b > a + 1e-9 || a > b + 1e-9)}'; then
+        WRITE_AUTO_CNT=$((AUTO_CNT + 1))
+      fi
+      SYNC_NOTE="（补差已自动修正 ${OFFSET} → ${SYNC_OFF}）"
+      ;;
+  esac
   # 账本必须原子落盘：直接 `jq ... > $STATE_FILE` 是先截断再写，中途被 kill、
   # 掉电或磁盘满就留下一个空文件，下次读出来 PEAK/OFFSET 全变 0，修正值被
   # 静默丢掉（读数从 6.5 掉回 0.2），而且没有任何告警。
   STATE_TMP="$STATE_FILE.tmp.$$"
-  if jq -n --arg m "$MONTH" --argjson p "$NEWPEAK" --argjson o "$OFFSET" \
-    --arg om "$([ "$(awk -v o="$OFFSET" 'BEGIN{print (o>0?1:0)}')" = "1" ] && echo "$MONTH" || echo "")" \
+  if jq -n --arg m "$MONTH" --argjson p "$NEWPEAK" --argjson o "$WRITE_OFFSET" \
+    --arg om "$([ "$(awk -v o="$WRITE_OFFSET" 'BEGIN{print (o>0?1:0)}')" = "1" ] && echo "$MONTH" || echo "")" \
     --argjson t "$(date +%s)" \
-    '{month:$m, peak_gb:$p, offset_gb:$o, offset_month:$om, peak_at:$t, offset_kind:"diff"}' > "$STATE_TMP" 2>/dev/null; then
+    --argjson ac "$WRITE_AUTO_CNT" \
+    '{month:$m, peak_gb:$p, offset_gb:$o, offset_month:$om, peak_at:$t, offset_kind:"diff", auto_calib_count:$ac, auto_calib_month:$m}' > "$STATE_TMP" 2>/dev/null; then
     mv -f "$STATE_TMP" "$STATE_FILE"
   else
     rm -f "$STATE_TMP"
   fi
-  echo "探针 $(printf '%s' "$RESP" | jq -r '.probe_gb') GB · API $(printf '%s' "$RESP" | jq -r '.api_gb') GB · 判定 $(printf '%s' "$RESP" | jq -r '.used_gb') GB"
+  echo "探针 $(printf '%s' "$RESP" | jq -r '.probe_gb') GB · API $(printf '%s' "$RESP" | jq -r '.api_gb') GB · 判定 $(printf '%s' "$RESP" | jq -r '.used_gb') GB${SYNC_NOTE}"
   exit 0
 fi
 
@@ -1740,26 +1793,37 @@ S_BASE_B="$(awk -v m="$NET_MODE" -v rx="${S_RX:-0}" -v tx="${S_TX:-0}" 'BEGIN{
   print (m == "shared_bw") ? (rx > tx ? rx : tx) : tx
 }')"
 # 拆成三段，好让「计费 x GB」这个主数单独上色，括号里的明细保持原色。
+# 首次上报后如果服务端自动修正了补差，顺手从 state.json 读回最新补差与本月自动补差次数。
+SHOW_OFFSET="$OFFSET"
+SHOW_AUTO_CNT=0
+if [ -f "$STATE_FILE" ]; then
+  _so="$(jq -r --arg m "$BJ_YM" 'if .offset_month==$m then (.offset_gb // empty) else empty end' "$STATE_FILE" 2>/dev/null || true)"
+  case "$_so" in ''|*[!0-9.]*|*.*.*|.|.*|*.) ;; *) SHOW_OFFSET="$_so" ;; esac
+  _ac="$(jq -r --arg m "$BJ_YM" 'if .auto_calib_month==$m then (.auto_calib_count // 0) else 0 end' "$STATE_FILE" 2>/dev/null || echo 0)"
+  case "$_ac" in ''|*[!0-9]*) _ac=0 ;; esac
+  SHOW_AUTO_CNT="$_ac"
+fi
 MONTH_MAIN=""; MONTH_SUB=""
 if [ "${S_SEEN:-0}" -eq 0 ] || { [ "${S_RX:-0}" -eq 0 ] && [ "${S_TX:-0}" -eq 0 ]; }; then
   # vnstat 刚落库时本月段是空的。以前这里只打一句「暂无数据」，把已经知道的
   # 总量和补差一起吞了，摘要等于半张空表。有修正值就把那部分照实写出来。
-  if awk -v o="${OFFSET_TOTAL:-0}" 'BEGIN{exit !(o>0)}'; then
-    MONTH_MAIN="计费 ${OFFSET_TOTAL} GB"
-    MONTH_SUB="（接口读数口径 · 本机 vnstat 刚落库，稍后自动接上）"
+  SHOW_TOTAL="$(awk -v o="${SHOW_OFFSET:-0}" 'BEGIN{printf "%.2f", o}')"
+  if awk -v o="${SHOW_OFFSET:-0}" 'BEGIN{exit !(o>0)}'; then
+    MONTH_MAIN="计费 ${SHOW_TOTAL} GB"
+    MONTH_SUB="（接口读数口径 · 本机 vnstat 刚落库，稍后自动接上） · 本月自动补差 ${SHOW_AUTO_CNT} 次"
   else
     MONTH_MAIN="暂无数据"
-    MONTH_SUB="（落库 ${INTERVAL_TXT}，稍后出现）"
+    MONTH_SUB="（落库 ${INTERVAL_TXT}，稍后出现） · 本月自动补差 ${SHOW_AUTO_CNT} 次"
   fi
 else
   # 主数是「面板口径」的计费量 = vnstat 读数 + 补差，不是单看 vnstat。
   # 刚接上补差时 vnstat 还是 0，只打 vnstat 的数会显示 0.00，跟面板差了整整一个补差。
-  MONTH_MAIN="计费 $(awk -v b="$S_BASE_B" -v o="${OFFSET:-0}" 'BEGIN{printf "%.2f", b / 1073741824 + o}') GB"
+  MONTH_MAIN="计费 $(awk -v b="$S_BASE_B" -v o="${SHOW_OFFSET:-0}" 'BEGIN{printf "%.2f", b / 1073741824 + o}') GB"
   MONTH_SUB="（出站 $(gb_of "$S_TX") · 入站 $(gb_of "$S_RX")"
-  if awk -v o="$OFFSET" 'BEGIN{exit !(o>0)}'; then
-    MONTH_SUB="${MONTH_SUB} · 补差 ${OFFSET}"
+  if awk -v o="$SHOW_OFFSET" 'BEGIN{exit !(o>0)}'; then
+    MONTH_SUB="${MONTH_SUB} · 补差 $(awk -v o="$SHOW_OFFSET" 'BEGIN{printf "%.2f", o}')"
   fi
-  MONTH_SUB="${MONTH_SUB}）"
+  MONTH_SUB="${MONTH_SUB}） · 本月自动补差 ${SHOW_AUTO_CNT} 次"
 fi
 
 NP_SUMMARY="未开启（可在面板「模块 → 反向探针」按需开启）"

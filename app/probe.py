@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal, ROUND_DOWN
 import hashlib
 import logging
 import math
@@ -405,6 +406,84 @@ def compute(
     return guarded, base, ""
 
 
+def bump_fourth_decimal(value: float) -> float:
+    """截断到小数点后四位，再将第四位直接 +1（如 3.710746... -> 3.7108，3.7100 -> 3.7101）。
+
+    仅在 value > 0 时上抬；0 值保持 0.0，避免空实例平白多出 0.0001 GB。
+    """
+    if value <= 0 or not math.isfinite(value):
+        return 0.0
+    d = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+    return float(d + Decimal("0.0001"))
+
+
+def _ceil_4(value: float) -> float:
+    """向上取整到小数点后四位（0.0001 GB），确保 base + offset >= target 不会回落到 API 以下。"""
+    if value <= 0 or not math.isfinite(value):
+        return 0.0
+    return math.ceil(value * 10000.0 - 1e-9) / 10000.0
+
+
+def auto_calibrate(
+    server: dict[str, Any],
+    probe_gb: float,
+    base_gb: float,
+    stamp: int,
+) -> tuple[float, float] | None:
+    """当官方 API 池值高于探针读数时，按「API 小数点后第四位 +1」自动上修探针值与补差。
+
+    返回 (new_probe_gb, new_offset_gb)；不满足条件或命中保护护栏时返回 None。
+
+    四道护栏：
+    1. 只认官方 `traffic_api_gb`（不回退 traffic_used），且必须 > 0；
+    2. `traffic_checked_at` 必须落在当前北京时间自然月，且避开每月 1 日 00:00–00:59
+       阿里云 CDT 翻月窗口，绝不把上月大读数写进新月补差；
+    3. 不超过实例配额（api_gb > quota_gb 时跳过）；
+    4. 只升不降（仅当 api_gb > probe_gb 时触发），且结果必须通过 guard() 护栏。
+    """
+    raw_api = server.get("traffic_api_gb")
+    if raw_api is None:
+        return None
+    try:
+        api_value = float(raw_api)
+    except (TypeError, ValueError):
+        return None
+    if api_value <= 0 or not math.isfinite(api_value):
+        return None
+    if api_value <= probe_gb:
+        return None
+
+    try:
+        checked_at = int(server.get("traffic_checked_at") or 0)
+    except (TypeError, ValueError):
+        checked_at = 0
+    if checked_at <= 0 or cdt_month(checked_at) != cdt_month(stamp):
+        return None
+
+    now_bj = dt.datetime.fromtimestamp(stamp, CDT_TZ)
+    if now_bj.day == 1 and now_bj.hour < 1:
+        return None
+
+    quota = float(server.get("quota_gb") or 0)
+    if quota > 0 and api_value > quota:
+        return None
+
+    target = bump_fourth_decimal(api_value)
+    if quota > 0 and target > quota:
+        target = quota
+    if target <= probe_gb:
+        return None
+
+    new_offset = _ceil_4(max(0.0, target - base_gb))
+    if quota > 0 and new_offset > quota:
+        return None
+
+    new_probe = base_gb + new_offset
+    if guard(new_probe, api_value, quota) is None:
+        return None
+    return new_probe, new_offset
+
+
 def apply(
     server: dict[str, Any],
     report: dict[str, Any],
@@ -412,7 +491,7 @@ def apply(
     *,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """处理一次上报：折算 → 护栏 → 落库。返回给脚本的回执。
+    """处理一次上报：折算 → 护栏 → 自动向上校准 → 落库。返回给脚本的回执。
 
     `persist=False` 用于被限速的重复上报：照常折算并回执，只是不写库。
     回执必须是真实结果 —— 返回一个空的 `{"ok": true}` 会让脚本以为上报成功
@@ -427,20 +506,46 @@ def apply(
             "expect_month": cdt_month(stamp),
         }
 
+    synced_offset: float | None = None
+    calibrated = auto_calibrate(server, value, base, stamp)
+    if calibrated is not None:
+        new_value, new_offset = calibrated
+        prev_probe = server.get("traffic_probe_gb")
+        try:
+            prev_val = None if prev_probe is None else float(prev_probe)
+        except (TypeError, ValueError):
+            prev_val = None
+        if prev_val is None or abs(new_value - prev_val) >= 5e-5:
+            log.info(
+                "探针读数低于接口值，自动修正补差：server=%s probe=%.4f->%.4f api=%s offset=%.4f->%.4f",
+                server.get("id"),
+                value,
+                new_value,
+                server.get("traffic_api_gb"),
+                float(report.get("offset_gb") or 0),
+                new_offset,
+            )
+        value = new_value
+        synced_offset = new_offset
+
     api_value = api_side(server)
     used = merge(api_value, value)
     if persist:
         repo.record_probe(int(server["id"]), value, stamp, used=used)
-    return {
+    receipt: dict[str, Any] = {
         "ok": True,
         "month": cdt_month(stamp),
-        "probe_gb": round(value, 3),
+        "probe_gb": round(value, 4),
         # 不含修正值的那份，脚本拿它回填账本 —— 账本里存修正值的话，
         # 下个月一翻页、offset 归零，读数会凭空掉下去。
-        "base_gb": round(base, 3),
-        "api_gb": None if api_value is None else round(api_value, 3),
-        "used_gb": None if used is None else round(used, 3),
+        "base_gb": round(base, 4),
+        "api_gb": None if api_value is None else round(api_value, 4),
+        "used_gb": None if used is None else round(used, 4),
     }
+    if synced_offset is not None:
+        receipt["sync_offset_gb"] = round(synced_offset, 4)
+        receipt["auto_calibrated"] = True
+    return receipt
 
 
 def describe(server: dict[str, Any], now: float | None = None) -> dict[str, Any]:
