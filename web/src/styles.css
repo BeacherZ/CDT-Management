@@ -905,7 +905,9 @@ label {
   z-index: 30;
   top: calc(100% + 4px);
   left: 0;
-  right: 0;
+  min-width: max(100%, 236px);
+  width: max-content;
+  max-width: min(320px, calc(100vw - 32px));
   max-height: 400px;
   overflow-y: auto;
   overscroll-behavior: contain;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
+import { Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
 import type { ShiftGroup, ShiftMember } from '../types'
 import { currentTs } from '../time'
 import { useMask } from '../privacy'
@@ -366,7 +366,6 @@ export default function ShiftView({
 
                 {group.members.filter((member) => member.enabled).length > 1 && (
                   <div className="group-deck-foot rotate-order">
-                    <ArrowRight size={11} style={{ flexShrink: 0 }} />
                     <span>
                       轮换顺序：{' '}
                       {group.members

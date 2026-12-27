@@ -491,19 +491,6 @@ body::before,
   border-bottom-color: var(--border-hairline) !important;
 }
 
-/* 未绑定记录：沿用「实例管理」停机卡片同款柔和灰底（#F2F4F8 / #16161A） */
-.dns-table-list .dns-row.is-unbound {
-  background: var(--icard-stop-bg) !important;
-}
-
-.dns-table-list .dns-row.is-unbound .dns-name {
-  color: var(--text-secondary);
-}
-
-.dns-table-list .dns-row.is-unbound:hover {
-  background: color-mix(in srgb, var(--icard-stop-bg) 72%, var(--bg-subtle)) !important;
-}
-
 /* 实例卡片：运行中清亮悬浮、停机柔和降阶微浮 */
 .card.server-card {
   background: var(--icard-stop-bg) !important;
@@ -2326,7 +2313,7 @@ body::before,
   .dns-table-list .bind-menu {
     right: 0 !important;
     left: auto !important;
-    min-width: 224px;
+    min-width: 236px;
     max-width: calc(100vw - 54px);
   }
 

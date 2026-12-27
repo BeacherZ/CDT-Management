@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import {
-  ArrowRight,
   Clock3,
   Globe2,
   LoaderCircle,
@@ -233,7 +232,6 @@ export default function BalanceView({
                 </div>
 
                 <div className="group-deck-foot rotate-order">
-                  <ArrowRight size={11} style={{ flexShrink: 0, marginTop: 2 }} />
                   <span style={{ minWidth: 0 }}>
                     下班动作：{' '}
                     {group.members
