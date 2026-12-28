@@ -1407,7 +1407,7 @@ label {
   padding: 0 11px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-strong);
-  background: var(--panel-solid);
+  background-color: var(--panel-solid);
   color: var(--ink);
   font-size: 13px;
   font-family: inherit;
@@ -1417,7 +1417,7 @@ label {
   transition:
     border-color var(--t-fast) var(--ease),
     box-shadow var(--t-fast) var(--ease),
-    background var(--t-fast) var(--ease);
+    background-color var(--t-fast) var(--ease);
 }
 
 /* 输入框默认留一点浅灰底，跟纯白卡片拉开层次，避免「只有两条边线」的塌陷感 */
@@ -1426,8 +1426,8 @@ label {
 .textarea {
   /* 实色而不是「白 + 2.8% inset」的混色：混色结果仍带 alpha，
      手机上会触发 dithering（见 --fill-subtle 的说明） */
-  background: var(--panel-soft);
-  background: var(--fill-field);
+  background-color: var(--panel-soft);
+  background-color: var(--fill-field);
 }
 
 .input.mono {
@@ -1447,7 +1447,7 @@ label {
 .select:hover:not(:disabled),
 .textarea:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--line-strong));
-  background: var(--panel-solid);
+  background-color: var(--panel-solid);
 }
 
 .input:focus,
@@ -1455,7 +1455,7 @@ label {
 .textarea:focus {
   outline: none;
   border-color: var(--accent);
-  background: var(--panel-solid);
+  background-color: var(--panel-solid);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 

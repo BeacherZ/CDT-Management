@@ -2114,10 +2114,17 @@ def register(app: FastAPI) -> None:
         if has_ddns:
             _check_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
         is_new = not group_id
+        prev_group = None if is_new else repo.get_group(group_id)
         group_id = repo.upsert_group(payload)
         if has_ddns:
             _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
         if not is_new:
+            was_enabled = bool((prev_group or {}).get("enabled"))
+            now_enabled = bool((repo.get_group(group_id) or {}).get("enabled"))
+            if not was_enabled and now_enabled:
+                engine.resume_group(group_id)
+            elif was_enabled and not now_enabled:
+                engine.pause_group(group_id)
             return {"id": group_id}
         # 新建后立刻按排班表对一次组员状态：该当班的开机、该休班的节省停机，
         # 全部到位再同步 DDNS。失败不影响组本身已经存好，只把原因带回去。
@@ -2162,6 +2169,7 @@ def register(app: FastAPI) -> None:
         if has_ddns:
             _check_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
         is_new = not group_id
+        prev_balance = None if is_new else repo.get_balance_group(group_id)
         group_id = repo.upsert_balance_group(payload)
         if has_ddns:
             _bind_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
@@ -2173,6 +2181,13 @@ def register(app: FastAPI) -> None:
             except Exception as exc:  # noqa: BLE001 - 组已经存好，不因首次指派失败丢配置
                 log.exception("新建均衡组后首次指派失败")
                 result = {"error": str(exc)}
+        else:
+            was_enabled = bool((prev_balance or {}).get("enabled"))
+            now_enabled = bool((repo.get_balance_group(group_id) or {}).get("enabled"))
+            if not was_enabled and now_enabled:
+                balance.resume_group(group_id)
+            elif was_enabled and not now_enabled:
+                balance.pause_group(group_id)
         return {"id": group_id, "bootstrap": result}
 
     @app.delete("/api/v1/balances/{group_id}")

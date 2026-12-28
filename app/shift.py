@@ -912,6 +912,73 @@ class Engine:
     def _clear_awaiting(self, group_id: int) -> None:
         self._close_awaiting(group_id)
 
+    def pause_group(self, group_id: int) -> None:
+        """换班组被手动暂停：立即清掉加速窗口并收尾进行中的换班事件，不等下一轮巡检。"""
+        gid = int(group_id)
+        self._clear_awaiting(gid)
+        _close_group_events(gid, "换班组已停用，本节流程中止")
+
+    def resume_group(self, group_id: int) -> None:
+        """换班组从暂停切回启用：立即在后台对该组执行一次对账并重置本班次加速预算。
+
+        暂停期间用户可能手动开关过组内实例，如果干等日常轮询（如 120s），界面会一直
+        挂着「换班中」却迟迟不下发纠偏指令。这里立刻跑一次 reconcile_group，下发启停
+        指令后顺势进入 10 秒加速通道确认到位，同时保持「同班次已结算不重复发换班事件」
+        的防刷屏语义。
+        """
+        gid = int(group_id)
+        with self._await_guard:
+            self._await_used.pop(gid, None)
+            if not hasattr(self, "_resume_inflight"):
+                self._resume_inflight: set[int] = set()
+            if gid in self._resume_inflight:
+                return
+            self._resume_inflight.add(gid)
+
+        group = repo.get_group(gid)
+        if group is None or not group.get("enabled"):
+            with self._await_guard:
+                self._resume_inflight.discard(gid)
+            return
+        config = repo.get_settings()
+        tz_name = config.get("timezone") or "Asia/Shanghai"
+        now = dt.datetime.now(_timezone(tz_name))
+        now_ts = now.timestamp()
+        picked = actual_duty(group, now_ts)
+        slot_key = str(picked[1]) if picked else (f"gap:{gid}" if is_gap_group(group) else "")
+
+        def _run() -> None:
+            try:
+                with eip.shared() as allowed:
+                    if not allowed:
+                        if slot_key:
+                            self._mark_awaiting(gid, slot_key)
+                        return
+                    if not self._group_lock(gid):
+                        if slot_key:
+                            self._mark_awaiting(gid, slot_key)
+                        return
+                    try:
+                        fresh_group = repo.get_group(gid)
+                        if fresh_group is None or not fresh_group.get("enabled"):
+                            self._clear_awaiting(gid)
+                            return
+                        fresh_cfg = repo.get_settings()
+                        fresh_tz = fresh_cfg.get("timezone") or "Asia/Shanghai"
+                        fresh_now = dt.datetime.now(_timezone(fresh_tz))
+                        self.reconcile_group(
+                            fresh_group, fresh_cfg, fresh_now, fresh_now.timestamp(), fast=False
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("换班组恢复启用即时对账失败 group=%s", gid)
+                    finally:
+                        self._group_unlock(gid)
+            finally:
+                with self._await_guard:
+                    self._resume_inflight.discard(gid)
+
+        threading.Thread(target=_run, name=f"shift-resume-{gid}", daemon=True).start()
+
     def _mark_awaiting(self, group_id: int, slot: str = "") -> None:
         """刚下发过一次开机/停机指令：接下来这段时间加密读状态。
 
@@ -1523,8 +1590,10 @@ class Engine:
                 continue
             stopped.append(f"{label}（{messages.mode_label(mode) or '停机'}）")
 
-        if stopped:
+        if stopped or waiting:
             self._mark_awaiting(group_id, f"gap:{group_id}")
+        elif not failed:
+            self._clear_awaiting(group_id)
 
         # 正常进入空档是静默的：不记事件、不发通知。换班报告只在本班次结算时发，
         # 空档永远到不了结算；空档结束第一台接班走正常换班，自然发一条「换班完成」。
@@ -2178,6 +2247,9 @@ class Engine:
                 )
                 if not stalled_out:
                     all_stopped = False
+                    # 非当班已在停机/启动中间态：挂上 10 秒加速通道跟踪它落地，
+                    # 避免手动关机后立刻启用换班组时干等完整日常巡检间隔。
+                    self._mark_awaiting(group_id, slot_key)
                     continue
             # 停机指令节流，**只在加速轮生效**：接口成功但实例没停（被锁定 / 刚停
             # 又被拉起）时，10 秒一轮会变成 10 秒砸一次 StopInstance。日常巡检

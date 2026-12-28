@@ -553,6 +553,15 @@ def last_result() -> dict[str, Any] | None:
         return json.loads(json.dumps(_last_audit))
 
 
+def clear_cache() -> None:
+    """清空隐形扣费排查的内存缓存（备份恢复后调用，避免串显旧宿主机排查结果）。"""
+    global _last_audit, _audit_epoch
+    with _audit_lock:
+        _last_audit = None
+        _audit_epoch += 1
+        _cleaned_during_scan.clear()
+
+
 def scan() -> dict[str, Any]:
     """执行一次全账号隐形扣费实时体检，并缓存结果供再次打开弹窗立即回显。"""
     global _last_audit

@@ -1445,7 +1445,15 @@ def _settle_abandon(group_id: int, note: str) -> None:
             repo.add_event_progress(event_id, note)
             repo.finish_event(event_id, "error", note)
     if state:
-        repo.upsert_balance_state(group_id, settle="", phase="idle")
+        repo.upsert_balance_state(
+            group_id,
+            settle="",
+            phase="idle",
+            stage="",
+            event_id=0,
+            prev_duty_id=0,
+            attempts=0,
+        )
 
 
 def _give_up_switch(group_id: int, state: dict[str, Any], note: str) -> dict[str, Any]:
@@ -1834,6 +1842,49 @@ def bootstrap_group(group_id: int, config: dict[str, str] | None = None) -> dict
             "balance_new", title, f"未指派当班：{exc}", level="warn", group_id=group_id
         )
         return {"state": "idle", "skipped": str(exc)}
+
+
+_resume_guard = threading.Lock()
+_resume_inflight: set[int] = set()
+
+
+def pause_group(group_id: int) -> None:
+    """均衡组被手动暂停：加锁立即收尾尚未完成的等待事件，不再占用加速通道。"""
+    gid = int(group_id)
+    with _lock:
+        _settle_abandon(gid, "均衡组已停用，停止等待成员到位")
+
+
+def resume_group(group_id: int) -> None:
+    """均衡组从暂停切回启用：立即在后台对该组跑一次对账，避免干等日常轮询周期。
+
+    若暂停期间当班被停机或状态变化，这里立刻触发拉起/纠偏，随后由 10 秒加速通道
+    （_balance_loop）跟踪到位。
+    """
+    gid = int(group_id)
+    with _resume_guard:
+        if gid in _resume_inflight:
+            return
+        _resume_inflight.add(gid)
+
+    def _run() -> None:
+        try:
+            with eip.shared() as allowed:
+                if not allowed:
+                    return
+                with _lock:
+                    group = repo.get_balance_group(gid)
+                    if group is None or not group.get("enabled"):
+                        return
+                    try:
+                        _reconcile(group, repo.get_settings(), time.time(), fast=False)
+                    except Exception:  # noqa: BLE001
+                        log.exception("流量均衡组恢复启用即时对账失败 group=%s", gid)
+        finally:
+            with _resume_guard:
+                _resume_inflight.discard(gid)
+
+    threading.Thread(target=_run, name=f"balance-resume-{gid}", daemon=True).start()
 
 
 def dissolve_group(group_id: int) -> dict[str, Any]:

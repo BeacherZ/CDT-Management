@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any
 
-from . import aliyun, db, ddns, probe, repo, security, settings
+from . import aliyun, cost_audit, db, ddns, probe, repo, security, settings
 
 # 这些键属于目标宿主机的登录/会话/内部状态，导出和恢复都跳过
 _SKIP_SETTINGS = {
@@ -678,9 +678,10 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         conn.execute("ROLLBACK")
         raise
 
-    # 清掉进程内余额/账单/口径/Zone 缓存，避免恢复后短时间读到旧宿主机的内存缓存
+    # 清掉进程内余额/账单/口径/Zone/隐形扣费缓存，避免恢复后短时间读到旧宿主机的内存缓存
     aliyun.clear_caches()
     probe.clear_caches()
     ddns.clear_zone_cache()
+    cost_audit.clear_cache()
 
     return _summarize(payload, envelope)
