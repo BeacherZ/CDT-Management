@@ -1,5 +1,7 @@
 import {
+  Activity,
   ArrowRight,
+  Banknote,
   BellRing,
   Globe2,
   HeartPulse,
@@ -22,6 +24,8 @@ const RECENT_EVENT_LIMIT = 8
 const FALLBACK_USD_TO_CNY = 6.68
 const TOP_COLORS_LIGHT = ['#3B82F6', '#F43F5E', '#F59E0B', '#10B981']
 const TOP_COLORS_DARK = ['#60A5FA', '#FB7185', '#FBBF24', '#34D399']
+const TOP_COLORS_ANIMAL_LIGHT = ['#56B850', '#F59E0B', '#4A9BE8', '#2BB8A8']
+const TOP_COLORS_ANIMAL_DARK = ['#76D46C', '#FFCA63', '#7AC1FF', '#56D4C4']
 
 function smoothPath(pts: [number, number][]): string {
   if (pts.length < 2) return ''
@@ -132,6 +136,8 @@ export default function DashboardView({
 
   const isDark =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
+  const isAnimal =
+    typeof document !== 'undefined' && document.documentElement.dataset.skin === 'animal'
 
   // 并行预取 24H / 7天 / 本月 三个时间刻度并写入 sessionStorage：
   // 刷新主页、子界面切回总览、以及切换三个刻度均零等待、零跳动
@@ -222,8 +228,14 @@ export default function DashboardView({
     : `参考汇率 1 USD ≈ ¥${usdToCny.toFixed(2)}\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
 
   const trafficChart = useMemo(() => {
-    const pal = isDark ? TOP_COLORS_DARK : TOP_COLORS_LIGHT
-    const restColor = isDark ? '#71717A' : '#94A3B8'
+    const pal = isAnimal
+      ? isDark
+        ? TOP_COLORS_ANIMAL_DARK
+        : TOP_COLORS_ANIMAL_LIGHT
+      : isDark
+        ? TOP_COLORS_DARK
+        : TOP_COLORS_LIGHT
+    const restColor = isAnimal ? (isDark ? '#8EA3AC' : '#A99680') : isDark ? '#71717A' : '#94A3B8'
     const nowDt = new Date()
     const pad2 = (v: number) => String(v).padStart(2, '0')
     const fallbackLabels =
@@ -301,7 +313,7 @@ export default function DashboardView({
         : layers.reduce((acc, l) => acc + l.data.reduce((s, v) => s + v, 0), 0)
     const hasHistory = matchedSummary ? matchedSummary.has_history !== false : true
     return { labels, n, layers, maxVal, aggregated: sorted.length > 4, isDelta, periodTotal, hasHistory }
-  }, [trafficSummary, servers, chartRange, isDark])
+  }, [trafficSummary, servers, chartRange, isDark, isAnimal])
 
   // ---- 费用全景数据（严格遵循国际站 < $0.50 账号级免单逻辑） ----
   const costData = useMemo(() => {
@@ -659,8 +671,14 @@ export default function DashboardView({
     const xPos = (i: number) =>
       padL + ((points[i].day - 1) / Math.max(1, monthDays - 1)) * plotW
     const yPos = (v: number) => padT + plotH - (v / maxCurve) * plotH
-    const roseCol = isDark ? '#FDA4AF' : '#F43F5E'
-    const amberCol = isDark ? '#FBBF24' : '#F59E0B'
+    const roseCol = isDark ? '#FDA4AF' : isAnimal ? '#E05A5A' : '#F43F5E'
+    const amberCol = isAnimal
+      ? isDark
+        ? '#FFCA63'
+        : '#F7A640'
+      : isDark
+        ? '#FBBF24'
+        : '#F59E0B'
 
     const actualPts: [number, number][] = points
       .slice(0, splitIdx + 1)
@@ -929,10 +947,14 @@ export default function DashboardView({
 
       {/* 7:5 流量全景 & 费用分析（含免单说明）大卡片 */}
       <section className="telemetry-grid">
-        <div className="card deck-card">
+        <div className="card deck-card has-animal-ribbon">
+          <div className="animal-ribbon skin-animal-only" aria-hidden="true">
+            <Activity size={14} strokeWidth={2.4} />
+            <span>流量全景</span>
+          </div>
           <div className="deck-top">
             <div>
-              <div className="deck-title-row">
+              <div className="deck-title-row skin-classic-only">
                 <span className="deck-title">流量全景</span>
                 <span className="chip-subtle mono">{totalPct}% 已用</span>
                 {trafficChart.isDelta ? (
@@ -954,8 +976,21 @@ export default function DashboardView({
                   {totalTraffic.toFixed(2)}
                   <span className="hero-unit">GB</span>
                 </span>
-                <span className="hero-quota mono">
+                <span className="chip-subtle mono skin-animal-only">{totalPct}% 已用</span>
+                <span className="hero-quota mono skin-classic-only">
                   / {totalQuota} GB<span className="hide-xs"> 总额度（{servers.length} 台实例）</span>
+                </span>
+              </div>
+              <div className="hero-sub-lines mono skin-animal-only">
+                <span>
+                  / {totalQuota} GB<span className="hide-xs"> 总额度（{servers.length} 台实例）</span>
+                  {trafficChart.isDelta
+                    ? trafficChart.hasHistory
+                      ? ` · ${chartRange === '24h' ? '24H' : '近7天'} +${trafficChart.periodTotal.toFixed(2)}G`
+                      : ' · 采样积累中'
+                    : trafficChart.aggregated
+                      ? ' · Top 4 + 其余聚合'
+                      : ''}
                 </span>
               </div>
             </div>
@@ -1135,10 +1170,14 @@ export default function DashboardView({
           </div>
         </div>
 
-        <div className="card deck-card">
+        <div className="card deck-card has-animal-ribbon">
+          <div className="animal-ribbon is-honey skin-animal-only" aria-hidden="true">
+            <Banknote size={14} strokeWidth={2.3} />
+            <span>费用预测</span>
+          </div>
           <div className="deck-top">
             <div>
-              <div className="deck-title-row">
+              <div className="deck-title-row skin-classic-only">
                 <span className="deck-title">费用预测</span>
                 <span className="chip-subtle mono">{costData.cutoffBadge}</span>
               </div>
@@ -1154,10 +1193,12 @@ export default function DashboardView({
                           ? `$${costData.usdPayable.toFixed(2)}`
                           : '¥0.00'}
                 </span>
-                <span className="hero-quota">（预测本月实付）</span>
+                <span className="chip-subtle mono skin-animal-only">{costData.cutoffBadge}</span>
+                <span className="hero-quota skin-classic-only">（预测本月实付）</span>
               </div>
               <div className="hero-sub-lines mono">
                 <span>
+                  <span className="skin-animal-only">（预测本月实付） · </span>
                   {costData.points[costData.splitIdx]
                     ? `${costData.points[costData.splitIdx].day}日 `
                     : ''}

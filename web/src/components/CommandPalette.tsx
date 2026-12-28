@@ -5,6 +5,7 @@ import {
   Globe2,
   HeartPulse,
   Moon,
+  Palette,
   Radio,
   RefreshCw,
   Repeat,
@@ -31,15 +32,18 @@ export default function CommandPalette({
   open,
   overview,
   isDark,
+  skin,
   onClose,
   onNavigate,
   onSelectServer,
   onReconcile,
   onToggleTheme,
+  onToggleSkin,
 }: {
   open: boolean
   overview: Overview
   isDark: boolean
+  skin: 'animal' | 'classic'
   onClose: () => void
   onNavigate: (
     view: 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings',
@@ -49,6 +53,7 @@ export default function CommandPalette({
   onSelectServer: (server: Server) => void
   onReconcile: () => void
   onToggleTheme: () => void
+  onToggleSkin: () => void
 }) {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -83,6 +88,14 @@ export default function CommandPalette({
         icon: isDark ? Sun : Moon,
         run: onToggleTheme,
       },
+      {
+        id: 'act-skin',
+        group: '快捷操作',
+        label: skin === 'animal' ? '切换界面风格：经典瓷白' : '切换界面风格：动森海岛',
+        sub: skin === 'animal' ? 'Classic' : 'Animal Island',
+        icon: Palette,
+        run: onToggleSkin,
+      },
     ]
 
     for (const s of overview.servers) {
@@ -115,7 +128,7 @@ export default function CommandPalette({
         (item.sub && item.sub.toLowerCase().includes(q)) ||
         item.group.toLowerCase().includes(q),
     )
-  }, [overview, isDark, query, mask, onNavigate, onSelectServer, onReconcile, onToggleTheme])
+  }, [overview, isDark, skin, query, mask, onNavigate, onSelectServer, onReconcile, onToggleTheme, onToggleSkin])
 
   useEffect(() => {
     setActive(0)

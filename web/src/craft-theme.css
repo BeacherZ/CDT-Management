@@ -558,14 +558,14 @@ body::before,
 
 .cost-proj {
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
 }
 
 .cost-proj-val {
-  color: var(--text-secondary) !important;
-  font-weight: 600 !important;
+  color: var(--text-muted) !important;
+  font-weight: 400 !important;
 }
 
 /* 换班 / 均衡槽位：非当班柔和底，当班同卡面 + 柔和强调描边 */
@@ -983,10 +983,54 @@ body::before,
   color: #FFFFFF !important;
 }
 
-.btn.primary:disabled {
+.btn.primary:disabled,
+.btn.power-stop:disabled,
+.btn.danger:disabled {
   --btn-bg: var(--fill-subtle);
   --btn-border: var(--border-hairline);
+  background: var(--fill-subtle);
+  border-color: var(--border-hairline);
   color: var(--muted-soft) !important;
+  box-shadow: none;
+}
+
+:root[data-theme='dark'] .btn.primary:disabled,
+:root[data-theme='dark'] .btn.power-stop:disabled,
+:root[data-theme='dark'] .btn.danger:disabled {
+  color: #7E7E8A !important;
+}
+
+/* 关机 / 停机按钮：沿用原版红字红框，但静止不填色（清爽不刺眼），鼠标悬停才填上原版浅红底 */
+.btn.power-stop:not(:disabled) {
+  --btn-bg: transparent;
+  --btn-border: color-mix(in srgb, var(--red) 30%, transparent);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--red) 30%, transparent);
+  color: var(--red);
+  box-shadow: none;
+}
+
+.btn.power-stop:hover:not(:disabled) {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 42%, transparent);
+  color: var(--red);
+  transform: translateY(-1px);
+  box-shadow: none;
+}
+
+:root[data-theme='dark'] .btn.power-stop:not(:disabled) {
+  --btn-bg: transparent;
+  --btn-border: color-mix(in srgb, var(--red) 34%, transparent);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--red) 34%, transparent);
+  color: var(--red);
+  box-shadow: none;
+}
+
+:root[data-theme='dark'] .btn.power-stop:hover:not(:disabled) {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 50%, transparent);
+  color: var(--red);
   box-shadow: none;
 }
 
@@ -1085,15 +1129,28 @@ body::before,
 }
 
 .badge.gray {
-  color: var(--text-secondary);
-  background: rgba(113, 113, 122, 0.10);
-  border: 1px solid var(--border-hairline);
+  color: var(--muted);
+  background: var(--panel-inset);
+  border: 1px solid var(--line);
+}
+
+.badge.gray .dot {
+  background: var(--muted-soft);
 }
 
 :root[data-theme='dark'] .badge.gray {
-  color: #A1A1AA;
-  background: rgba(161, 161, 170, 0.13);
-  border-color: rgba(161, 161, 170, 0.18);
+  color: var(--muted-soft);
+  background: var(--panel-inset);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .badge.gray .dot {
+  background: var(--muted-soft);
+}
+
+.badge-shift.gray {
+  background: var(--panel-inset);
+  border-color: var(--line);
 }
 
 /* 费用分析「近 N 天单价」信息胶囊：对齐 IP / 实例 ID 胶囊的轻量字重与柔和浅底，不发粗发黑 */
@@ -1931,7 +1988,7 @@ body::before,
 
 .nd-kv-pred {
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
 }

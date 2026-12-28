@@ -1,0 +1,1621 @@
+/* ============================================================================
+   CDT-Management · Animal Island UI Skin（动森海岛风 · 亮奶白清新版）
+   严格限定在 :root[data-skin='animal'] 下生效；切换回 classic 时零侵入、原版像素级还原。
+   布局与信息架构 100% 保持 dev 现版不变，仅升级色彩体系、圆角质感、控件微动效与海岛背景。
+   ========================================================================== */
+
+/* 皮肤专属元素显隐（无 JS 闪变；未标 animal 时默认经典瓷白） */
+:root:not([data-skin='animal']) .skin-animal-only {
+  display: none !important;
+}
+
+:root[data-skin='animal'] .skin-classic-only {
+  display: none !important;
+}
+
+/* ============================================================================
+   1. 动森白天色板（亮奶白卡片 + 奶油波点画布 + 暖可可文字 + 薄荷青绿主色）
+   ========================================================================== */
+:root[data-skin='animal'] {
+  --animal-ease: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* 画布与表面：清爽奶油底 + 通透亮奶白卡（绝不发黄发闷） */
+  --bg: #fffaf0;
+  --bg-canvas: #fffaf0;
+  --bg-dot: #efe2c2;
+  --bg-surface: #fffefa;
+  --bg-surface-glass: rgba(255, 254, 250, 0.93);
+  --bg-subtle: #fbf6ea;
+  --bg-elevated: #ffffff;
+  --bg-nav: rgba(255, 254, 250, 0.94);
+
+  --panel: #fffefa;
+  --panel-solid: #fffefa;
+  --panel-soft: #fbf6ea;
+  --panel-inset: #fbf6ea;
+  --fill-subtle: #f7f1e3;
+  --fill-field: #fffdf7;
+
+  /* 线条：淡香槟暖边 */
+  --line: #eee3cc;
+  --line-strong: #dfd0b3;
+  --border-hairline: #eee3cc;
+  --border-strong: #dccaa8;
+  --border-dashed: #e4d5b7;
+  --hairline: rgba(255, 255, 255, 0.9);
+
+  /* 文字：温暖可可棕系（禁用纯黑 #000 与冷灰） */
+  --ink: #5a4434;
+  --ink-soft: #6d5847;
+  --muted: #8f7c69;
+  --muted-soft: #ab9884;
+  --text-primary: #5a4434;
+  --text-secondary: #725d42;
+  --text-muted: #988572;
+
+  /* 主强调色：对齐品牌小草嫩芽叶绿（#6cc764 / #82dc74 / #4b8f44 同色相）+ 暖黄焦点环 */
+  --accent: #56b850;
+  --accent-hover: #4ba946;
+  --accent-2: #6cc764;
+  --accent-grad: linear-gradient(135deg, #62c258 0%, #45a540 100%);
+  --accent-3d: #3f8c3a;
+  --accent-soft: #eaf8e6;
+  --accent-border: #b4e3ac;
+  --accent-ring: rgba(86, 184, 80, 0.34);
+  --animal-focus: #ffcc00;
+  --animal-focus-ring: rgba(255, 204, 0, 0.30);
+
+  /* 燕尾丝带色（小草叶绿 / 暖蜜黄） */
+  --ribbon-a-face: #5cb855;
+  --ribbon-a-fold: #3d8c38;
+  --ribbon-b-face: #ffcb6b;
+  --ribbon-b-fold: #dd9830;
+
+  /* 点缀与语义色 */
+  --craft-rose: #e05a5a;
+  --craft-rose-bg: #ffece9;
+  --craft-amber: #d48814;
+  --craft-amber-bg: #fff4dc;
+  --craft-sky: #4a9be8;
+  --craft-sky-bg: #e5f3ff;
+
+  --green: #3d8c38;
+  --green-soft: #eaf8e6;
+  --blue: #4a9be8;
+  --blue-soft: #e5f3ff;
+  --violet: #9b6be3;
+  --violet-soft: #f4ebff;
+  --amber: #cf8418;
+  --amber-soft: #fff4de;
+  --red: #e05a5a;
+  --red-soft: rgba(224, 90, 90, 0.11);
+  --run-1: #74cf69;
+  --run-2: #52b44d;
+  --sprout: #56b850;
+  --sprout-dark: #3f8c3a;
+
+  /* 实例卡片三阶暖奶油层次 */
+  --icard-run-bg: rgba(255, 254, 250, 0.96);
+  --icard-run-bd: #eee3cc;
+  --icard-stop-bg: rgba(246, 239, 224, 0.94);
+  --icard-stop-bd: #dfd2b8;
+
+  /* 圆角与暖色阴影 */
+  --radius-xl: 26px;
+  --radius-lg: 24px;
+  --radius-md: 15px;
+  --radius-sm: 12px;
+  --shadow-1: 0 2px 4px rgba(61, 52, 40, 0.06);
+  --shadow-2: 0 4px 16px -4px rgba(61, 52, 40, 0.085), 0 1px 3px rgba(61, 52, 40, 0.04);
+  --shadow-3: 0 8px 24px -6px rgba(61, 52, 40, 0.12), 0 2px 6px rgba(61, 52, 40, 0.05);
+  --shadow-pop: 0 14px 34px -6px rgba(61, 52, 40, 0.16), 0 2px 8px rgba(61, 52, 40, 0.06);
+}
+
+/* ============================================================================
+   2. 动森星空海岛夜（深海蓝绿夜空 + 暖灯笼金 + 柔薄荷，非闷棕）
+   ========================================================================== */
+:root[data-skin='animal'][data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #1d272c;
+  --bg-canvas: #1d272c;
+  --bg-dot: rgba(255, 245, 214, 0.085);
+  --bg-surface: #26333a;
+  --bg-surface-glass: rgba(38, 51, 58, 0.91);
+  --bg-subtle: #2e3d45;
+  --bg-elevated: #31424b;
+  --bg-nav: rgba(33, 44, 50, 0.93);
+
+  --panel: #26333a;
+  --panel-solid: #26333a;
+  --panel-soft: #2e3d45;
+  --panel-inset: #2e3d45;
+  --fill-subtle: #2c3a42;
+  --fill-field: #202b31;
+
+  --line: #3a4d57;
+  --line-strong: #4e6673;
+  --border-hairline: #3a4d57;
+  --border-strong: #4e6673;
+  --border-dashed: #425763;
+  --hairline: rgba(255, 250, 235, 0.07);
+
+  --ink: #f4efe4;
+  --ink-soft: #ddd7cc;
+  --muted: #a6bcc4;
+  --muted-soft: #859da6;
+  --text-primary: #f4efe4;
+  --text-secondary: #d7d2c8;
+  --text-muted: #9ab0b8;
+
+  --accent: #6fd167;
+  --accent-hover: #82dc74;
+  --accent-2: #58ba52;
+  --accent-grad: linear-gradient(135deg, #68cc60 0%, #47a342 100%);
+  --accent-3d: #3b8236;
+  --accent-soft: rgba(111, 209, 103, 0.16);
+  --accent-border: rgba(111, 209, 103, 0.38);
+  --accent-ring: rgba(111, 209, 103, 0.36);
+  --animal-focus: #ffd447;
+  --animal-focus-ring: rgba(255, 212, 71, 0.28);
+
+  --ribbon-a-face: #4ca346;
+  --ribbon-a-fold: #2f702b;
+  --ribbon-b-face: #d99b38;
+  --ribbon-b-fold: #9e6b1b;
+
+  --craft-rose: #fda4af;
+  --craft-rose-bg: rgba(251, 113, 133, 0.18);
+  --craft-amber: #ffca63;
+  --craft-amber-bg: rgba(255, 202, 99, 0.16);
+  --craft-sky: #7ac1ff;
+  --craft-sky-bg: rgba(122, 193, 255, 0.17);
+
+  --green: #84e079;
+  --green-soft: rgba(111, 209, 103, 0.16);
+  --blue: #7ac1ff;
+  --blue-soft: rgba(105, 186, 250, 0.17);
+  --violet: #c59ef7;
+  --violet-soft: rgba(183, 133, 240, 0.17);
+  --amber: #ffca63;
+  --amber-soft: rgba(255, 189, 81, 0.16);
+  --red: #f58173;
+  --red-soft: rgba(245, 129, 115, 0.16);
+  --run-1: #76d46c;
+  --run-2: #54b54e;
+  --sprout: #6fd167;
+  --sprout-dark: #3b8236;
+
+  --icard-run-bg: rgba(38, 51, 58, 0.95);
+  --icard-run-bd: #3d525d;
+  --icard-stop-bg: rgba(31, 42, 48, 0.93);
+  --icard-stop-bd: #32444d;
+
+  --shadow-1: 0 2px 6px rgba(0, 0, 0, 0.24);
+  --shadow-2: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
+  --shadow-3: 0 12px 30px -8px rgba(0, 0, 0, 0.54);
+  --shadow-pop: 0 20px 46px rgba(0, 0, 0, 0.56);
+}
+
+/* ============================================================================
+   3. 全局清爽奶油画布 + 柔和圆体字 + 全景海岛背景层（藏于卡片后，椰树灯塔完整露出）
+   ========================================================================== */
+:root[data-skin='animal'] body {
+  font-family: ui-rounded, 'SF Pro Rounded', 'Hiragino Maru Gothic ProN', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-canvas);
+  background-image: none;
+  color: var(--text-primary);
+}
+
+:root[data-skin='animal'] .ab-shell {
+  position: relative;
+  overflow-x: clip;
+}
+
+/* 注意：不能给 .ab-canvas 设 z-index，否则会生成层叠上下文把内部 position:fixed 弹窗（z-index:80）
+   锁在置顶栏（z-index:45）下方导致顶栏盖住弹窗且不被虚化；仅靠 position:relative + DOM 排在
+   .island-backdrop(z-index:0) 之后，即可自然盖在背景图之上且不困住弹窗。 */
+:root[data-skin='animal'] .ab-canvas {
+  position: relative;
+}
+
+/* 3:1 全景海岛背景：全站顶部紧贴顶栏无缝贯穿，左侧整棵椰树 + 右侧灯塔完整不裁切，底部柔和融入奶油底 */
+:root[data-skin='animal'] .island-backdrop {
+  position: absolute;
+  top: 59px;
+  left: 0;
+  right: 0;
+  height: clamp(370px, 31.5vw, 510px);
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, rgba(0, 0, 0, 0.38) 80%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 58%, rgba(0, 0, 0, 0.38) 80%, transparent 100%);
+}
+
+:root[data-skin='animal'] .island-backdrop.is-auth {
+  top: 0;
+  height: clamp(320px, 33.4vw, 540px);
+}
+
+:root[data-skin='animal'] .island-backdrop-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  display: block;
+  transition: filter 0.35s var(--animal-ease);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .island-backdrop-img {
+  filter: brightness(0.45) contrast(1.14) saturate(1.06) hue-rotate(14deg);
+}
+
+:root[data-skin='animal'] .island-backdrop-stars {
+  position: absolute;
+  inset: 0 0 42% 0;
+  opacity: 0;
+  transition: opacity 0.35s var(--animal-ease);
+  background-image:
+    radial-gradient(1.5px 1.5px at 14% 20%, rgba(255, 250, 220, 0.95), transparent),
+    radial-gradient(1.8px 1.8px at 28% 14%, rgba(255, 250, 220, 0.85), transparent),
+    radial-gradient(1.4px 1.4px at 45% 24%, rgba(255, 250, 220, 0.8), transparent),
+    radial-gradient(2px 2px at 61% 16%, rgba(255, 245, 200, 0.92), transparent),
+    radial-gradient(1.5px 1.5px at 76% 28%, rgba(255, 250, 220, 0.82), transparent),
+    radial-gradient(1.7px 1.7px at 88% 12%, rgba(255, 250, 220, 0.9), transparent);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .island-backdrop-stars {
+  opacity: 1;
+}
+
+/* ============================================================================
+   4. 顶栏导航 & 左上角小树苗 Logo 悬停动态微动效
+   ========================================================================== */
+:root[data-skin='animal'] .ab-nav-wrap {
+  border-bottom: 1.5px solid var(--border-hairline);
+  box-shadow: 0 2px 10px rgba(61, 52, 40, 0.05);
+}
+
+:root[data-skin='animal'] .ab-nav-wrap::before {
+  background: var(--bg-nav);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+:root[data-skin='animal'] .ab-pill .brand-text strong,
+:root[data-skin='animal'] .auth-brand .brand-text strong {
+  font-weight: 800;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+/* 小树苗悬停微动效：轻弹 + 左右叶片错峰舒展 + 闪烁星芒 */
+:root[data-skin='animal'] .brand-sprout {
+  overflow: visible;
+  flex-shrink: 0;
+  transform-origin: 16px 26px;
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-skin='animal'] .brand-sprout .sprout-stem {
+  transform-origin: 16px 25.5px;
+}
+
+:root[data-skin='animal'] .brand-sprout .leaf-left {
+  transform-origin: 16px 17px;
+}
+
+:root[data-skin='animal'] .brand-sprout .leaf-right {
+  transform-origin: 16px 16px;
+}
+
+:root[data-skin='animal'] .brand-sprout .sprout-sparkle {
+  opacity: 0;
+  transform-origin: center;
+  transform: scale(0.4) translateY(3px);
+  transition: opacity 0.2s ease, transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-skin='animal'] .brand:hover .brand-sprout,
+:root[data-skin='animal'] .auth-brand:hover .brand-sprout {
+  animation: animalSproutBounce 0.72s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-skin='animal'] .brand:hover .brand-sprout .leaf-left,
+:root[data-skin='animal'] .auth-brand:hover .brand-sprout .leaf-left {
+  animation: animalLeafLeft 0.72s ease-in-out;
+}
+
+:root[data-skin='animal'] .brand:hover .brand-sprout .leaf-right,
+:root[data-skin='animal'] .auth-brand:hover .brand-sprout .leaf-right {
+  animation: animalLeafRight 0.72s ease-in-out;
+}
+
+:root[data-skin='animal'] .brand:hover .brand-sprout .sprout-sparkle,
+:root[data-skin='animal'] .auth-brand:hover .brand-sprout .sprout-sparkle {
+  opacity: 1;
+  transform: scale(1) translateY(-1px);
+  animation: animalSparkleTwinkle 1.1s ease-in-out infinite;
+}
+
+@keyframes animalSproutBounce {
+  0% { transform: scale(1, 1) rotate(0deg); }
+  22% { transform: scale(1.12, 0.88) rotate(-4deg); }
+  48% { transform: scale(0.95, 1.12) translateY(-2px) rotate(5deg); }
+  72% { transform: scale(1.04, 0.97) rotate(-2.5deg); }
+  100% { transform: scale(1, 1) rotate(0deg); }
+}
+
+@keyframes animalLeafLeft {
+  0%, 100% { transform: rotate(0deg); }
+  30% { transform: rotate(-14deg); }
+  65% { transform: rotate(8deg); }
+}
+
+@keyframes animalLeafRight {
+  0%, 100% { transform: rotate(0deg); }
+  30% { transform: rotate(16deg); }
+  65% { transform: rotate(-7deg); }
+}
+
+@keyframes animalSparkleTwinkle {
+  0%, 100% { opacity: 0.95; transform: scale(1) translateY(-1px); }
+  50% { opacity: 0.45; transform: scale(0.75) translateY(-3px); }
+}
+
+:root[data-skin='animal'] .ab-nav-item {
+  border: 1.5px solid transparent;
+  font-weight: 650;
+  color: var(--ink-soft);
+  transition: all 0.2s var(--animal-ease);
+}
+
+:root[data-skin='animal'] .ab-nav-item:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+  transform: translateY(-1px);
+}
+
+:root[data-skin='animal'] .ab-nav-item.on {
+  background: var(--accent-soft);
+  color: var(--green);
+  border-color: var(--accent-border);
+  font-weight: 750;
+}
+
+:root[data-skin='animal'] .ab-nav-item.on .ab-nav-icon {
+  color: var(--green);
+}
+
+:root[data-skin='animal'] .ab-auto-menu,
+:root[data-skin='animal'] .ab-mobile-tools-menu,
+:root[data-skin='animal'] .ab-mobile-auto-menu {
+  border-radius: 18px;
+  border: 1.5px solid var(--border-hairline);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+}
+
+:root[data-skin='animal'] .ab-auto-option {
+  border-radius: 12px;
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .ab-auto-option.on {
+  background: var(--accent-soft);
+  color: var(--green);
+}
+
+:root[data-skin='animal'] .ab-cmd-btn {
+  border-radius: 50px;
+  background: var(--fill-field);
+  border: 1.5px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .ab-cmd-btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+:root[data-skin='animal'] .ab-cmd-kbd {
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--muted);
+}
+
+:root[data-skin='animal'] .ab-icon-btn {
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  color: var(--ink-soft);
+}
+
+:root[data-skin='animal'] .ab-icon-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--ink);
+}
+
+:root[data-skin='animal'] .ab-icon-btn.on,
+:root[data-skin='animal'] .ab-icon-btn.on:hover {
+  color: var(--accent);
+}
+
+/* ============================================================================
+   5. 页头（实底柔云奶白胶囊背托：彻底避免 Chromium backdrop-filter 在蓝天背景上产生文字/图标白底方块）
+   ========================================================================== */
+:root[data-skin='animal'] .page-head > div:first-child {
+  padding: 6px 15px 6px 12px;
+  border-radius: 18px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+  box-shadow: 0 4px 14px rgba(26, 98, 128, 0.10);
+}
+
+:root[data-skin='animal'] .dash-page-head > .dash-head-inline {
+  padding: 6px 15px 6px 12px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+  box-shadow: 0 4px 14px rgba(26, 98, 128, 0.10);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .page-head > div:first-child,
+:root[data-skin='animal'][data-theme='dark'] .dash-page-head > .dash-head-inline {
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.30);
+}
+
+:root[data-skin='animal'] .page-head h1,
+:root[data-skin='animal'] .page-head p,
+:root[data-skin='animal'] .dash-head-time {
+  background: transparent !important;
+}
+
+:root[data-skin='animal'] .page-head h1 {
+  font-weight: 800;
+  color: var(--ink);
+}
+
+:root[data-skin='animal'] .page-head h1::before,
+:root[data-skin='animal'] .title-bar {
+  width: 5px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, #7cd670 0%, #4fa849 100%);
+}
+
+:root[data-skin='animal'] .unified-pill {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 50px;
+  color: var(--ink-soft);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-skin='animal'] .unified-pill:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+  transform: translateY(-1.5px);
+}
+
+/* 总览页「实例状态 / 最近事件」区块标题：桌面端采用透明裸字与经典主题保持一致，避免与下方大卡产生双盒脱节 */
+:root[data-skin='animal'] .dash-section-head {
+  padding: 2px 4px;
+  margin-left: 0;
+  margin-right: 0;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+/* ============================================================================
+   6. 统一亮奶白大卡、缝线内框 & 3D 燕尾折叠丝带（流量全景 / 费用预测）
+   ========================================================================== */
+:root[data-skin='animal'] .card:not(.dns-row),
+:root[data-skin='animal'] .stat,
+:root[data-skin='animal'] .modal,
+:root[data-skin='animal'] .drawer,
+:root[data-skin='animal'] .settings-body,
+:root[data-skin='animal'] .settings-actions,
+:root[data-skin='animal'] .cmd-dialog,
+:root[data-skin='animal'] .dns-list.dns-table-list {
+  background: var(--bg-surface) !important;
+  border: 1.5px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+}
+
+/* 弹窗 / 抽屉 / 指令面板用实底不透视，保证文字高清晰 */
+:root[data-skin='animal'] .modal,
+:root[data-skin='animal'] .drawer,
+:root[data-skin='animal'] .cmd-dialog {
+  background: var(--bg-surface) !important;
+  border: 2px solid var(--border-hairline);
+  box-shadow: var(--shadow-pop);
+}
+
+:root[data-skin='animal'] .telemetry-grid {
+  padding-top: 8px;
+}
+
+/* 两张总览大卡：溢出可见让 3D 丝带完整浮出上缘，内圈铺极轻虚线缝线 */
+:root[data-skin='animal'] .deck-card.has-animal-ribbon {
+  overflow: visible !important;
+  padding-top: 24px;
+}
+
+:root[data-skin='animal'] .deck-card.has-animal-ribbon::after,
+:root[data-skin='animal'] .auth-card::after {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  border-radius: 18px;
+  border: 1.5px dashed var(--border-dashed);
+  pointer-events: none;
+}
+
+:root[data-skin='animal'] .deck-card {
+  top: 0;
+  transition: top 0.22s var(--animal-ease), border-color 0.2s ease, box-shadow 0.22s ease;
+}
+
+:root[data-skin='animal'] .deck-card:hover {
+  top: -2px;
+  transform: none;
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-3);
+}
+
+/* 燕尾折叠丝带（对齐 animal-island-ui Title：不给文字套 3D 透视旋转，字迹锐利清晰） */
+:root[data-skin='animal'] .animal-ribbon {
+  position: absolute;
+  top: -14px;
+  left: 22px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 15px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: 0.04em;
+  border-radius: 8px;
+  background: var(--ribbon-a-face);
+  box-shadow: 0 3px 9px rgba(61, 140, 56, 0.24);
+  text-shadow: 0 1px 1.5px rgba(36, 88, 32, 0.28);
+}
+
+:root[data-skin='animal'] .animal-ribbon::before,
+:root[data-skin='animal'] .animal-ribbon::after {
+  content: '';
+  position: absolute;
+  top: 5px;
+  width: 11px;
+  height: 19px;
+  background: var(--ribbon-a-fold);
+  z-index: -1;
+}
+
+:root[data-skin='animal'] .animal-ribbon::before {
+  left: -8px;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 35% 50%);
+}
+
+:root[data-skin='animal'] .animal-ribbon::after {
+  right: -8px;
+  clip-path: polygon(0 0, 100% 0, 65% 50%, 100% 100%, 0 100%);
+}
+
+:root[data-skin='animal'] .animal-ribbon.is-honey {
+  background: var(--ribbon-b-face);
+  color: #5b3b09;
+  text-shadow: none;
+  box-shadow: 0 3px 9px rgba(221, 152, 48, 0.24);
+}
+
+:root[data-skin='animal'] .animal-ribbon.is-honey::before,
+:root[data-skin='animal'] .animal-ribbon.is-honey::after {
+  background: var(--ribbon-b-fold);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .animal-ribbon.is-honey {
+  color: #fff8e6;
+}
+
+/* 总览双卡大数字与绿色胶囊同行对齐（字号/字重与经典主题 .hero-num 保持一致：24px / 750） */
+:root[data-skin='animal'] .deck-card .hero-metric-line {
+  align-items: center;
+  gap: 9px;
+  margin-top: 0;
+}
+
+:root[data-skin='animal'] .deck-card .chip-subtle {
+  background: var(--accent-soft);
+  color: var(--green);
+  border: 1px solid var(--accent-border);
+  font-weight: 700;
+  padding: 2px 10px;
+}
+
+:root[data-skin='animal'] .chart-safety-tag {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-soft);
+}
+
+:root[data-skin='animal'] .tray-wrapper {
+  border-top: 1px dashed var(--border-dashed);
+}
+
+:root[data-skin='animal'] .card-foot {
+  border-top: 1px dashed var(--border-dashed);
+}
+
+:root[data-skin='animal'] .host-mini-card {
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 15px;
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .host-mini-card:hover {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-skin='animal'] .cost-strip {
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 15px;
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .cost-strip:hover {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-1);
+}
+
+/* ============================================================================
+   7. 按钮体系（采用 animal-island-ui 轻盈扁平圆胶囊风格，无厚重 3D 硬底）
+   ========================================================================== */
+:root[data-skin='animal'] .btn {
+  border-radius: 50px;
+  font-weight: 600;
+  border-width: 1.5px;
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+  color: var(--ink-soft);
+  box-shadow: var(--shadow-1);
+  transition: transform 0.2s var(--animal-ease), box-shadow 0.2s var(--animal-ease), background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+:root[data-skin='animal'] .btn.sm,
+:root[data-skin='animal'] .btn.icon {
+  border-radius: 50px;
+}
+
+:root[data-skin='animal'] .btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+  color: var(--ink);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(61, 52, 40, 0.08);
+}
+
+:root[data-skin='animal'] .btn:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-skin='animal'] .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Primary 主按钮：对齐小草嫩芽绿渐变，轻盈柔光圆胶囊（去厚重底边） */
+:root[data-skin='animal'] .btn.primary:not(:disabled) {
+  --btn-bg: var(--accent-grad);
+  --btn-border: transparent;
+  background: var(--accent-grad);
+  border-color: transparent;
+  color: #fffefa !important;
+  text-shadow: 0 1px 1px rgba(24, 72, 22, 0.22);
+  box-shadow: 0 2px 8px -2px rgba(70, 166, 65, 0.36);
+  transition: transform 0.2s var(--animal-ease), box-shadow 0.2s var(--animal-ease), border-color 0.16s ease;
+}
+
+:root[data-skin='animal'] .btn.primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #6dcb63 0%, #4db148 100%);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px -2px rgba(70, 166, 65, 0.44);
+}
+
+:root[data-skin='animal'] .btn.primary:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: 0 1px 4px rgba(82, 180, 77, 0.28);
+}
+
+:root[data-skin='animal'] .btn.primary.sm:not(:disabled) {
+  box-shadow: 0 2px 6px -2px rgba(82, 180, 77, 0.32);
+}
+
+:root[data-skin='animal'] .btn.primary.sm:hover:not(:disabled) {
+  box-shadow: 0 3px 10px -2px rgba(82, 180, 77, 0.40);
+}
+
+:root[data-skin='animal'] .btn.primary.sm:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: 0 1px 4px rgba(82, 180, 77, 0.24);
+}
+
+/* Ghost 图标按钮 */
+:root[data-skin='animal'] .btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .btn.ghost:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  box-shadow: none;
+}
+
+/* 危险确认按钮（弹窗删除等） */
+:root[data-skin='animal'] .btn.danger:not(:disabled) {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 32%, transparent);
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 18%, transparent);
+  border-color: color-mix(in srgb, var(--red) 46%, transparent);
+  box-shadow: none;
+}
+
+/* 可关机按钮：沿用用户定案「静止素底红框红字，悬停填浅红底」 */
+:root[data-skin='animal'] .btn.power-stop:not(:disabled) {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--red) 34%, transparent);
+  color: var(--red);
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .btn.power-stop:hover:not(:disabled) {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 48%, transparent);
+  color: var(--red);
+  transform: translateY(-1px);
+  box-shadow: none;
+}
+
+/* 琥珀警告色按钮（如探针「重置令牌」） */
+:root[data-skin='animal'] .btn.warn:not(:disabled) {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 34%, transparent);
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .btn.warn:hover:not(:disabled) {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 18%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 50%, transparent);
+  box-shadow: none;
+}
+
+/* 费用分析「目标上限」按钮激活态 */
+:root[data-skin='animal'] .cost-target-wrap .btn.is-active,
+:root[data-skin='animal'] .cost-target-wrap .btn.is-active:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--green);
+}
+
+/* 禁用态统一：柔和暖灰底 + 淡暖灰字 + 无 3D 阴影 */
+:root[data-skin='animal'] .btn:disabled,
+:root[data-skin='animal'] .btn.primary:disabled,
+:root[data-skin='animal'] .btn.power-stop:disabled,
+:root[data-skin='animal'] .btn.danger:disabled,
+:root[data-skin='animal'] .btn.warn:disabled {
+  background: var(--fill-subtle);
+  border-color: var(--border-hairline);
+  color: var(--muted-soft) !important;
+  box-shadow: none;
+  transform: none;
+}
+
+/* ============================================================================
+   8. 输入框、下拉、分段控件 & 开关（暖黄 #ffcc00 焦点环 + 动森圆润 Switch）
+   ========================================================================== */
+:root[data-skin='animal'] .input,
+:root[data-skin='animal'] .select,
+:root[data-skin='animal'] .textarea {
+  background-color: var(--fill-field);
+  border: 2px solid var(--border-hairline);
+  border-radius: 16px;
+  color: var(--ink);
+  font-weight: 500;
+  transition: border-color 0.2s var(--animal-ease), box-shadow 0.2s var(--animal-ease), background-color 0.2s ease;
+}
+
+:root[data-skin='animal'] .select:not(.provider-trigger):not(.bind-trigger) {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23725d42' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 12px;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .select:not(.provider-trigger):not(.bind-trigger) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a6bcc4' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+/* DDNS 自绘下拉触发器与弹出菜单：紧凑 1px 边 + 去除背景重复箭头 + 暖色浮层 */
+:root[data-skin='animal'] .select.provider-trigger,
+:root[data-skin='animal'] .select.bind-trigger {
+  border-width: 1px;
+  border-radius: 999px;
+  background-image: none !important;
+}
+
+:root[data-skin='animal'] .bind-menu,
+:root[data-skin='animal'] .provider-menu {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 16px;
+  box-shadow: var(--shadow-pop);
+}
+
+:root[data-skin='animal'] .bind-section {
+  border-top: 1px dashed var(--border-dashed);
+}
+
+:root[data-skin='animal'] .input:hover:not(:disabled),
+:root[data-skin='animal'] .select:hover:not(:disabled),
+:root[data-skin='animal'] .textarea:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+:root[data-skin='animal'] .input:focus,
+:root[data-skin='animal'] .input:focus-visible,
+:root[data-skin='animal'] .select:focus,
+:root[data-skin='animal'] .select:focus-visible,
+:root[data-skin='animal'] .textarea:focus,
+:root[data-skin='animal'] .textarea:focus-visible {
+  outline: none;
+  border-color: var(--animal-focus);
+  box-shadow: 0 0 0 3px var(--animal-focus-ring);
+  background-color: var(--bg-elevated);
+}
+
+/* 分段控件（圆润奶油药丸槽 + 薄荷青绿选中药丸，辨识度清晰且切换无抖动） */
+:root[data-skin='animal'] .segmented,
+:root[data-skin='animal'] .deck-seg {
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 50px;
+  padding: 3px;
+}
+
+:root[data-skin='animal'] .segmented button,
+:root[data-skin='animal'] .deck-seg-btn {
+  border-radius: 50px;
+  border: 1.5px solid transparent;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+:root[data-skin='animal'] .segmented button.on,
+:root[data-skin='animal'] .deck-seg-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--green);
+  box-shadow: 0 2px 6px rgba(82, 180, 77, 0.14);
+  font-weight: 800;
+}
+
+:root[data-skin='animal'] .deck-toggle-btn {
+  border-radius: 50px;
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border-hairline);
+  color: var(--ink-soft);
+  font-weight: 700;
+}
+
+:root[data-skin='animal'] .deck-toggle-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--green);
+}
+
+/* Switch 开关（动森规范：1px 轨道 + 精确居中无外影滑块 + 嫩芽绿开启态） */
+:root[data-skin='animal'] .switch {
+  box-sizing: border-box;
+  background: #e4dac5;
+  border: 1px solid #d5c7ab;
+  box-shadow: inset 0 1px 3px rgba(114, 93, 66, 0.16);
+  transition: background-color 0.22s var(--animal-ease), border-color 0.22s var(--animal-ease);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .switch {
+  background: #384952;
+  border-color: #4b616c;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-skin='animal'] .switch.on,
+:root[data-skin='animal'] .switch[aria-checked='true'] {
+  background: var(--accent);
+  border-color: var(--accent-3d);
+  box-shadow: inset 0 1px 3px rgba(56, 126, 52, 0.24);
+}
+
+:root[data-skin='animal'] .switch::after {
+  box-sizing: border-box;
+  top: 50%;
+  left: 2px;
+  width: 17px;
+  height: 17px;
+  transform: translate(0, -50%);
+  background: #fffefa;
+  border: 1.5px solid #d2c4a8;
+  box-shadow: none !important;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .switch::after {
+  background: #f4f7f5;
+  border-color: #526873;
+}
+
+:root[data-skin='animal'] .switch.on::after,
+:root[data-skin='animal'] .switch[aria-checked='true']::after {
+  transform: translate(17px, -50%);
+  background: #fffefa;
+  border-color: var(--accent-3d);
+}
+
+/* 换 IP 等步骤条统一使用主题薄荷青绿 */
+:root[data-skin='animal'] .eip-step.on {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+:root[data-skin='animal'] .eip-step.on .eip-step-num {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+:root[data-skin='animal'] .eip-step.done .eip-step-num {
+  background: var(--accent-soft);
+  color: var(--green);
+}
+
+:root[data-skin='animal'] .switch:focus-visible {
+  outline: 2px solid var(--animal-focus);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   9. 胶囊徽章、IP/ID 贴纸标签 & 糖果斜纹进度条
+   ========================================================================== */
+:root[data-skin='animal'] .badge {
+  border-radius: 50px;
+  font-weight: 700;
+}
+
+:root[data-skin='animal'] .badge.green {
+  color: #3d8c38;
+  background: #eaf8e6;
+  border: 1.5px solid #b4e3ac;
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .badge.green .dot {
+  background: #5ec056;
+  --dot-pulse-rgb: 94, 192, 86;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .badge.green {
+  color: #8ce382;
+  background: rgba(111, 209, 103, 0.17);
+  border-color: rgba(111, 209, 103, 0.38);
+}
+
+:root[data-skin='animal'][data-theme='dark'] .badge.green .dot {
+  background: #76d46c;
+  --dot-pulse-rgb: 118, 212, 108;
+}
+
+:root[data-skin='animal'] .badge.gray,
+:root[data-skin='animal'] .badge-shift.gray {
+  color: var(--muted);
+  background: var(--panel-inset);
+  border: 1.5px solid var(--line);
+}
+
+:root[data-skin='animal'] .badge.gray .dot {
+  background: var(--muted-soft);
+}
+
+:root[data-skin='animal'] .site-tag {
+  border-radius: 50px;
+  font-weight: 700;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1.5px solid var(--accent-border);
+}
+
+:root[data-skin='animal'] .site-tag.intl {
+  color: var(--blue);
+  background: var(--blue-soft);
+  border-color: color-mix(in srgb, var(--blue) 32%, transparent);
+}
+
+/* IP / 域名 / 实例 ID 贴纸胶囊（统一实线暖边，与 DDNS 域名/IP 胶囊及实例 ID 胶囊保持一致） */
+:root[data-skin='animal'] .addr-chip,
+:root[data-skin='animal'] .dns-chip {
+  background: var(--panel-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: 50px;
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .meta-line code,
+:root[data-skin='animal'] .inst-id {
+  background: var(--panel-inset);
+  border-color: var(--border-hairline);
+  border-radius: 8px;
+  color: var(--muted);
+}
+
+:root[data-skin='animal'] .server-table-sub,
+:root[data-skin='animal'] .gm-inst-id {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--muted);
+}
+
+/* 实例管理 8 列表格：收紧横向内边距与紧凑胶囊，确保常见桌面屏整表完整展示、不出现底部横向滚动条 */
+@media (min-width: 821px) {
+  :root[data-skin='animal'] .server-table th,
+  :root[data-skin='animal'] .server-table td {
+    padding: 9px 7px;
+  }
+
+  :root[data-skin='animal'] .server-table th:first-child,
+  :root[data-skin='animal'] .server-table td:first-child {
+    padding-left: 12px;
+  }
+
+  :root[data-skin='animal'] .server-table th:last-child,
+  :root[data-skin='animal'] .server-table td:last-child {
+    padding-right: 12px;
+  }
+
+  :root[data-skin='animal'] .server-table td.server-table-cost {
+    padding-right: 26px;
+  }
+
+  :root[data-skin='animal'] .server-table .badge,
+  :root[data-skin='animal'] .server-table .site-tag,
+  :root[data-skin='animal'] .server-table .addr-chip,
+  :root[data-skin='animal'] .server-table .btn.sm {
+    border-width: 1px;
+    font-weight: 600;
+  }
+}
+
+/* 当班胶囊（换班小草嫩芽绿 / 均衡天空蓝，深浅模式均显式覆盖防回退旧翡翠绿） */
+:root[data-skin='animal'] .slot-top .duty-tag,
+:root[data-skin='animal'] .slot-side .duty-tag,
+:root[data-skin='animal'] .inst-owner-line .duty-tag,
+:root[data-skin='animal'] .gm-inst-name .duty-tag,
+:root[data-skin='animal'][data-theme='dark'] .slot-top .duty-tag,
+:root[data-skin='animal'][data-theme='dark'] .slot-side .duty-tag,
+:root[data-skin='animal'][data-theme='dark'] .inst-owner-line .duty-tag,
+:root[data-skin='animal'][data-theme='dark'] .gm-inst-name .duty-tag {
+  color: #ffffff;
+  background: linear-gradient(135deg, #74cf69 0%, #4ba946 100%);
+  border-radius: 50px;
+  font-weight: 700;
+}
+
+:root[data-skin='animal'] .duty-tag.duty-tag-balance,
+:root[data-skin='animal'][data-theme='dark'] .duty-tag.duty-tag-balance {
+  color: #ffffff;
+  background: linear-gradient(135deg, #69bafa 0%, #4a9be8 100%);
+}
+
+/* 糖果斜纹进度条（嫩芽绿 / 蜂蜜橙 / 珊瑚红） */
+:root[data-skin='animal'] .meter-track,
+:root[data-skin='animal'] .meter-bar {
+  height: 9px;
+  border-radius: 50px;
+  background: #f1e9d8;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .meter-track,
+:root[data-skin='animal'][data-theme='dark'] .meter-bar {
+  background: #33444d;
+}
+
+:root[data-skin='animal'] .meter-fill {
+  border-radius: 50px;
+  background-color: #64c25c !important;
+  background-image: repeating-linear-gradient(
+    -55deg,
+    rgba(255, 255, 255, 0.30) 0px,
+    rgba(255, 255, 255, 0.30) 6px,
+    transparent 6px,
+    transparent 12px
+  ) !important;
+}
+
+:root[data-skin='animal'] .meter-fill.warn {
+  background-color: #f7a640 !important;
+}
+
+:root[data-skin='animal'] .meter-fill.danger {
+  background-color: #e46453 !important;
+}
+
+:root[data-skin='animal'] .meter-mark {
+  background: var(--border-strong);
+}
+
+/* 费用分析预算微进度条 & 各类状态圆点/竖条：统一使用亮嫩芽主题绿 --accent（不落回深文字绿 --green） */
+:root[data-skin='animal'] .cost-budget-bar {
+  background: #f1e9d8;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .cost-budget-bar {
+  background: #33444d;
+}
+
+:root[data-skin='animal'] .cost-budget-bar > span.is-ok,
+:root[data-skin='animal'] .provider-dot.on,
+:root[data-skin='animal'] .about-latest.latest .about-dot,
+:root[data-skin='animal'] .np-pill.is-ok .np-dot,
+:root[data-skin='animal'] .group-member-row.is-duty:not(.is-bal)::before,
+:root[data-skin='animal'] .dash-section-dot.is-instances {
+  background: var(--accent);
+}
+
+/* 联合换班时间轴（糖果嫩芽绿斜纹） */
+:root[data-skin='animal'] .timeline-seg:not(.is-gap) {
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg-subtle));
+}
+
+:root[data-skin='animal'] .timeline-seg.duty {
+  background-color: #64c25c;
+  background-image: repeating-linear-gradient(
+    -55deg,
+    rgba(255, 255, 255, 0.28) 0px,
+    rgba(255, 255, 255, 0.28) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+  box-shadow: 0 0 10px -2px rgba(82, 180, 77, 0.42);
+}
+
+/* ============================================================================
+   10. 实例卡片、表格、托管组、设置页、弹窗与抽屉细节打磨
+   ========================================================================== */
+:root[data-skin='animal'] .card.server-card {
+  background: var(--icard-stop-bg) !important;
+  border: 1.5px solid var(--icard-stop-bd) !important;
+  box-shadow: var(--shadow-1) !important;
+}
+
+:root[data-skin='animal']:not([data-theme='dark']) .card.server-card:not(.is-live) {
+  --bg-subtle: #ede4d1;
+  --fill-subtle: #ede4d1;
+  --panel-inset: #ede4d1;
+  --line: #dfd2b8;
+  --border-hairline: #dfd2b8;
+}
+
+:root[data-skin='animal'] .card.server-card.is-live {
+  background: var(--icard-run-bg) !important;
+  border-color: var(--icard-run-bd) !important;
+  box-shadow: var(--shadow-2) !important;
+}
+
+:root[data-skin='animal'] .card.server-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent-border) !important;
+  box-shadow: var(--shadow-2) !important;
+}
+
+:root[data-skin='animal'] .card.server-card.is-live:hover {
+  transform: translateY(-3px);
+  border-color: var(--accent-border) !important;
+  box-shadow: var(--shadow-3) !important;
+}
+
+:root[data-skin='animal'] .cost-row:not(.compact) {
+  border-radius: 14px;
+  border: 1.5px solid var(--line);
+  background: var(--panel-inset);
+}
+
+/* 表格头与全站统一的 1px 细虚线行分隔（按各组件真实边框方位精确覆盖，绝不叠线或变粗） */
+:root[data-skin='animal'] .inst-table thead th,
+:root[data-skin='animal'] .server-table thead th,
+:root[data-skin='animal'] .dns-list-head,
+:root[data-skin='animal'] .cost-head,
+:root[data-skin='animal'] .cost-line-head,
+:root[data-skin='animal'] .np-head,
+:root[data-skin='animal'] .np-line-head {
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-weight: 800;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+/* 总览 · 实例状态表（仅桌面端使用 border-top 细虚线，手机端拆成独立小卡不受影响） */
+@media (min-width: 821px) {
+  :root[data-skin='animal'] .inst-table tbody td {
+    border-top: 1px dashed var(--border-dashed) !important;
+    border-bottom: 0 !important;
+  }
+
+  :root[data-skin='animal'] .inst-table tbody tr:first-child td {
+    border-top: 0 !important;
+  }
+}
+
+/* 实例管理表（仅桌面端使用虚线行分隔，手机 <=700px 拆成竖排卡片时不给字段行加虚线） */
+@media (min-width: 701px) {
+  :root[data-skin='animal'] .server-table tbody td {
+    border-bottom: 1px dashed var(--border-dashed) !important;
+  }
+
+  :root[data-skin='animal'] .server-table tbody tr:last-child td {
+    border-bottom: 0 !important;
+  }
+}
+
+/* 托管组成员行、事件列表、网络探测子行、设置开关行（使用 border-bottom） */
+:root[data-skin='animal'] .group-member-row,
+:root[data-skin='animal'] .event,
+:root[data-skin='animal'] .np-row,
+:root[data-skin='animal'] .toggle-row {
+  border-bottom: 1px dashed var(--border-dashed) !important;
+}
+
+:root[data-skin='animal'] .group-member-row:last-child,
+:root[data-skin='animal'] .event:last-child,
+:root[data-skin='animal'] .np-row:last-child,
+:root[data-skin='animal'] .toggle-row:last-child {
+  border-bottom: 0 !important;
+}
+
+/* 设置分组分隔线（使用 border-top） */
+:root[data-skin='animal'] .switch-group + .switch-group {
+  border-top: 1px dashed var(--border-dashed) !important;
+}
+
+/* 费用分析明细行（仅桌面端表格态使用虚线分隔；<=820px 拆成独立圆角卡片保持全实线外框） */
+@media (min-width: 821px) {
+  :root[data-skin='animal'] .cost-line + .cost-line {
+    border-top: 1px dashed var(--border-dashed) !important;
+  }
+
+  :root[data-skin='animal'] .cost-line-head + .cost-line {
+    border-top: 0 !important;
+  }
+}
+
+/* 动态 DNS 与网络探测桌面表格行（手机端为独立卡片，只在桌面端使用细虚线行分隔） */
+@media (min-width: 821px) {
+  :root[data-skin='animal'] .dns-table-list .dns-row,
+  :root[data-skin='animal'] .dns-table-list .dns-row.is-live,
+  :root[data-skin='animal'] .np-line {
+    border-bottom: 1px dashed var(--border-dashed) !important;
+  }
+
+  :root[data-skin='animal'] .dns-table-list .dns-row:last-child,
+  :root[data-skin='animal'] .dns-table-list .dns-row.is-live:last-child,
+  :root[data-skin='animal'] .np-line:last-child {
+    border-bottom: 0 !important;
+  }
+}
+
+:root[data-skin='animal'] .inst-table tbody tr:hover,
+:root[data-skin='animal'] .server-table tbody tr:hover,
+:root[data-skin='animal'] .group-member-row:hover {
+  background: var(--bg-subtle);
+}
+
+/* 设置页侧栏 & 子标签：采用 animal-island-ui Tabs 轻盈胶囊激活态（无厚重 3D 底边） */
+:root[data-skin='animal'] .settings-nav {
+  top: 76px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 20px;
+  box-shadow: var(--shadow-2);
+  padding: 8px;
+}
+
+:root[data-skin='animal'] .settings-nav button {
+  border-radius: 50px;
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .settings-nav button.on {
+  background: var(--accent-grad);
+  color: #fffefa !important;
+  font-weight: 650;
+  box-shadow: 0 2px 8px -2px rgba(82, 180, 77, 0.34);
+}
+
+:root[data-skin='animal'] .sub-tabs {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+  border-radius: 50px;
+  padding: 4px;
+}
+
+:root[data-skin='animal'] .sub-tabs button {
+  border-radius: 50px;
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .sub-tabs button.on {
+  background: var(--accent-grad);
+  color: #fffefa !important;
+  font-weight: 650;
+  box-shadow: 0 2px 8px -2px rgba(82, 180, 77, 0.30);
+}
+
+/* 图表提示框 */
+:root[data-skin='animal'] .chart-tooltip {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-pop);
+}
+
+/* 弹窗底栏、详情抽屉、指令面板、事件筛选与暖色细滚动条 */
+:root[data-skin='animal'] .modal-head,
+:root[data-skin='animal'] .drawer-head {
+  border-bottom: 1px dashed var(--border-dashed);
+}
+
+:root[data-skin='animal'] .modal-foot {
+  background: var(--bg-subtle);
+  border-top: 1px dashed var(--border-dashed);
+}
+
+:root[data-skin='animal'] .nd-meta-strip,
+:root[data-skin='animal'] .probe-fold {
+  border-color: var(--border-hairline);
+  border-radius: 16px;
+}
+
+:root[data-skin='animal'] .events-filter-pill {
+  border-radius: 50px;
+  border-color: var(--border-hairline);
+  background: var(--bg-surface);
+  font-weight: 600;
+}
+
+:root[data-skin='animal'] .events-filter-pill.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--green);
+}
+
+:root[data-skin='animal'] .cmd-item.active,
+:root[data-skin='animal'] .cmd-item:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+  border-radius: 12px;
+}
+
+/* 暖香槟极简滚动条（仅动森皮肤） */
+:root[data-skin='animal'] ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+:root[data-skin='animal'] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:root[data-skin='animal'] ::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+:root[data-skin='animal'] ::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-soft);
+}
+
+/* 右下角动作提示 Toast：与旧主题同款左侧语义竖条 + 动森奶油胶囊质感（竖条内收圆角，不与大圆角冲突裁切） */
+:root[data-skin='animal'] .toast {
+  border-radius: 16px;
+  padding: 10px 16px 10px 23px;
+  background: var(--bg-surface);
+  color: var(--ink);
+  border: 1.5px solid var(--border-hairline);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  box-shadow: var(--shadow-pop);
+}
+
+:root[data-skin='animal'] .toast::before {
+  left: 11px;
+  top: 9px;
+  bottom: 9px;
+  width: 3.5px;
+  height: auto;
+  border-radius: 999px;
+  transform: none;
+  background: var(--accent);
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .toast.success {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+}
+
+:root[data-skin='animal'] .toast.error {
+  background: var(--bg-surface);
+  border-color: color-mix(in srgb, var(--red) 42%, var(--border-hairline));
+}
+
+:root[data-skin='animal'] .toast.error::before {
+  background: var(--red);
+  box-shadow: none;
+}
+
+:root[data-skin='animal'] .toast.info {
+  background: var(--bg-surface);
+  border-color: color-mix(in srgb, var(--blue) 38%, var(--border-hairline));
+}
+
+:root[data-skin='animal'] .toast.info::before {
+  background: var(--blue);
+  box-shadow: none;
+}
+
+/* 登录 / 初始化页（海岛明信片质感；去掉瓷白主题科技网格线，深色模式显式阻断 craft-theme 冷灰蓝覆写） */
+:root[data-skin='animal'] .auth {
+  position: relative;
+  overflow: hidden;
+}
+
+:root[data-skin='animal'] .auth::after {
+  display: none !important;
+  opacity: 0 !important;
+}
+
+:root[data-skin='animal'][data-theme='dark'] .auth {
+  --bg: #1d272c;
+  --panel: #26333a;
+  --panel-solid: #26333a;
+  --panel-soft: #2e3d45;
+  --panel-inset: #2e3d45;
+  --ink: #f4efe4;
+  --ink-soft: #ddd7cc;
+  --muted: #a6bcc4;
+  --muted-soft: #859da6;
+  --line: #3a4d57;
+  --line-strong: #4e6673;
+  --accent: #6fd167;
+  --accent-2: #58ba52;
+  --accent-grad: linear-gradient(135deg, #68cc60 0%, #47a342 100%);
+  --accent-soft: rgba(111, 209, 103, 0.16);
+  --accent-ring: rgba(111, 209, 103, 0.36);
+  --red: #f58173;
+  --red-soft: rgba(245, 129, 115, 0.16);
+}
+
+:root[data-skin='animal'] .auth-card {
+  position: relative;
+  z-index: 2;
+  background: var(--bg-surface) !important;
+  border: 2px solid var(--border-hairline) !important;
+  border-radius: 26px !important;
+  box-shadow: var(--shadow-pop) !important;
+}
+
+/* ============================================================================
+   11. 手机端适配（同步暖奶油独立卡、底部导航栏与海岛背景比例，绝不出现双层套娃框）
+   ========================================================================== */
+@media (max-width: 820px) {
+  :root[data-skin='animal'] .island-backdrop {
+    top: 53px;
+    height: 260px;
+  }
+
+  :root[data-skin='animal'] .dash-section-head {
+    width: fit-content;
+    margin-left: 0;
+    margin-right: 0;
+    padding: 5px 14px 5px 11px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1.5px solid var(--border-hairline);
+    box-shadow: var(--shadow-1);
+  }
+
+  :root[data-skin='animal'][data-theme='dark'] .dash-section-head {
+    background: var(--bg-surface);
+    border-color: var(--border-hairline);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.26);
+  }
+
+  /* 恢复手机端拆卡容器透明无框，避免双层套娃 */
+  :root[data-skin='animal'] .card.inst-list,
+  :root[data-skin='animal'] .dns-list.dns-table-list {
+    overflow: visible !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+
+  :root[data-skin='animal'] .inst-table tbody tr {
+    background: var(--icard-stop-bg) !important;
+    border-color: var(--icard-stop-bd) !important;
+    box-shadow: var(--shadow-1) !important;
+    border-style: solid !important;
+  }
+
+  :root[data-skin='animal'] .inst-table tbody tr.is-live {
+    background: var(--icard-run-bg) !important;
+    border-color: var(--icard-run-bd) !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  :root[data-skin='animal'] .mobile-kpi-card {
+    background: var(--bg-surface) !important;
+    border: 1.5px solid var(--border-hairline) !important;
+    border-radius: 20px !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  :root[data-skin='animal'] .ab-tabbar {
+    background: var(--bg-surface);
+    border-top: 1.5px solid var(--border-hairline);
+  }
+
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-disabled,
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-no_probe,
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-idle,
+  :root[data-skin='animal']:not([data-theme='dark']) .dns-table-list .dns-row:not(.is-live) {
+    --bg-subtle: #ede4d1;
+    --fill-subtle: #ede4d1;
+    --panel-inset: #ede4d1;
+    --line: #dfd2b8;
+    --border-hairline: #dfd2b8;
+  }
+
+  :root[data-skin='animal'] .dns-table-list .dns-row,
+  :root[data-skin='animal'] .np-line.is-disabled,
+  :root[data-skin='animal'] .np-line.is-no_probe,
+  :root[data-skin='animal'] .np-line.is-idle {
+    border-style: solid !important;
+  }
+}

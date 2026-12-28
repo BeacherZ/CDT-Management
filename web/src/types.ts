@@ -379,9 +379,13 @@ export type Overview = {
 /** 外观：存在后端，light / dark 固定，system 才跟随客户端系统主题 */
 export type ThemeMode = 'light' | 'dark' | 'system'
 
+/** 界面风格：animal（动森海岛，默认）/ classic（经典瓷白） */
+export type SkinMode = 'animal' | 'classic'
+
 export type Settings = {
   admin_username: string
   theme: ThemeMode
+  skin?: SkinMode
   privacy_mask?: boolean
   timezone: string
   /** 面板对外的根地址，给流量探针拼一键命令用；留空按当前访问地址自动判断 */

@@ -1745,10 +1745,10 @@ def register(app: FastAPI) -> None:
             if api_gb <= 0:
                 default_offset_gb = "0"
             else:
-                bumped = probe.bump_fourth_decimal(api_gb)
+                bumped = probe.bump_third_decimal(api_gb)
                 if quota_gb > 0 and api_gb <= quota_gb and bumped > quota_gb:
                     bumped = quota_gb
-                default_offset_gb = f"{bumped:.4f}"
+                default_offset_gb = f"{bumped:.3f}"
         return {
             "ok": True,
             "server_id": int(server["id"]),
@@ -1782,7 +1782,7 @@ def register(app: FastAPI) -> None:
         signature = (
             int(report["rx"]),
             int(report["tx"]),
-            round(float(report.get("offset_gb") or 0), 4),
+            round(float(report.get("offset_gb") or 0), 3),
             None
             if server.get("traffic_api_gb") is None
             else round(float(server.get("traffic_api_gb") or 0), 4),
@@ -2264,6 +2264,8 @@ def register(app: FastAPI) -> None:
             # 外观：light / dark / system，实测值存在 settings 表里。
             # 未配置（老版本升级上来的库）默认「跟随系统」，不再写死浅色
             "theme": config.get("theme") or "system",
+            # 界面风格：classic（经典瓷白，默认） / animal（动森海岛）
+            "skin": config.get("skin") if config.get("skin") in ("animal", "classic") else "classic",
             # 隐私打码：实例 ID / IP / 域名以 * 脱敏，默认关闭
             "privacy_mask": config.get("privacy_mask") == "1",
             "timezone": config.get("timezone"),
@@ -2367,6 +2369,12 @@ def register(app: FastAPI) -> None:
             if text not in ("light", "dark", "system"):
                 raise ValueError("外观只能是 light / dark / system")
             updates["theme"] = text
+        skin = payload.get("skin")
+        if skin is not None:
+            text = str(skin).strip()
+            if text not in ("animal", "classic"):
+                raise ValueError("界面风格只能是 animal / classic")
+            updates["skin"] = text
         put_bool("privacy_mask", payload.get("privacy_mask"))
         if payload.get("traffic_threshold_pct") is not None:
             percent = _as_int(payload["traffic_threshold_pct"], "流量阈值百分比")

@@ -84,8 +84,9 @@ function makeDraft(settings: Settings): SettingsDraft {
   draft.bark.basic_password = ''
   // 1.2.6 及以前没有这个字段，补 0 让输入框保持受控
   if (!draft.reconcile_offset) draft.reconcile_offset = '0'
-  // 老后端 / 老配置没有 theme：默认跟随系统，别让分段控件空着
+  // 老后端 / 老配置没有 theme / skin：默认跟随系统 + 经典瓷白
   if (draft.theme !== 'dark' && draft.theme !== 'light') draft.theme = 'system'
+  if (draft.skin !== 'classic' && draft.skin !== 'animal') draft.skin = 'classic'
   return draft
 }
 
@@ -205,9 +206,11 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
     // 外观（主题 / 皮肤）变了就要整页刷新：皮肤是整份前端 bundle + favicon，
     // 主题防闪脚本也只在页面加载时跑一次，光改 state 看不到新标签图标
     const oldTheme = settings.theme
+    const oldSkin = settings.skin ?? 'classic'
     try {
       await post('/api/v1/settings', {
         theme: form.theme,
+        skin: form.skin ?? 'classic',
         timezone: form.timezone,
         public_url: form.public_url,
         traffic_threshold_pct: Number(form.traffic_threshold_pct),
@@ -265,7 +268,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
       // 密码不回显：保存成功后清空，否则密码框一直是「有输入」状态，
       // 明明已经保存完了，切页还会被判成有未保存的改动
       setNewPassword('')
-      if (form.theme !== oldTheme) {
+      if (form.theme !== oldTheme || (form.skin ?? 'classic') !== oldSkin) {
         onSaved('设置已保存，正在刷新页面…')
         window.setTimeout(() => window.location.reload(), 120)
       } else {
@@ -677,6 +680,20 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                   <span className="section-sub">存在后端；仅「跟随系统」会随客户端变化</span>
                 </div>
                 <div className="field">
+                  <label>界面风格</label>
+                  <Segmented
+                    value={form.skin ?? 'classic'}
+                    options={[
+                      { value: 'classic', label: '经典瓷白' },
+                      { value: 'animal', label: '动森海岛' },
+                    ]}
+                    onChange={(value) => patch((draft) => (draft.skin = value))}
+                  />
+                  <div className="hint">
+                    默认「经典瓷白」。配置保存在后端，换浏览器、换设备都保持一致（顶栏也可一键切换）。
+                  </div>
+                </div>
+                <div className="field" style={{ marginTop: 12 }}>
                   <label>深浅模式</label>
                   <Segmented
                     value={form.theme}
@@ -688,8 +705,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                     onChange={(value) => patch((draft) => (draft.theme = value))}
                   />
                   <div className="hint">
-                    默认跟随系统。选「浅色 / 深色」就固定下来，换浏览器、换电脑都不变；只有
-                    「跟随系统」才会随客户端系统的深浅色切换。改完点保存生效。
+                    默认跟随系统。选「浅色 / 深色」会保存在后端，换浏览器、换设备都保持一致（顶栏也可一键切换）；仅「跟随系统」随客户端系统切换。
                   </div>
                 </div>
               </>

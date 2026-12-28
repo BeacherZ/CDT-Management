@@ -835,27 +835,51 @@ API_GB="$(printf '%s' "$API_GB" | tr -d ' \t\r\n')"
 API_AT="$(cfg_get api_at)"
 case "$API_AT" in ''|*[!0-9]*) API_AT=0 ;; esac
 
-# 默认校准值：截断到小数点后四位再给第四位直接 +1（如 3.710746... -> 3.7108），
-# 保证不因截断或浮点误差刚校完就低于接口值。优先用面板下发的 default_offset_gb，
-# 老版本面板没下发时本地用纯字符串十进制算法兜底（零浮点误差）。
-bump_fourth_gb() {
+# 向上进位到小数点后三位（纯字符串十进制算法，零浮点误差）：
+# 交互展示接口读数用，确保与默认校准值（+0.001）始终对齐 3 位小数。
+ceil_third_gb() {
+  awk -v s="${1:-}" 'BEGIN{
+    if (s == "" || s + 0 <= 0) { print "0.000"; exit }
+    if (index(s, "e") || index(s, "E")) s = sprintf("%.9f", s + 0)
+    n = split(s, p, ".")
+    ip = (p[1] == "" ? 0 : p[1] + 0)
+    frac = (n >= 2 ? p[2] : "")
+    fp3 = substr(frac "000", 1, 3)
+    rest = (length(frac) > 3 ? substr(frac, 4) : "")
+    extra = (rest ~ /[1-9]/ ? 1 : 0)
+    val = ip * 1000 + (fp3 + 0) + extra
+    printf "%.3f", val / 1000
+  }'
+}
+
+# 默认校准值：向上进位到小数点后三位再 +0.001 GB（不管第 4 位是多少都保底领先 1 MB，
+# 如 3.710 -> 3.711、3.7101 -> 3.712、17.7499 -> 17.751），避免刚校完就被百 KB 级
+# 后台抖动追平。优先用面板下发的 default_offset_gb，老版本面板没下发时本地兜底。
+bump_third_gb() {
   awk -v s="${1:-}" 'BEGIN{
     if (s == "" || s + 0 <= 0) { print "0"; exit }
     if (index(s, "e") || index(s, "E")) s = sprintf("%.9f", s + 0)
     n = split(s, p, ".")
     ip = (p[1] == "" ? 0 : p[1] + 0)
-    fp = (n >= 2 ? p[2] : "") "0000"
-    fp = substr(fp, 1, 4)
-    val = ip * 10000 + (fp + 0) + 1
-    printf "%.4f", val / 10000
+    frac = (n >= 2 ? p[2] : "")
+    fp3 = substr(frac "000", 1, 3)
+    rest = (length(frac) > 3 ? substr(frac, 4) : "")
+    extra = (rest ~ /[1-9]/ ? 1 : 0)
+    val = ip * 1000 + (fp3 + 0) + extra + 1
+    printf "%.3f", val / 1000
   }'
 }
 
+API_GB_SHOW=""
+if [ -n "$API_GB" ]; then
+  API_GB_SHOW="$(ceil_third_gb "$API_GB")"
+fi
+
 API_DEFAULT_GB="$(cfg_get default_offset_gb | tr -d ' \t\r\n')"
 if [ -z "$API_DEFAULT_GB" ] && [ -n "$API_GB" ]; then
-  API_DEFAULT_GB="$(bump_fourth_gb "$API_GB")"
+  API_DEFAULT_GB="$(bump_third_gb "$API_GB")"
   if awk -v a="$API_GB" -v d="$API_DEFAULT_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && a<=q && d>q)}'; then
-    API_DEFAULT_GB="$QUOTA"
+    API_DEFAULT_GB="$(awk -v q="$QUOTA" 'BEGIN{printf "%.3f", q}')"
   fi
 fi
 
@@ -1116,7 +1140,7 @@ ask_offset() {
     step "校准本月用量（等你输入）"
   fi
   if [ -n "$API_GB" ]; then
-    say "  接口读数 ${API_GB} GB（本池合计 · ${USE_NOTE} · $(api_age "$API_AT")）"
+    say "  接口读数 ${API_GB_SHOW:-$API_GB} GB（本池合计 · ${USE_NOTE} · $(api_age "$API_AT")）"
     say "  本月计费流量（GB），回车 = ${API_DEFAULT_GB}（后续接口值高于探针值，心跳会自动向上补差）"
   elif [ -n "$cur" ]; then
     say "  本月计费流量（GB，${USE_NOTE}），回车 = 保留当前 ${cur_total:-$cur}"
@@ -1133,7 +1157,7 @@ ask_offset() {
     fi
     ans="$(printf '%s' "$ans" | tr -d ' \t\r')"
     if [ -z "$ans" ]; then
-      # 回车直接用「接口值第四位 +1」：比原值略高 0~0.0001 GB，避免刚校完就低于接口值。
+      # 回车直接用「接口值向上进位到第 3 位再 +0.001」：保底领先 1 MB（[0.001, 0.002) GB），避免小抖动反复触发修正。
       # 同池多机时接口是合计值，可能超过本机配额 —— 那就退回保留原值。
       if [ -n "$API_DEFAULT_GB" ] && ! awk -v o="$API_DEFAULT_GB" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
         OFFSET="$API_DEFAULT_GB"
@@ -1141,14 +1165,14 @@ ask_offset() {
       else
         if [ -n "$API_GB" ]; then
           say ""
-          warn "接口读数 ${API_GB} GB 超过本机配额 ${QUOTA} GB（同池多机合计），请手填本机${USE_SHORT}"
+          warn "接口读数 ${API_GB_SHOW:-$API_GB} GB 超过本机配额 ${QUOTA} GB（同池多机合计），请手填本机${USE_SHORT}"
         fi
         if [ -n "$cur" ]; then OFFSET="$cur"; fi
       fi
       break
     fi
     case "$ans" in
-      *[!0-9.]*) say ""; warn "要填数字，单位 GB，例如 12.5"; tries=$((tries + 1)); continue ;;
+      *[!0-9.]*|*.*.*|.) say ""; warn "要填数字，单位 GB，例如 12.5"; tries=$((tries + 1)); continue ;;
     esac
     over=0
     if awk -v q="$QUOTA" 'BEGIN{exit !(q>0)}'; then
@@ -1201,20 +1225,20 @@ if [ "$OFFSET_SET" -eq 0 ]; then
     if [ -n "$KEPT" ] && [ "$KEPT_KIND" != "diff" ]; then
       KEPT="$(awk -v t="$KEPT" -v b="$BASE_GB" 'BEGIN{
         v = t - b
-        if (v <= 0) { printf "0.0000"; exit }
-        u = int(v * 10000 - 1e-9)
-        if (u < v * 10000 - 1e-9) u++
-        printf "%.4f", u / 10000
+        if (v <= 0) { printf "0.000"; exit }
+        u = int(v * 1000 - 1e-9)
+        if (u < v * 1000 - 1e-9) u++
+        printf "%.3f", u / 1000
       }')"
     fi
   fi
   if [ "$INSTALLED" -eq 1 ]; then
     # 重跑安装脚本：已经装过，修正值沿用现行账本，只问一句要不要改。
     # 原来的做法是「本月填过就直接沿用、不追问」，用户想改只能自己记得加 --offset。
-    # 账本里存的是差额，展示给人看要换回「本月已用量」，否则他看到 1.31 会以为没生效。
+    # 账本里存的是差额，展示给人看要换回「本月已用量」（交互统一 3 位小数），否则他看到 1.31 会以为没生效。
     KEPT_TOTAL=""
     if [ -n "$KEPT" ]; then
-      KEPT_TOTAL="$(awk -v o="$KEPT" -v b="$BASE_GB" 'BEGIN{printf "%.2f", o + b}')"
+      KEPT_TOTAL="$(awk -v o="$KEPT" -v b="$BASE_GB" 'BEGIN{printf "%.3f", o + b}')"
     fi
     if ask_yes "${USE_NAME} ${KEPT_TOTAL:-未设} GB，要改吗？（y = 改，回车 = 不改）"; then
       ask_offset "$KEPT" "$KEPT_TOTAL" || true
@@ -1230,7 +1254,7 @@ fi
 # 修正值必须是数字，且不能超过配额：单机用量不可能超过整包额度，超了就是填错了。
 # 两件事分开校验 —— 混在一起报「超过配额」会把人带偏。
 case "$OFFSET" in
-  ''|*[!0-9.]*) die "修正值必须是数字（单位 GB），当前：$OFFSET" ;;
+  ''|*[!0-9.]*|*.*.*|.) die "修正值必须是数字（单位 GB），当前：$OFFSET" ;;
 esac
 if ! awk -v o="$OFFSET" -v q="$QUOTA" 'BEGIN{exit !(o<=q)}'; then
   die "填的 ${OFFSET} GB 超过配额 ${QUOTA} GB，请填本机${USE_SHORT}"
@@ -1243,17 +1267,17 @@ fi
 normalize_offset() {
   OFFSET_TOTAL="$OFFSET"
   if [ "$OFFSET_IS_TOTAL" -eq 1 ]; then
-    # 差额向上取整到 0.0001 GB，确保 base + offset >= OFFSET_TOTAL，不因四舍五入掉回接口值以下
+    # 差额向上取整到 0.001 GB，确保 base + offset >= OFFSET_TOTAL，不因四舍五入掉回接口值以下
     OFFSET="$(awk -v t="$OFFSET_TOTAL" -v b="$BASE_GB" 'BEGIN{
       v = t - b
-      if (v <= 0) { printf "0.0000"; exit }
-      u = int(v * 10000 - 1e-9)
-      if (u < v * 10000 - 1e-9) u++
-      printf "%.4f", u / 10000
+      if (v <= 0) { printf "0.000"; exit }
+      u = int(v * 1000 - 1e-9)
+      if (u < v * 1000 - 1e-9) u++
+      printf "%.3f", u / 1000
     }')"
   else
     # 回车保留的旧差值：已用量要加回 vnstat 已记的部分，只用于提示
-    OFFSET_TOTAL="$(awk -v o="$OFFSET" -v b="$BASE_GB" 'BEGIN{printf "%.4f", o + b}')"
+    OFFSET_TOTAL="$(awk -v o="$OFFSET" -v b="$BASE_GB" 'BEGIN{printf "%.3f", o + b}')"
   fi
 }
 normalize_offset
@@ -1651,7 +1675,7 @@ if [ "$OK" = "true" ]; then
   # 则会在下月 offset 归零时凭空掉下去。
   NEWBASE="$(printf '%s' "$RESP" | jq -r '.base_gb // 0')"
   NEWPEAK="$(awk -v a="$PEAK" -v b="$NEWBASE" 'BEGIN{print (b>a?b:a)}')"
-  # 服务端检测到 API 值高于探针值时，会按「API 第四位 +1」计算新补差并随回执下发，
+  # 服务端检测到 API 值高于探针值时，会按「API 向上进位到第三位再 +0.001 GB（保底领先 1 MB）」计算新补差并随回执下发，
   # 这里同步写回本地 state.json，确保后续新增流量从修正后的基线继续累加，并累计本月次数。
   WRITE_OFFSET="$OFFSET"
   WRITE_AUTO_CNT="$AUTO_CNT"

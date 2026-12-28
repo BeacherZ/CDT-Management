@@ -1,7 +1,70 @@
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { Hand, HeartPulse, Repeat, Scale, X } from 'lucide-react'
+import islandBackdropUrl from '../assets/island-backdrop.jpg'
 import type { OwnerKind } from '../owners'
 import { poolName, poolOf } from '../regions'
+
+/* -------------------------------------------------------------- 动森海岛风专属品牌嫩芽 & 全景背景 */
+
+export function SproutLogo({
+  size = 30,
+  className = '',
+}: {
+  size?: number
+  className?: string
+}) {
+  return (
+    <svg
+      className={`brand-sprout ${className}`.trim()}
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      fill="none"
+      aria-hidden="true"
+    >
+      <ellipse cx="16" cy="26.5" rx="9" ry="3.4" fill="#7c563a" />
+      <g className="sprout-stem">
+        <path d="M16 25.5V15" stroke="#4d8f44" strokeWidth="2.6" strokeLinecap="round" />
+        <path
+          className="leaf-left"
+          d="M16 17C16 11 10 8 6.5 10.5C5.5 14.5 10.5 18 16 17Z"
+          fill="#6cc764"
+          stroke="#4b8f44"
+          strokeWidth="1.5"
+        />
+        <path
+          className="leaf-right"
+          d="M16 16C16 9.5 22.5 6.5 26 9.5C27 13.8 21.5 17.2 16 16Z"
+          fill="#82dc74"
+          stroke="#4b8f44"
+          strokeWidth="1.5"
+        />
+      </g>
+      <path
+        className="sprout-sparkle"
+        d="M7.5 3.5L8.2 5.4L10 6L8.2 6.6L7.5 8.5L6.8 6.6L5 6L6.8 5.4Z"
+        fill="#ffc857"
+      />
+      <path
+        className="sprout-sparkle"
+        d="M25.5 2L26 3.5L27.5 4L26 4.5L25.5 6L25 4.5L23.5 4L25 3.5Z"
+        fill="#6cc764"
+      />
+    </svg>
+  )
+}
+
+export function IslandBackdrop({ auth = false }: { auth?: boolean }) {
+  return (
+    <div
+      className={`island-backdrop skin-animal-only${auth ? ' is-auth' : ''}`}
+      aria-hidden="true"
+    >
+      <img className="island-backdrop-img" src={islandBackdropUrl} alt="" />
+      <div className="island-backdrop-stars" />
+    </div>
+  )
+}
 
 /* -------------------------------------------------------------- 徽章 */
 

@@ -249,7 +249,7 @@ export default function ProbeCard({
 
           {commands.install && (
             <div className="hint">
-              {'安装/重跑时会交互修正一次本月已用量（回车默认填入面板接口值）。'}
+              {'首次安装回车即可按接口值校准；后续心跳会在必要的时候自动向上补差。'}
             </div>
           )}
 

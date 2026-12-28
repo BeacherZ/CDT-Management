@@ -478,7 +478,7 @@ export default function ServersView({
                       </button>
                     )}
                     <button
-                      className={`btn sm ${running ? 'danger' : 'primary'}`}
+                      className={`btn sm ${running ? 'power-stop' : 'primary'}`}
                       title={server.eip?.pending ? '正在更换 IP，请稍候' : lockHint}
                       disabled={locked || busy || server.eip?.pending}
                       aria-disabled={refreshing || undefined}
@@ -693,7 +693,7 @@ function ServerTable({
                       <Trash2 size={13} style={{ color: 'var(--red)' }} />
                     </button>
                     <button
-                      className={`btn sm ${running ? 'danger' : 'primary'}`}
+                      className={`btn sm ${running ? 'power-stop' : 'primary'}`}
                       title={server.eip?.pending ? '正在更换 IP，请稍候' : ownerActionHint(owner, running)}
                       disabled={locked || busy || server.eip?.pending}
                       aria-disabled={refreshing || undefined}

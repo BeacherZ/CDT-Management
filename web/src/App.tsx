@@ -13,6 +13,7 @@ import {
   LogOut,
   Moon,
   MoreHorizontal,
+  Palette,
   Radio,
   RefreshCw,
   Repeat,
@@ -54,11 +55,11 @@ import CostView from './components/CostView'
 import NetProbeView from './components/NetProbeView'
 import CommandPalette from './components/CommandPalette'
 import NodeDetailModal from './components/NodeDetailModal'
-import { Badge, Modal, OwnerIcon } from './components/ui'
+import { Badge, IslandBackdrop, Modal, OwnerIcon, SproutLogo } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { dnsProviderLabel } from './dnsProviders'
 import { syncClock } from './time'
-import { applyTheme, resolveTheme, watchSystemTheme } from './theme'
+import { applySkin, applyTheme, resolveSkin, resolveTheme, watchSystemTheme } from './theme'
 import { PrivacyProvider } from './privacy'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
@@ -176,6 +177,11 @@ export default function App() {
   const [busyKeepalive, setBusyKeepalive] = useState<number | null>(null)
   const [stale, setStale] = useState(false)
   const [resolvedDark, setResolvedDark] = useState(false)
+  const [skin, setSkin] = useState<'animal' | 'classic'>(() =>
+    typeof document !== 'undefined' && document.documentElement.dataset.skin === 'animal'
+      ? 'animal'
+      : 'classic',
+  )
   const [privacyMode, setPrivacyMode] = useState(false)
   const polling = useRef<number | null>(null)
   const pollingBusy = useRef(false)
@@ -242,6 +248,17 @@ export default function App() {
       setResolvedDark(next === 'dark')
     })
   }, [phase, settings?.theme])
+
+  useEffect(() => {
+    if (phase !== 'ready') {
+      const domSkin = document.documentElement.dataset.skin === 'animal' ? 'animal' : 'classic'
+      setSkin(domSkin)
+      return
+    }
+    const nextSkin = resolveSkin(settings?.skin)
+    applySkin(nextSkin)
+    setSkin(nextSkin)
+  }, [phase, settings?.skin])
 
   useEffect(() => {
     if (phase !== 'ready') return
@@ -340,14 +357,34 @@ export default function App() {
   }, [phase])
 
   async function toggleQuickTheme() {
-    const next = resolvedDark ? 'light' : 'dark'
+    const next: 'light' | 'dark' = resolvedDark ? 'light' : 'dark'
     applyTheme(next)
     setResolvedDark(next === 'dark')
-    setSettings((cur) => (cur ? { ...cur, theme: next } : cur))
+    setSettings((cur) => {
+      const updated = cur ? { ...cur, theme: next } : cur
+      settingsRef.current = updated
+      return updated
+    })
     try {
       await post('/api/v1/settings', { theme: next })
     } catch {
-      // 后端保存失败不打断当前视觉切换
+      toast('深浅模式保存到后端失败，请稍后重试', 'error')
+    }
+  }
+
+  async function toggleQuickSkin() {
+    const next: 'animal' | 'classic' = skin === 'animal' ? 'classic' : 'animal'
+    applySkin(next)
+    setSkin(next)
+    setSettings((cur) => {
+      const updated = cur ? { ...cur, skin: next } : cur
+      settingsRef.current = updated
+      return updated
+    })
+    try {
+      await post('/api/v1/settings', { skin: next })
+    } catch {
+      toast('界面风格保存到后端失败，请稍后重试', 'error')
     }
   }
 
@@ -983,7 +1020,8 @@ export default function App() {
             title="回到总览"
             onClick={() => goTo('dashboard')}
           >
-            <div className="brand-mark">
+            <SproutLogo size={30} className="skin-animal-only" />
+            <div className="brand-mark skin-classic-only">
               <Repeat size={18} />
             </div>
             <div className="brand-text">
@@ -1098,6 +1136,24 @@ export default function App() {
 
               <button
                 type="button"
+                className="ab-icon-btn"
+                data-tip={
+                  skin === 'animal'
+                    ? '切换经典瓷白风格'
+                    : '切换动森海岛风格'
+                }
+                aria-label={
+                  skin === 'animal'
+                    ? '切换经典瓷白风格'
+                    : '切换动森海岛风格'
+                }
+                onClick={() => void toggleQuickSkin()}
+              >
+                <Palette size={15} />
+              </button>
+
+              <button
+                type="button"
                 className={`ab-icon-btn${privacyMode ? ' on' : ''}`}
                 data-tip={privacyMode ? '关闭隐私打码' : '开启隐私打码'}
                 aria-label={privacyMode ? '关闭隐私打码' : '开启隐私打码'}
@@ -1169,6 +1225,20 @@ export default function App() {
                   <button
                     type="button"
                     role="menuitem"
+                    className="ab-auto-option"
+                    onClick={() => {
+                      setMobileToolsOpen(false)
+                      void toggleQuickSkin()
+                    }}
+                  >
+                    <Palette size={14} className="ab-auto-icon" />
+                    <span className="ab-auto-label">
+                      {skin === 'animal' ? '切换经典瓷白' : '切换动森海岛'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     className={`ab-auto-option${privacyMode ? ' on' : ''}`}
                     onClick={() => {
                       setMobileToolsOpen(false)
@@ -1208,6 +1278,9 @@ export default function App() {
           </div>
         </header>
       </div>
+
+      {/* 海岛全景背景（动森皮肤下藏于页头与上方卡片之后，保持原排版一丝不变） */}
+      <IslandBackdrop />
 
       {/* 居中宽画布 */}
       <main className="ab-canvas">
@@ -1461,11 +1534,13 @@ export default function App() {
         open={cmdOpen}
         overview={overview}
         isDark={resolvedDark}
+        skin={skin}
         onClose={() => setCmdOpen(false)}
         onNavigate={goTo}
         onSelectServer={(s) => setDetailServerId(s.id)}
         onReconcile={() => void reconcile()}
         onToggleTheme={() => void toggleQuickTheme()}
+        onToggleSkin={() => void toggleQuickSkin()}
       />
 
       {serverDialog.open && (

@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_UP
 import hashlib
 import logging
 import math
@@ -406,22 +406,23 @@ def compute(
     return guarded, base, ""
 
 
-def bump_fourth_decimal(value: float) -> float:
-    """截断到小数点后四位，再将第四位直接 +1（如 3.710746... -> 3.7108，3.7100 -> 3.7101）。
+def bump_third_decimal(value: float) -> float:
+    """向上进位到小数点后三位后再 +0.001 GB（保底领先 1 MB，区间 [0.001, 0.002) GB）。
 
-    仅在 value > 0 时上抬；0 值保持 0.0，避免空实例平白多出 0.0001 GB。
+    示例：3.710 -> 3.711，3.7101 -> 3.712，17.7499 -> 17.751。
+    仅在 value > 0 时上抬；0 值保持 0.0，避免空实例平白多出 0.001 GB。
     """
     if value <= 0 or not math.isfinite(value):
         return 0.0
-    d = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
-    return float(d + Decimal("0.0001"))
+    d = Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_UP)
+    return float(d + Decimal("0.001"))
 
 
-def _ceil_4(value: float) -> float:
-    """向上取整到小数点后四位（0.0001 GB），确保 base + offset >= target 不会回落到 API 以下。"""
+def _ceil_3(value: float) -> float:
+    """向上取整到小数点后三位（0.001 GB），确保 base + offset >= target 不会回落到 API 以下。"""
     if value <= 0 or not math.isfinite(value):
         return 0.0
-    return math.ceil(value * 10000.0 - 1e-9) / 10000.0
+    return math.ceil(value * 1000.0 - 1e-9) / 1000.0
 
 
 def auto_calibrate(
@@ -430,7 +431,7 @@ def auto_calibrate(
     base_gb: float,
     stamp: int,
 ) -> tuple[float, float] | None:
-    """当官方 API 池值高于探针读数时，按「API 小数点后第四位 +1」自动上修探针值与补差。
+    """当官方 API 池值高于探针读数时，按「API 向上进位到小数点后三位再 +0.001 GB（保底领先 1 MB）」自动上修探针值与补差。
 
     返回 (new_probe_gb, new_offset_gb)；不满足条件或命中保护护栏时返回 None。
 
@@ -468,13 +469,13 @@ def auto_calibrate(
     if quota > 0 and api_value > quota:
         return None
 
-    target = bump_fourth_decimal(api_value)
+    target = bump_third_decimal(api_value)
     if quota > 0 and target > quota:
         target = quota
     if target <= probe_gb:
         return None
 
-    new_offset = _ceil_4(max(0.0, target - base_gb))
+    new_offset = _ceil_3(max(0.0, target - base_gb))
     if quota > 0 and new_offset > quota:
         return None
 
@@ -517,7 +518,7 @@ def apply(
             prev_val = None
         if prev_val is None or abs(new_value - prev_val) >= 5e-5:
             log.info(
-                "探针读数低于接口值，自动修正补差：server=%s probe=%.4f->%.4f api=%s offset=%.4f->%.4f",
+                "探针读数低于接口值，自动修正补差：server=%s probe=%.3f->%.3f api=%s offset=%.3f->%.3f",
                 server.get("id"),
                 value,
                 new_value,
@@ -535,15 +536,15 @@ def apply(
     receipt: dict[str, Any] = {
         "ok": True,
         "month": cdt_month(stamp),
-        "probe_gb": round(value, 4),
+        "probe_gb": round(value, 3),
         # 不含修正值的那份，脚本拿它回填账本 —— 账本里存修正值的话，
         # 下个月一翻页、offset 归零，读数会凭空掉下去。
-        "base_gb": round(base, 4),
-        "api_gb": None if api_value is None else round(api_value, 4),
-        "used_gb": None if used is None else round(used, 4),
+        "base_gb": round(base, 3),
+        "api_gb": None if api_value is None else round(api_value, 3),
+        "used_gb": None if used is None else round(used, 3),
     }
     if synced_offset is not None:
-        receipt["sync_offset_gb"] = round(synced_offset, 4)
+        receipt["sync_offset_gb"] = round(synced_offset, 3)
         receipt["auto_calibrated"] = True
     return receipt
 

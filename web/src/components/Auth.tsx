@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, KeyRound, LoaderCircle, LockKeyhole, Repeat, TriangleAlert, UserCog } from 'lucide-react'
 import { post } from '../api'
+import { IslandBackdrop, SproutLogo } from './ui'
 
 type Props = {
   mode: 'setup' | 'login'
@@ -59,9 +60,11 @@ export default function Auth({ mode, brand, onDone }: Props) {
 
   return (
     <div className="auth">
+      <IslandBackdrop auth />
       <form className="card auth-card" onSubmit={submit}>
         <div className="auth-brand">
-          <div className="brand-mark">
+          <SproutLogo size={38} className="skin-animal-only" />
+          <div className="brand-mark skin-classic-only">
             <Repeat size={18} />
           </div>
           <div className="brand-text">

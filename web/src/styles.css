@@ -4386,12 +4386,13 @@ input[type='number']::-webkit-inner-spin-button {
   position: relative;
   min-width: 190px;
   max-width: 330px;
-  padding: 10px 14px 10px 15px;
+  padding: 10px 16px 10px 23px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-strong);
   background: var(--panel-solid);
   color: var(--ink);
   font-size: 13px;
+  font-weight: 500;
   box-shadow: var(--shadow-3);
   overflow: hidden;
   animation: toast-in 260ms var(--ease-snap);
@@ -4400,10 +4401,11 @@ input[type='number']::-webkit-inner-spin-button {
 .toast::before {
   content: '';
   position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
+  left: 11px;
+  top: 9px;
+  bottom: 9px;
+  width: 3.5px;
+  border-radius: 999px;
   background: var(--accent);
 }
 

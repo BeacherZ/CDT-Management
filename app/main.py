@@ -54,15 +54,25 @@ def create_app() -> FastAPI:
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         def _boot_script() -> str:
-            """把后端真实主题设置注入 index.html，首屏直接用它，避免刷新时深浅色闪一下。"""
+            """把后端真实主题与界面风格注入 index.html，首屏直接用它，避免刷新时闪变。"""
             try:
                 config = repo.get_settings()
                 theme = config.get("theme") or "system"
                 if theme not in ("light", "dark", "system"):
                     theme = "system"
+                skin = config.get("skin") or "classic"
+                if skin not in ("animal", "classic"):
+                    skin = "classic"
             except Exception:
                 theme = "system"
-            return "<script>window.__BOOT_THEME__=" + json.dumps(theme) + ";</script>"
+                skin = "classic"
+            return (
+                "<script>window.__BOOT_THEME__="
+                + json.dumps(theme)
+                + ";window.__BOOT_SKIN__="
+                + json.dumps(skin)
+                + ";</script>"
+            )
 
         @app.get("/{full_path:path}")
         def spa(full_path: str):  # noqa: ANN202

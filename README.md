@@ -8,21 +8,21 @@
 
 ## 🖥️ 界面预览
 
-浅色 / 深色自适应主题（右上角一键切换，点击查看大图）
+浅色 / 深色自由切换，「经典瓷白 / 动森海岛」双风格（右上角一键切换，点击查看大图）
 
 <p align="center">
-  <a href="docs/screenshots/02-dashboard.png"><img src="docs/screenshots/02-dashboard.png" width="48.2%" align="top" alt="总览（浅色）"></a>
-  <a href="docs/screenshots/03-dashboard-dark.png"><img src="docs/screenshots/03-dashboard-dark.png" width="48.2%" align="top" alt="总览（深色）"></a>
+  <a href="docs/screenshots/02-dashboard.png"><img src="docs/screenshots/02-dashboard.png" width="48.2%" align="top" alt="总览（经典瓷白）"></a>
+  <a href="docs/screenshots/03-dashboard-animal.png"><img src="docs/screenshots/03-dashboard-animal.png" width="48.2%" align="top" alt="总览（动森海岛）"></a>
 </p>
 
 <details>
 <summary>手机端预览（自适应布局，点击展开）</summary>
 
 <p align="center">
-  <a href="docs/screenshots/04-mobile-dashboard.png"><img src="docs/screenshots/04-mobile-dashboard.png" width="23.84%" align="top" alt="手机端总览（浅色）"></a>
-  <a href="docs/screenshots/05-mobile-dashboard-dark.png"><img src="docs/screenshots/05-mobile-dashboard-dark.png" width="23.84%" align="top" alt="手机端总览（深色）"></a>
-  <a href="docs/screenshots/06-mobile-instances.png"><img src="docs/screenshots/06-mobile-instances.png" width="23.84%" align="top" alt="手机端实例管理（浅色）"></a>
-  <a href="docs/screenshots/07-mobile-instances-dark.png"><img src="docs/screenshots/07-mobile-instances-dark.png" width="23.84%" align="top" alt="手机端实例管理（深色）"></a>
+  <a href="docs/screenshots/04-mobile-dashboard.png"><img src="docs/screenshots/04-mobile-dashboard.png" width="23.84%" align="top" alt="手机端总览（经典瓷白）"></a>
+  <a href="docs/screenshots/05-mobile-dashboard-animal.png"><img src="docs/screenshots/05-mobile-dashboard-animal.png" width="23.84%" align="top" alt="手机端总览（动森海岛）"></a>
+  <a href="docs/screenshots/06-mobile-instances.png"><img src="docs/screenshots/06-mobile-instances.png" width="23.84%" align="top" alt="手机端实例管理（经典瓷白）"></a>
+  <a href="docs/screenshots/07-mobile-instances-animal.png"><img src="docs/screenshots/07-mobile-instances-animal.png" width="23.84%" align="top" alt="手机端实例管理（动森海岛）"></a>
 </p>
 
 </details>
@@ -57,13 +57,13 @@
 
 > **怎么装**：实例管理 → 实例卡片右上角「编辑」按钮（铅笔图标）→ 拉到底部的「高级选项 · 流量探针」，生成令牌后复制面板上的安装命令到机器执行。装完 vnstat 每 60 秒上报一次，其数据落盘间隔也会从 5 分钟调到 1 分钟。重装系统后复制同一条命令重跑即可。
 >
-> **流量修正**：vnstat 从安装那一刻才开始记账，之前用掉的它不知道。安装/重跑时按回车即可按接口值校准，脚本会自动扣掉已记部分、只存差额；后续若因延迟结算或开关机导致接口值高于探针值，心跳会自动向上补差并同步回写本机账本（只升不降，不改写 vnstat 真实累计）。
+> **流量修正**：vnstat 从安装那一刻才开始记账，之前用掉的它不知道。首次安装时按回车即可按接口值校准，脚本会自动扣掉已记部分、只存差额；后续若因延迟结算或开关机导致接口值高于探针值，心跳会自动向上补差并同步回写本机账本（只升不降，不改写 vnstat 真实累计）。
 >
 > **判定规则**：接口值与探针值取大；探针 5 分钟没上报，退回按接口值判定。读数明显失真时直接忽略 —— 超过配额 1.5 倍，或接口值已过配额 20% 而探针是它的 3 倍。判定时仍用接口值，保护不会放松。
 >
 > **公网计费口径（自动核对）**：弹性公网 IP 只计出方向，共享带宽取出入较大者；探针安装与心跳会自动向阿里云核对实例当前是否加入共享带宽包并同步口径，无需手工反复切换。
 >
-> **月度重置**：两边都按北京时间自然月，月初不会带上个月的量；安装后打印的「出站 / 入站 / 合计」也是北京时间口径。
+> **月度重置**：两边都按北京时间自然月，月初不会带上个月的量；安装后打印的「计费 / 出站 / 入站」也是北京时间口径。
 >
 > **怎么卸**：复制面板上的卸载命令到机器执行，会停定时任务、删掉本机探针数据、清空面板记录并卸载 vnstat（装探针前本来就有的 vnstat 会保留）。
 >

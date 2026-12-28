@@ -240,7 +240,7 @@ export default function NodeDetailModal({
         <div className="nd-actions">
           <button
             type="button"
-            className="btn sm"
+            className={`btn sm ${running ? 'power-stop' : 'primary'}`}
             disabled={busy || locked}
             title={lockHint}
             onClick={() => onAction(running ? 'stop' : 'start')}
