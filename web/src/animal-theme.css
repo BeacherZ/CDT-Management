@@ -726,7 +726,7 @@
 :root[data-skin='animal'] .btn.primary:not(:disabled) {
   --btn-bg: var(--accent-grad);
   --btn-border: transparent;
-  background: var(--accent-grad);
+  background: var(--accent-grad) border-box;
   border-color: transparent;
   color: #fffefa !important;
   text-shadow: 0 1px 1px rgba(24, 72, 22, 0.22);
@@ -735,7 +735,7 @@
 }
 
 :root[data-skin='animal'] .btn.primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #6dcb63 0%, #4db148 100%);
+  background: linear-gradient(135deg, #6dcb63 0%, #4db148 100%) border-box;
   transform: translateY(-1px);
   box-shadow: 0 4px 12px -2px rgba(70, 166, 65, 0.44);
 }
@@ -1344,17 +1344,17 @@
   }
 }
 
-/* 动态 DNS 与网络探测桌面表格行（手机端为独立卡片，只在桌面端使用细虚线行分隔） */
+/* 动态 DNS 与网络探测桌面表格行（手机端为独立卡片，只在桌面端使用细虚线行分隔；排除表头 .np-line-head 保持实线） */
 @media (min-width: 821px) {
   :root[data-skin='animal'] .dns-table-list .dns-row,
   :root[data-skin='animal'] .dns-table-list .dns-row.is-live,
-  :root[data-skin='animal'] .np-line {
+  :root[data-skin='animal'] .np-line:not(.np-line-head) {
     border-bottom: 1px dashed var(--border-dashed) !important;
   }
 
   :root[data-skin='animal'] .dns-table-list .dns-row:last-child,
   :root[data-skin='animal'] .dns-table-list .dns-row.is-live:last-child,
-  :root[data-skin='animal'] .np-line:last-child {
+  :root[data-skin='animal'] .np-line:not(.np-line-head):last-child {
     border-bottom: 0 !important;
   }
 }
@@ -1381,7 +1381,7 @@
 }
 
 :root[data-skin='animal'] .settings-nav button.on {
-  background: var(--accent-grad);
+  background: var(--accent-grad) border-box;
   color: #fffefa !important;
   font-weight: 650;
   box-shadow: 0 2px 8px -2px rgba(82, 180, 77, 0.34);
@@ -1400,7 +1400,7 @@
 }
 
 :root[data-skin='animal'] .sub-tabs button.on {
-  background: var(--accent-grad);
+  background: var(--accent-grad) border-box;
   color: #fffefa !important;
   font-weight: 650;
   box-shadow: 0 2px 8px -2px rgba(82, 180, 77, 0.30);
@@ -1563,6 +1563,17 @@
 /* ============================================================================
    11. 手机端适配（同步暖奶油独立卡、底部导航栏与海岛背景比例，绝不出现双层套娃框）
    ========================================================================== */
+@media (max-width: 880px) {
+  /* 反向探针在 <=880px 即切换为独立浮动卡片，外层 .cost-table-card 同步去底去框 */
+  :root[data-skin='animal'] .card.cost-table-card:has(.np-table) {
+    overflow: visible !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+}
+
 @media (max-width: 820px) {
   :root[data-skin='animal'] .island-backdrop {
     top: 53px;
@@ -1580,14 +1591,21 @@
     box-shadow: none;
   }
 
-  /* 恢复手机端拆卡容器透明无框，避免双层套娃 */
+  /* 恢复手机端拆卡容器透明无框，避免双层套娃与直角白底外露 */
   :root[data-skin='animal'] .card.inst-list,
-  :root[data-skin='animal'] .dns-list.dns-table-list {
+  :root[data-skin='animal'] .dns-list.dns-table-list,
+  :root[data-skin='animal'] .card.cost-table-card:has(.cost-table-list) {
     overflow: visible !important;
     background: transparent !important;
     border: 0 !important;
     border-radius: 0 !important;
     box-shadow: none !important;
+  }
+
+  :root[data-skin='animal'] .cost-line,
+  :root[data-skin='animal'] .cost-line + .cost-line {
+    border: 1.5px solid var(--border-hairline) !important;
+    box-shadow: var(--shadow-2) !important;
   }
 
   :root[data-skin='animal'] .inst-table tbody tr {

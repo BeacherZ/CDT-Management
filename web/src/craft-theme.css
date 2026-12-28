@@ -188,7 +188,7 @@ body::before,
 
 .ab-pill .brand-mark,
 .auth-brand .brand-mark {
-  background: var(--accent-grad) !important;
+  background: var(--accent-grad) border-box !important;
   box-shadow: 0 3px 10px rgba(37, 99, 235, 0.24) !important;
   border: 1px solid rgba(255, 255, 255, 0.16);
   transition: transform 0.3s var(--spring), box-shadow 0.22s ease;
@@ -958,12 +958,14 @@ body::before,
 .btn.primary {
   --btn-bg: var(--accent-grad);
   --btn-border: transparent;
+  background-origin: border-box;
+  background-clip: border-box;
   color: #FFFFFF !important;
   box-shadow: 0 3px 10px rgba(37, 99, 235, 0.24);
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: var(--accent-grad);
+  background: var(--accent-grad) border-box;
   transform: translateY(-1.5px) scale(1.015);
   box-shadow: 0 6px 18px rgba(37, 99, 235, 0.30);
 }
@@ -2428,14 +2430,14 @@ body::before,
     align-items: start !important;
     gap: 8px 10px !important;
     padding: 12px 13px !important;
-    border: 1px solid var(--border-subtle) !important;
+    border: 1px solid var(--border-hairline) !important;
     border-radius: var(--radius-lg) !important;
     background: var(--bg-surface) !important;
     box-shadow: var(--shadow-2) !important;
   }
 
   .cost-line + .cost-line {
-    border-top: 1px solid var(--border-subtle) !important;
+    border-top: 1px solid var(--border-hairline) !important;
   }
 
   .cost-line:not(.cost-line-head):hover {
