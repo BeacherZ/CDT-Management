@@ -1180,8 +1180,9 @@
   background: var(--border-strong);
 }
 
-/* 费用分析预算微进度条 & 各类状态圆点/竖条：统一使用亮嫩芽主题绿 --accent（不落回深文字绿 --green） */
+/* 费用分析预算微进度条（动森皮肤与流量条统一斜纹糖果质感，加高至 5px 让斜纹清晰可见） */
 :root[data-skin='animal'] .cost-budget-bar {
+  height: 5px;
   background: #f1e9d8;
 }
 
@@ -1189,7 +1190,26 @@
   background: #33444d;
 }
 
-:root[data-skin='animal'] .cost-budget-bar > span.is-ok,
+:root[data-skin='animal'] .cost-budget-bar > span {
+  background-color: #64c25c !important;
+  background-image: repeating-linear-gradient(
+    -55deg,
+    rgba(255, 255, 255, 0.34) 0px,
+    rgba(255, 255, 255, 0.34) 3.5px,
+    transparent 3.5px,
+    transparent 7px
+  ) !important;
+}
+
+:root[data-skin='animal'] .cost-budget-bar > span.is-warn {
+  background-color: #f7a640 !important;
+}
+
+:root[data-skin='animal'] .cost-budget-bar > span.is-bad {
+  background-color: #e46453 !important;
+}
+
+/* 各类状态圆点/竖条：统一使用亮嫩芽主题绿 --accent（不落回深文字绿 --green） */
 :root[data-skin='animal'] .provider-dot.on,
 :root[data-skin='animal'] .about-latest.latest .about-dot,
 :root[data-skin='animal'] .np-pill.is-ok .np-dot,
@@ -1549,21 +1569,15 @@
     height: 260px;
   }
 
+  /* 手机端「实例状态 / 最近事件」与电脑端保持一致：透明裸字不套胶囊 */
   :root[data-skin='animal'] .dash-section-head {
-    width: fit-content;
+    padding: 2px 4px;
     margin-left: 0;
     margin-right: 0;
-    padding: 5px 14px 5px 11px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1.5px solid var(--border-hairline);
-    box-shadow: var(--shadow-1);
-  }
-
-  :root[data-skin='animal'][data-theme='dark'] .dash-section-head {
-    background: var(--bg-surface);
-    border-color: var(--border-hairline);
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.26);
+    border-radius: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
   }
 
   /* 恢复手机端拆卡容器透明无框，避免双层套娃 */

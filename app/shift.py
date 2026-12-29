@@ -4457,6 +4457,7 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
         bandwidth_mbps=bw_mbps,
         bandwidth_type=bw_type,
         bandwidth_package_id=bw_pkg,
+        charge_type=info.charge_type,
     )
     # 空读数不落样本：曲线里插一个假 0 会让人以为流量掉了，实际只是没读上来。
     if with_traffic and not empty_reading:

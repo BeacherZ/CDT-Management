@@ -188,7 +188,7 @@ SERVER_COLUMNS = (
     "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
     "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, "
     "net_mode, probe_token_hash, probe_token, probe_last_at, traffic_api_gb, traffic_probe_gb, "
-    "cpu_cores, memory_mb, disk_gb, bandwidth_mbps, bandwidth_type, bandwidth_package_id"
+    "cpu_cores, memory_mb, disk_gb, bandwidth_mbps, bandwidth_type, bandwidth_package_id, charge_type"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -537,6 +537,7 @@ def update_server_runtime(
     bandwidth_mbps: int | None = None,
     bandwidth_type: str | None = None,
     bandwidth_package_id: str | None = None,
+    charge_type: str | None = None,
 ) -> None:
     now = int(time.time())
     if traffic is not None:
@@ -611,6 +612,11 @@ def update_server_runtime(
         db.execute(
             "UPDATE servers SET bandwidth_type=?, bandwidth_package_id=? WHERE id=?",
             (str(bandwidth_type), str(bandwidth_package_id or ""), server_id),
+        )
+    if charge_type:
+        db.execute(
+            "UPDATE servers SET charge_type=? WHERE id=?",
+            (str(charge_type).strip(), server_id),
         )
 
 

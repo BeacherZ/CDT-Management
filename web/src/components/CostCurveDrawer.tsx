@@ -29,7 +29,13 @@ function CurveChart({ curve }: { curve: CostCurve }) {
   const plotW = W - M.left - M.right
   const plotH = H - M.top - M.bottom
   const sig = CURRENCY_SIGN[curve.currency] ?? `${curve.currency} `
-  const maxV = Math.max(curve.projected_month, curve.month_to_date, curve.target_line ?? 0, 0.0001)
+  const prepaidMtd = curve.prepaid_month_to_date ?? 0
+  const hasPrepaidOrder = prepaidMtd > 1e-4
+  const effectiveTarget =
+    curve.target_line !== null
+      ? (hasPrepaidOrder ? prepaidMtd + curve.target_line : curve.target_line)
+      : null
+  const maxV = Math.max(curve.projected_month, curve.month_to_date, effectiveTarget ?? 0, 0.0001)
   // 纵轴直接按真实最大值定标，不额外留白，曲线斜率与真实费用一致
   const yMax = maxV
   const digits = yMax < 0.1 ? 3 : 2
@@ -70,11 +76,12 @@ function CurveChart({ curve }: { curve: CostCurve }) {
       `${hit.kind === 'actual' ? '已出累计' : '预测累计'} ${fmtLabel(hit.value)}`,
     ]
     if (curve.target_line !== null) {
-      const left = curve.target_line - hit.value
+      const compareV = hasPrepaidOrder ? Math.max(0, hit.value - prepaidMtd) : hit.value
+      const left = curve.target_line - compareV
       lines.push(
         left >= 0
-          ? `距目标上限 ${fmtLabel(curve.target_line)} 还剩 ${fmtLabel(left)}`
-          : `已超目标上限 ${fmtLabel(curve.target_line)} 共 ${fmtLabel(-left)}`,
+          ? `距${hasPrepaidOrder ? '按量' : ''}目标上限 ${fmtLabel(curve.target_line)} 还剩 ${fmtLabel(left)}`
+          : `已超${hasPrepaidOrder ? '按量' : ''}目标上限 ${fmtLabel(curve.target_line)} 共 ${fmtLabel(-left)}`,
       )
     }
     return { ...hit, tip: lines.join('\n') }
@@ -82,16 +89,20 @@ function CurveChart({ curve }: { curve: CostCurve }) {
   const segmentPts = segmentDays
     .map(pointAt)
     .filter((p): p is NonNullable<typeof p> => p !== null)
-  const dailyPts = ordered
-    .map((p) => pointAt(p.day))
-    .filter((p): p is NonNullable<typeof p> => p !== null)
-
 
   const todayPt = { x: xOf(curve.today_day), y: yOf(curve.month_to_date) }
   const endPt = { x: xOf(curve.month_days), y: yOf(curve.projected_month) }
   const isLastDay = curve.today_day >= curve.month_days
-  // 曲线经过每日真实点与预测点，悬停任意一天热区都精确落在曲线上
-  const actualChain = ordered.filter((p) => p.day <= curve.today_day)
+  // 两点之间画直线：严格沿每 5 天断点、今日已出点与月末预测点连线，避免点间折弯
+  const breakDays = [...new Set([...segmentDays, curve.today_day])].sort((a, b) => a - b)
+  const chain = breakDays
+    .map((day) =>
+      day === curve.today_day
+        ? { day, date: curve.today, value: curve.month_to_date, kind: 'actual' as const }
+        : pointAt(day),
+    )
+    .filter((p): p is NonNullable<typeof p> => p !== null)
+  const actualChain = chain.filter((p) => p.day <= curve.today_day)
   const forecastChain = isLastDay
     ? curve.projected_month > curve.month_to_date + 1e-6
       ? [
@@ -99,10 +110,7 @@ function CurveChart({ curve }: { curve: CostCurve }) {
           { day: curve.month_days, date: curve.today, value: curve.projected_month, kind: 'forecast' as const },
         ]
       : []
-    : [
-        { day: curve.today_day, date: curve.today, value: curve.month_to_date, kind: 'actual' as const },
-        ...ordered.filter((p) => p.day > curve.today_day),
-      ]
+    : chain.filter((p) => p.day >= curve.today_day)
   const actualPath = actualChain
     .map((p) => `${xOf(p.day).toFixed(1)},${yOf(p.value).toFixed(1)}`)
     .join(' ')
@@ -183,24 +191,26 @@ function CurveChart({ curve }: { curve: CostCurve }) {
             {day}日
           </text>
         ))}
-        {/* 目标上限参考线 */}
-        {curve.target_line !== null && (
+        {/* 目标上限参考线（当月含包年预付时，在预付基线上方按额外按量上限绘制） */}
+        {effectiveTarget !== null && curve.target_line !== null && (
           <g>
             <line
               x1={M.left}
               x2={W - M.right}
-              y1={yOf(curve.target_line)}
-              y2={yOf(curve.target_line)}
+              y1={yOf(effectiveTarget)}
+              y2={yOf(effectiveTarget)}
               stroke="var(--amber)"
               strokeWidth={1.2}
               strokeDasharray="2 4"
             />
             <text
               x={M.left + 4}
-              y={yOf(curve.target_line) - 5}
+              y={yOf(effectiveTarget) - 5}
               className="cost-curve-target-label"
             >
-              目标上限 {fmtLabel(curve.target_line)}
+              {hasPrepaidOrder
+                ? `额外按量上限 (+${fmtLabel(curve.target_line)})`
+                : `目标上限 ${fmtLabel(curve.target_line)}`}
             </text>
           </g>
         )}
@@ -255,12 +265,6 @@ function CurveChart({ curve }: { curve: CostCurve }) {
               <title>{p.tip}</title>
             </circle>
           </g>
-        ))}
-        {/* 逐日悬停提示（透明热区） */}
-        {dailyPts.map((p) => (
-          <circle key={`d-${p.day}`} cx={xOf(p.day)} cy={yOf(p.value)} r={7} fill="transparent">
-            <title>{p.tip}</title>
-          </circle>
         ))}
         {/* 交叉点：当天已出费用 */}
         <circle cx={todayPt.x} cy={todayPt.y} r={4.5} fill="var(--accent)" stroke="var(--panel-solid)" strokeWidth={2} />
@@ -358,19 +362,25 @@ export default function CostCurveDrawer({
               <span>本月已出</span>
               <strong className="tabular">{money2(curve.month_to_date)}</strong>
               <em>
-                {curve.unbilled_gap_days && curve.unbilled_gap_days > 0
-                  ? `含 ${curve.unbilled_gap_days} 天未拉取断档补算`
-                  : curve.today_billed
-                    ? curve.ledger_cutoff_hours > 0
-                      ? `账本截至 ${clockText(curve.ledger_cutoff_hours)}`
-                      : `今日已出 ${(curve.today_compute_hours ?? 0).toFixed(1)}h 计算`
-                    : '今日账单未出，按全天推算'}
+                {curve.ledger_status === 'prepaid'
+                  ? '包年包月一次性预付'
+                  : curve.unbilled_gap_days && curve.unbilled_gap_days > 0
+                    ? `含 ${curve.unbilled_gap_days} 天未拉取断档补算`
+                    : curve.today_billed
+                      ? curve.ledger_cutoff_hours > 0
+                        ? `账本截至 ${clockText(curve.ledger_cutoff_hours)}`
+                        : `今日已出 ${(curve.today_compute_hours ?? 0).toFixed(1)}h 计算`
+                      : '今日账单未出，按全天推算'}
               </em>
             </div>
             <div className="cost-curve-stat">
               <span>月末预测</span>
               <strong className="tabular">{money2(curve.projected_month)}</strong>
-              <em>按当前托管配置推算至月末</em>
+              <em>
+                {curve.ledger_status === 'prepaid'
+                  ? '预付订单不再按小时推算'
+                  : '按当前托管配置推算至月末'}
+              </em>
             </div>
             <div className="cost-curve-stat">
               <span>目标上限</span>
@@ -380,9 +390,11 @@ export default function CostCurveDrawer({
               <em>
                 {curve.target_line === null
                   ? '不限制'
-                  : curve.target_source === 'instance'
-                    ? '实例目标'
-                    : '账号全局目标'}
+                  : (curve.prepaid_month_to_date ?? 0) > 1e-4
+                    ? `${curve.target_source === 'instance' ? '实例' : '全局'}目标 · 仅控额外按量`
+                    : curve.target_source === 'instance'
+                      ? '实例目标'
+                      : '账号全局目标'}
               </em>
             </div>
           </div>
@@ -414,6 +426,16 @@ export default function CostCurveDrawer({
               curve.account_scope && otherMtd >= 0.005
                 ? `已出 ${money(curve.month_to_date)}（含账号其他 ${money(otherMtd)}）`
                 : `已出 ${money(curve.month_to_date)}`
+            const isPurePrepaid = curve.ledger_status === 'prepaid'
+            if (isPurePrepaid) {
+              return (
+                <div className="cost-curve-formula" title="包年包月预付订单已一次性入账，不再按剩余小时推算">
+                  <span>预测 {money(curve.projected_month)}</span>
+                  <span>=</span>
+                  <span>{mtdPart}（包年包月一次性预付，无按小时续费）</span>
+                </div>
+              )
+            }
             const parts = [mtdPart]
             if (curve.open_hourly !== null && openH !== null) {
               parts.push(`剩余开机 ${Number(openH).toFixed(1)}h × ${rateOf(curve.open_hourly)}/h`)

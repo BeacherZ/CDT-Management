@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS servers (
     bandwidth_mbps      INTEGER NOT NULL DEFAULT 0,
     bandwidth_type      TEXT    NOT NULL DEFAULT '',
     bandwidth_package_id TEXT   NOT NULL DEFAULT '',
+    -- ECS 实例付费类型（DescribeInstances.InstanceChargeType：PrePaid 包年包月 / PostPaid 按量付费）
+    charge_type         TEXT    NOT NULL DEFAULT '',
     created_at          INTEGER NOT NULL DEFAULT 0,
     -- 服务器在「服务器」页的手动排序权重，小的排前面；等于 id 时按添加顺序
     sort_order          INTEGER NOT NULL DEFAULT 0
@@ -559,6 +561,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "bandwidth_mbps": "INTEGER NOT NULL DEFAULT 0",
             "bandwidth_type": "TEXT NOT NULL DEFAULT ''",
             "bandwidth_package_id": "TEXT NOT NULL DEFAULT ''",
+            "charge_type": "TEXT NOT NULL DEFAULT ''",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",

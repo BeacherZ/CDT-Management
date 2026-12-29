@@ -546,7 +546,18 @@ export type CostItem = {
   open_days_used: number
   idle_days_used: number
   last_day: string
-  source: 'measured' | 'none'
+  source: 'measured' | 'prepaid' | 'none'
+  /** ECS 付费类型（PrePaid 包年包月 / PostPaid 按量付费） */
+  charge_type?: string
+  /** 是否识别为包年包月（预付订单不按小时推算） */
+  is_prepaid?: boolean
+  /** 本月包年包月预付订单已出金额 */
+  prepaid_month_to_date?: number
+  /** 扣除包年预付后的按量已出 / 按量预测（用于目标上限判定与预算进度条） */
+  payg_month_to_date?: number | null
+  payg_projected_month?: number | null
+  account_prepaid_month_to_date?: number
+  account_payg_month_to_date?: number | null
   /** 到月底的剩余小时：按当前托管配置推算（显示口径：开机 / 停机） */
   remaining_open_hours: number | null
   remaining_idle_hours: number | null
@@ -559,7 +570,7 @@ export type CostItem = {
   /** 本月晚于最近账单日、早于今天的整天缺失数（>0 提示需重新分析补拉） */
   unbilled_gap_days?: number
   /** 今日账本边界状态 */
-  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled' | 'prepaid'
   remaining_days: number
   /** 当前托管方式：单机保活 / 联合换班组 / 均衡组 / 未托管（24h） */
   hosting_mode: 'shift' | 'balance' | 'keepalive' | 'none'
@@ -607,6 +618,8 @@ export type CostAccount = {
   target_line: number | null
   instance_count: number
   month_to_date: number | null
+  prepaid_month_to_date?: number
+  payg_month_to_date?: number | null
   projected_month: number | null
   waiver_threshold?: number | null
   projected_payable?: number | null
@@ -699,13 +712,16 @@ export type CostCurve = {
   today_billed: boolean
   today_compute_hours?: number
   unbilled_gap_days?: number
-  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled' | 'prepaid'
   remaining_open_hours: number | null
   remaining_idle_hours: number | null
   target_line: number | null
   target_source: 'instance' | 'global' | 'none'
   open_hourly: number | null
   idle_hourly: number | null
+  charge_type?: string
+  is_prepaid?: boolean
+  prepaid_month_to_date?: number
   price_days?: number
   /** 已出累计（1 号 → 今天，实线） */
   actual: CostCurvePoint[]

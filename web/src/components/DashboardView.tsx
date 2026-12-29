@@ -323,8 +323,10 @@ export default function DashboardView({
 
     let cnyActual = 0
     let cnyPred = 0
+    let cnyPrepaid = 0
     let usdActual = 0
     let usdPred = 0
+    let usdPrepaid = 0
     let usdPayable = 0
     let waivedAccounts = 0
     let waivedUsdSaved = 0
@@ -336,10 +338,12 @@ export default function DashboardView({
         const cur = acc.currency || 'CNY'
         const act = acc.month_to_date ?? 0
         const pred = acc.projected_month ?? act
+        const prepaid = acc.prepaid_month_to_date ?? 0
         if (cur === 'USD') {
           hasUSD = true
           usdActual += act
           usdPred += pred
+          usdPrepaid += prepaid
           const waived =
             acc.waiver_threshold !== null &&
             acc.waiver_threshold !== undefined &&
@@ -355,6 +359,7 @@ export default function DashboardView({
           hasCNY = true
           cnyActual += act
           cnyPred += pred
+          cnyPrepaid += prepaid
         }
       }
     } else {
@@ -483,8 +488,10 @@ export default function DashboardView({
       axisPrefix,
       cnyActual,
       cnyPred,
+      cnyPrepaid,
       usdActual,
       usdPred,
+      usdPrepaid,
       usdPayable,
       waivedAccounts,
       waivedUsdSaved,
@@ -1329,7 +1336,18 @@ export default function DashboardView({
                   <span className="cost-strip-pred">
                     {costData.hasCNY ? `预测 ¥${costData.cnyPred.toFixed(2)}` : '—'}
                   </span>
-                  <span className="cost-strip-act">按量实付</span>
+                  <span
+                    className="cost-strip-act"
+                    title={
+                      costData.cnyPrepaid > 1e-4
+                        ? `本月含包年包月一次性预付 ¥${costData.cnyPrepaid.toFixed(2)}，按量部分预测 ¥${Math.max(0, costData.cnyPred - costData.cnyPrepaid).toFixed(2)}`
+                        : undefined
+                    }
+                  >
+                    {costData.cnyPrepaid > 1e-4
+                      ? `含预付 ¥${costData.cnyPrepaid.toFixed(2)}`
+                      : '按量实付'}
+                  </span>
                 </div>
               </button>
               <button
@@ -1364,6 +1382,13 @@ export default function DashboardView({
                       title={`部分国际站账号超过 $0.50 免单线，预测实付 ${formatUsdCell(costData.usdPayable)}（另 ${costData.waivedAccounts} 个账号免单）`}
                     >
                       部分免单
+                    </span>
+                  ) : costData.hasUSD && costData.usdPrepaid > 1e-4 ? (
+                    <span
+                      className="cost-strip-act"
+                      title={`本月含包年包月一次性预付 ${formatUsdCell(costData.usdPrepaid)}`}
+                    >
+                      含预付 {formatUsdCell(costData.usdPrepaid)}
                     </span>
                   ) : costData.hasUSD && costData.usdPayable > 0 ? (
                     <span

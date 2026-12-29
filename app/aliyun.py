@@ -607,7 +607,7 @@ class InstanceInfo:
     __slots__ = (
         "status", "stopped_mode", "public_ip", "region_id",
         "eip_id", "eip_detachable", "cpu", "memory_mb", "disk_gb",
-        "bandwidth_mbps", "bandwidth_type", "bandwidth_package_id",
+        "bandwidth_mbps", "bandwidth_type", "bandwidth_package_id", "charge_type",
     )
 
     def __init__(
@@ -615,6 +615,7 @@ class InstanceInfo:
         eip_id: str = "", eip_detachable: bool = True,
         cpu: int = 0, memory_mb: int = 0, disk_gb: int = 0,
         bandwidth_mbps: int = 0, bandwidth_type: str = "", bandwidth_package_id: str = "",
+        charge_type: str = "",
     ) -> None:
         self.status = status
         self.stopped_mode = stopped_mode
@@ -628,6 +629,7 @@ class InstanceInfo:
         self.bandwidth_mbps = bandwidth_mbps
         self.bandwidth_type = bandwidth_type
         self.bandwidth_package_id = bandwidth_package_id
+        self.charge_type = charge_type
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -829,6 +831,7 @@ def get_instance(account: dict) -> InstanceInfo:
                 200,
                 "eip",
                 "",
+                str(account.get("charge_type") or "PostPaid"),
             )
     client = _client(account)
     request = DescribeInstancesRequest.DescribeInstancesRequest()
@@ -851,6 +854,7 @@ def get_instance(account: dict) -> InstanceInfo:
 
     status = str(instance.get("Status") or "")
     mode = str(instance.get("StoppedMode") or "")
+    charge_type = str(instance.get("InstanceChargeType") or "").strip()
     region = str(instance.get("RegionId") or instance.get("ZoneId") or "").strip()
     try:
         cpu = max(0, int(instance.get("Cpu") or 0))
@@ -883,7 +887,7 @@ def get_instance(account: dict) -> InstanceInfo:
     return InstanceInfo(
         status, mode, public_ip, region, eip_id,
         str(eip.get("IsSupportUnassociate", True)).lower() != "false",
-        cpu, memory_mb, 0, bw_mbps, bw_type, "",
+        cpu, memory_mb, 0, bw_mbps, bw_type, "", charge_type,
     )
 
 

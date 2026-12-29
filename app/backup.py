@@ -83,6 +83,7 @@ def _collect_payload() -> dict[str, Any]:
                 "bandwidth_mbps": int(item.get("bandwidth_mbps") or 0),
                 "bandwidth_type": str(item.get("bandwidth_type") or ""),
                 "bandwidth_package_id": str(item.get("bandwidth_package_id") or ""),
+                "charge_type": str(item.get("charge_type") or ""),
             }
         )
 
@@ -413,8 +414,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                 "  traffic_used, traffic_api_gb, traffic_probe_gb, traffic_checked_at, "
                 "  monthly_cost, balance_amount, billing_currency, billing_cycle, billing_updated_at, "
                 "  cpu_cores, memory_mb, disk_gb, bandwidth_mbps, bandwidth_type, bandwidth_package_id, "
-                "  created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  charge_type, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     int(item["id"]),
                     str(item.get("label") or ""),
@@ -447,6 +448,7 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                     int(item.get("bandwidth_mbps") or 0),
                     str(item.get("bandwidth_type") or ""),
                     str(item.get("bandwidth_package_id") or ""),
+                    str(item.get("charge_type") or ""),
                     now,
                 ),
             )

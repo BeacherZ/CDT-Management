@@ -357,6 +357,7 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 cpu_cores=info.cpu,
                 memory_mb=info.memory_mb,
                 disk_gb=info.disk_gb,
+                charge_type=info.charge_type,
             )
         except Exception:  # noqa: BLE001
             pass

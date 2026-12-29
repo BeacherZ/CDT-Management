@@ -629,6 +629,8 @@ def scan() -> dict[str, Any]:
         prod_name_map: dict[tuple[str, str], str] = {}
         active_latest: set[tuple[str, str]] = set()
         for row in rows:
+            if cost.is_subscription_row(row):
+                continue
             iid = str(row.get("instance_id") or "").strip()
             pcode = str(row.get("product_code") or "").strip().lower()
             pname = str(row.get("product_name") or "").strip()

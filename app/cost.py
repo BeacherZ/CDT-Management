@@ -86,6 +86,20 @@ _COMPUTE_ITEM_HINTS = ("云服务器配置", "cloud server configuration")
 _COMPUTE_CODES = ("instancetype",)
 # 这些字段在不同站点/接口版本出现过不同拼写，带上兜底
 _ITEM_NAME_KEYS = ("Item", "ItemName")
+# 包年包月（一次性预付/续费/变配）订单条目名：不参与按小时单价推算，只计入当月已出
+_SUBSCRIPTION_ITEM_NAMES = (
+    "subscriptionorder",
+    "renewal",
+    "upgrade",
+    "downgrade",
+    "refund",
+    "convert",
+    "adjustment",
+)
+_PERIOD_SECOND_UNITS = ("", "s", "sec", "second", "seconds", "秒")
+_PERIOD_MINUTE_UNITS = ("m", "min", "minute", "minutes", "分", "分钟")
+_PERIOD_HOUR_UNITS = ("h", "hr", "hour", "hours", "小时", "时")
+_PERIOD_DAY_UNITS = ("d", "day", "days", "天", "日")
 
 PCT_KEYS = ("percent",)
 
@@ -443,6 +457,59 @@ def is_compute(row: dict[str, Any]) -> bool:
 # 日账单拉取与缓存
 # --------------------------------------------------------------------------
 
+def is_subscription_row(row: dict[str, Any]) -> bool:
+    """判定是否为包年包月/一次性预付账单行（非按量持续扣费，不参与小时单价与剩余时段推算）。"""
+    sub = str(row.get("subscription_type") or row.get("SubscriptionType") or "").strip().lower()
+    if sub in ("subscription", "prepaid") or "包年" in sub or "包月" in sub:
+        return True
+    item_name = str(
+        row.get("item_name") or row.get("Item") or row.get("ItemName") or ""
+    ).strip().lower()
+    if item_name in _SUBSCRIPTION_ITEM_NAMES or "subscription" in item_name or "包年" in item_name or "包月" in item_name:
+        return True
+    return False
+
+
+def _service_period_seconds(item: dict[str, Any]) -> float:
+    """把 BSS 条目的 ServicePeriod 安全换算为秒数。
+
+    包年包月订单返回的 ServicePeriod 常见为 1/5（配 ServicePeriodUnit=Year/Month），
+    绝不能当秒除以 3600，否则会把一次性预付单价放大成上万元/小时（Issue #14）。
+    """
+    if is_subscription_row(item):
+        return 0.0
+    raw = _f(item.get("ServicePeriod"))
+    if raw <= 0:
+        return 0.0
+    unit = str(item.get("ServicePeriodUnit") or "").strip().lower()
+    if unit in _PERIOD_SECOND_UNITS:
+        return raw
+    if unit in _PERIOD_MINUTE_UNITS:
+        return raw * 60.0
+    if unit in _PERIOD_HOUR_UNITS:
+        return raw * 3600.0
+    if unit in _PERIOD_DAY_UNITS:
+        return raw * 86400.0
+    # Month / Year 等长周期单位不属于按小时账本，直接置 0
+    return 0.0
+
+
+def _is_prepaid_instance(server: dict[str, Any], inst_rows: list[dict[str, Any]]) -> bool:
+    """判定实例是否为包年包月（PrePaid）。
+
+    优先认 ECS DescribeInstances 同步回来的 charge_type（跨月无新购账单也能识别）；
+    尚未同步时从 bill_daily 兜底：存在包年包月账单行且没有按量计算项。
+    """
+    ct = str(server.get("charge_type") or "").strip().lower()
+    if ct == "prepaid":
+        return True
+    if ct == "postpaid":
+        return False
+    has_sub = any(is_subscription_row(row) for row in inst_rows)
+    has_payg_compute = any(is_compute(row) and not is_subscription_row(row) for row in inst_rows)
+    return has_sub and not has_payg_compute
+
+
 def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """把 BSS 原始条目按 (实例, 计费项, 条目名) 聚合；抹零行直接丢弃。"""
     merged: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -481,7 +548,7 @@ def _normalize_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         )
         slot["product_code"] = slot["product_code"] or product_code
         slot["product_name"] = slot["product_name"] or product_name
-        slot["service_seconds"] += _f(item.get("ServicePeriod"))
+        slot["service_seconds"] += _service_period_seconds(item)
         slot["usage"] += _f(item.get("Usage"))
         slot["usage_unit"] = slot["usage_unit"] or str(item.get("UsageUnit") or "")
         slot["pretax_amount"] += _f(item.get("PretaxAmount"))
@@ -1193,6 +1260,9 @@ def _empty_profile() -> dict[str, Any]:
         "remaining_days": 0,
         "hosting_mode": "none",
         "hosting_window_hours": 24.0,
+        "charge_type": "",
+        "is_prepaid": False,
+        "prepaid_month_to_date": 0.0,
     }
 
 
@@ -1513,18 +1583,17 @@ def _hosting_plan(
 
 
 def _fixed_seconds_by_day(rows: list[dict[str, Any]]) -> dict[str, float]:
-    """每个账单日非计算项已计费秒数（近似账本截至时刻）。
+    """每个账单日按量非计算项已计费秒数（近似账本截至时刻）。
 
-    取按量（PayAsYouGo）非计算项的最大 ServicePeriod：
+    只取按量（PayAsYouGo）非计算项的最大 ServicePeriod：
     - 完整历史日：系统盘/快照等持续计费项恒为 86400，不会被 CDT 流量行（仅记录有流量时段，
       例如 46800s/61200s）误判成部分日；
     - 当天部分日：系统盘/镜像按小时累计到账本截至时刻（如 43200s/46800s），最大值即截至时刻；
-    - 优先按量行，避免包年包月（Subscription）整天标 86400 盖掉当天部分日。
+    - 彻底跳过包年包月（Subscription）行，避免把包年订单的 ServicePeriod（如 5 年）错当秒数。
     """
     payg: dict[str, list[float]] = defaultdict(list)
-    other: dict[str, list[float]] = defaultdict(list)
     for row in rows:
-        if is_compute(row):
+        if is_compute(row) or is_subscription_row(row):
             continue
         seconds = _f(row.get("service_seconds"))
         if seconds <= 0:
@@ -1532,17 +1601,8 @@ def _fixed_seconds_by_day(rows: list[dict[str, Any]]) -> dict[str, float]:
         day = str(row.get("billing_date") or "")
         if not day:
             continue
-        sub = str(row.get("subscription_type") or "").strip().lower()
-        if sub in ("", "payasyougo"):
-            payg[day].append(seconds)
-        else:
-            other[day].append(seconds)
-    out: dict[str, float] = {}
-    for day in set(payg) | set(other):
-        values = payg.get(day) or other.get(day)
-        if values:
-            out[day] = max(values)
-    return out
+        payg[day].append(seconds)
+    return {day: max(values) for day, values in payg.items() if values}
 
 
 def _unbilled_gap_day_nums(last_observed_s: str, today: dt.date) -> list[int]:
@@ -1613,6 +1673,8 @@ def _profile(
     """
     inst_id = str(server.get("instance_id") or "")
     inst_rows = [row for row in rows if str(row.get("instance_id") or "") == inst_id]
+    is_prepaid = _is_prepaid_instance(server, inst_rows)
+    charge_type = str(server.get("charge_type") or "").strip() or ("PrePaid" if is_prepaid else "")
     today_s = today.isoformat()
     remaining_days = max(0, month_days - today.day + 1)
     remaining_total = remaining_days * 24.0
@@ -1627,20 +1689,79 @@ def _profile(
         empty = _empty_profile()
         empty.update(
             {
-                "remaining_open_hours": round(hosting_open, 2),
-                "remaining_idle_hours": round(hosting_idle, 2),
+                "remaining_open_hours": 0.0 if is_prepaid else round(hosting_open, 2),
+                "remaining_idle_hours": 0.0 if is_prepaid else round(hosting_idle, 2),
                 "remaining_days": remaining_days,
                 "hosting_mode": str(hosting.get("mode") or "none"),
                 "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
+                "charge_type": charge_type,
+                "is_prepaid": is_prepaid,
+                "ledger_status": "prepaid" if is_prepaid else "no_data",
+                "source": "prepaid" if is_prepaid else "none",
             }
         )
         return empty
 
-    fixed_seconds = _fixed_seconds_by_day(inst_rows)
+    # 本月已出（MTD）汇总全部行（含包年包月一次性新购/续费），与官网月账单严格一致；
+    # 小时单价与剩余时段预测只使用按量（PayAsYouGo）行，绝不把一次性预付订单乘以剩余小时。
+    mtd_rows = [
+        row
+        for row in inst_rows
+        if str(row["billing_date"]).startswith(cycle) and str(row["billing_date"]) <= today_s
+    ]
+    mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows)
+    prepaid_mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows if is_subscription_row(row))
+    compute_mtd = sum(
+        _f(row.get("pretax_amount"))
+        for row in mtd_rows
+        if is_compute(row) and not is_subscription_row(row)
+    )
+    fixed_mtd = mtd - compute_mtd
+
+    payg_rows = [row for row in inst_rows if not is_subscription_row(row)]
+    all_observed_days = sorted({str(row["billing_date"]) for row in inst_rows if row.get("billing_date")})
+    if not payg_rows:
+        # 纯包年包月订单（无任何按量扣费行）：已出即本月全部费用，月末预测 = 已出，不按小时放大
+        last_day_s = all_observed_days[-1] if all_observed_days else ""
+        return {
+            "month_to_date": round(mtd, 6),
+            "projected_month": round(mtd, 6),
+            "compute_month_to_date": 0.0,
+            "fixed_month_to_date": round(mtd, 6),
+            "fixed_hourly": 0.0,
+            "fixed_items": [],
+            "open_hourly": None,
+            "open_hourly_p90": None,
+            "idle_hourly": 0.0,
+            "idle_hourly_p90": 0.0,
+            "avg_daily_hours": 0.0,
+            "days_observed": len(all_observed_days),
+            "price_days_used": 0,
+            "price_fallback": False,
+            "open_days_used": 0,
+            "idle_days_used": 0,
+            "last_day": last_day_s,
+            "source": "prepaid",
+            "remaining_open_hours": 0.0,
+            "remaining_idle_hours": 0.0,
+            "ledger_cutoff_hours": 0.0,
+            "today_billed": today_s in all_observed_days,
+            "today_compute_hours": 0.0,
+            "unbilled_gap_days": 0,
+            "ledger_status": "prepaid",
+            "remaining_days": remaining_days,
+            "hosting_mode": str(hosting.get("mode") or "none"),
+            "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
+            "charge_type": charge_type or "PrePaid",
+            "is_prepaid": True,
+            "prepaid_month_to_date": round(prepaid_mtd, 6),
+        }
+
+    fixed_seconds = _fixed_seconds_by_day(payg_rows)
     has_fixed_history = bool(fixed_seconds)
 
     daily: dict[str, dict[str, float]] = {}
-    for row in inst_rows:
+    for row in payg_rows:
         day = str(row["billing_date"])
         slot = daily.setdefault(
             day,
@@ -1694,7 +1815,7 @@ def _profile(
             hourly_values.append(daily[day]["other_pay"] / elapsed)
         fixed_hourly = sum(hourly_values) / len(hourly_values)
         recent_set = set(recent)
-        for row in inst_rows:
+        for row in payg_rows:
             day = str(row["billing_date"])
             if day in recent_set and not is_compute(row):
                 label = str(row.get("billing_item") or row.get("item_name") or "").strip() or "其他费用"
@@ -1727,7 +1848,7 @@ def _profile(
 
     stop_segment_days = [d for d in recent if daily[d]["hours"] < 23.99]
     full_stopped = [d for d in recent if daily[d]["hours"] <= 0.01]
-    normal_stop = repo.normalize_stop_mode(server.get("stop_mode")) != "StopCharging"
+    normal_stop = (not is_prepaid) and repo.normalize_stop_mode(server.get("stop_mode")) != "StopCharging"
     if normal_stop:
         if full_stopped:
             idle_values = [daily[d]["total_pay"] / 24.0 for d in full_stopped]
@@ -1741,15 +1862,7 @@ def _profile(
         idle_p90 = fixed_hourly
 
     avg_hours = sum(daily[d]["hours"] for d in recent) / used_n if used_n else 0.0
-    observed_days_count = len(observed_days)
-    mtd_rows = [
-        row
-        for row in inst_rows
-        if str(row["billing_date"]).startswith(cycle) and str(row["billing_date"]) <= today_s
-    ]
-    mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows)
-    compute_mtd = sum(_f(row.get("pretax_amount")) for row in mtd_rows if is_compute(row))
-    fixed_mtd = mtd - compute_mtd
+    observed_days_count = len(all_observed_days)
 
     # ---- 剩余小时（从账本截至时刻起算，天然兼容任意刷新时刻/跨 0 点未刷新/漏拉断档天） ----
     segments_by_day = hosting.get("segments_by_day") or {}
@@ -1866,11 +1979,16 @@ def _profile(
         "remaining_days": remaining_days,
         "hosting_mode": str(hosting.get("mode") or "none"),
         "hosting_window_hours": float(hosting.get("window_hours") or 24.0),
+        "charge_type": charge_type,
+        "is_prepaid": is_prepaid,
+        "prepaid_month_to_date": round(prepaid_mtd, 6),
     }
 
 
 def stop_degraded(server: dict[str, Any]) -> bool:
     """设置的是节省停机，但阿里云上次实际是普通停机（规格不支持时会自动退化）。"""
+    if str(server.get("charge_type") or "").strip().lower() == "prepaid":
+        return False
     mode = repo.normalize_stop_mode(server.get("stop_mode"))
     real = str(server.get("stopped_mode") or "")
     return mode == "StopCharging" and real in ("Stop", "KeepCharging")
@@ -1916,10 +2034,13 @@ def _account_summary(
         if str(r.get("billing_date") or "") == latest_bill_day
         and str(r.get("instance_id") or "")
         and str(r.get("instance_id") or "") not in ecs_ids
+        and not is_subscription_row(r)
         and _f(r.get("pretax_amount")) > 1e-9
     }
     mtd = 0.0
     pool_mtd = 0.0
+    prepaid_mtd = 0.0
+    pool_prepaid_mtd = 0.0
     for row in rows:
         day = str(row["billing_date"])
         pay = _f(row.get("pretax_amount"))
@@ -1929,6 +2050,12 @@ def _account_summary(
             mtd += pay
             if inst not in targeted_ids:
                 pool_mtd += pay
+            if is_subscription_row(row):
+                prepaid_mtd += pay
+                if inst not in targeted_ids:
+                    pool_prepaid_mtd += pay
+        if is_subscription_row(row):
+            continue
         if inst and inst not in ecs_ids:
             if inst in active_orphan_ids:
                 daily_orphan[day] += pay
@@ -2027,16 +2154,25 @@ def _account_summary(
         if raw_pool_projected is not None
         else None
     )
+    # 扣掉包年包月一次性预付金额，仅拿额外按量费用对比全局目标上限与国际站免单线
+    payg_mtd = max(0.0, mtd - prepaid_mtd) if has_acct_base else None
+    payg_projected = max(0.0, projected - prepaid_mtd) if projected is not None else None
+    payg_pool_projected = (
+        max(0.0, pool_projected - pool_prepaid_mtd)
+        if pool_projected is not None
+        else None
+    )
     target_line = target_line_for(key, site, currency, targets)
     unique_instances = {
         (str(server.get("instance_id") or "") or f"sid:{server.get('id')}") for server in servers
     }
     waiver_threshold = 0.5 if site == "international" else None
-    projected_payable = (
-        (0.0 if projected is not None and projected < 0.5 else projected)
-        if waiver_threshold is not None
-        else projected
-    )
+    if waiver_threshold is not None and projected is not None and payg_projected is not None:
+        projected_payable: float | None = (
+            prepaid_mtd + (0.0 if payg_projected < 0.5 else payg_projected)
+        )
+    else:
+        projected_payable = projected
     return {
         "key": key,
         "site": site,
@@ -2044,15 +2180,17 @@ def _account_summary(
         "target_line": target_line,
         "instance_count": len(unique_instances),
         "month_to_date": round(mtd, 6) if has_acct_base else None,
+        "prepaid_month_to_date": round(prepaid_mtd, 6),
+        "payg_month_to_date": round(payg_mtd, 6) if payg_mtd is not None else None,
         "analysis_month_to_date": round(analysis_mtd, 6) if has_acct_base else None,
         "projected_month": round(projected, 6) if projected is not None else None,
         "projected_floored_by_live": projected_floored_by_live,
-        # 国际站单月消费低于 $0.50 豁免：给出折前预测与预计实付（账号级）
+        # 国际站单月按量消费低于 $0.50 豁免：给出折前预测与预计实付（账号级，已付预付款不豁免）
         "waiver_threshold": waiver_threshold,
         "projected_payable": round(projected_payable, 6) if projected_payable is not None else None,
-        # 跟随全局目标（未单独设实例目标）的成员 + 账号其他费用 的合计预测：
-        # 全局目标是账号级预算，费用表/组队建议都按它判定是否超限
-        "global_pool_projected": round(pool_projected, 6) if pool_projected is not None else None,
+        # 跟随全局目标（未单独设实例目标）的按量费用合计预测（已扣包年预付）：
+        # 全局目标是账号级按量预算，费用表/组队建议都按它判定是否超限
+        "global_pool_projected": round(payg_pool_projected, 6) if payg_pool_projected is not None else None,
         "days_observed": observed,
         "last_day": max(daily_total) if observed else "",
         "today_billed": acct_today_billed,
@@ -2285,6 +2423,9 @@ def item_curve(server_id: int) -> dict[str, Any]:
         "target_source": target_source,
         "open_hourly": profile.get("open_hourly"),
         "idle_hourly": profile.get("idle_hourly"),
+        "charge_type": str(profile.get("charge_type") or ""),
+        "is_prepaid": bool(profile.get("is_prepaid")),
+        "prepaid_month_to_date": float(profile.get("prepaid_month_to_date") or 0.0),
         "price_days": price_days,
         "actual": actual,
         "forecast": forecast,
@@ -2453,7 +2594,28 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
             item["analysis_month_to_date"] = inst_mtd
             item["projected_floored_by_live"] = False
             item["account_other_mtd"] = 0.0
-        # 国际站按账号整月消费判免单（< $0.50）：账号合计低于门槛时，各成员预计实付为 0
+        # 扣掉当月包年包月预付订单金额，拆出「按量已出 / 按量预测」供目标上限与进度条对比
+        inst_prepaid_mtd = float(item.get("prepaid_month_to_date") or 0.0)
+        acct_prepaid_mtd = float(acct.get("prepaid_month_to_date") or 0.0)
+        eff_prepaid_mtd = (
+            acct_prepaid_mtd
+            if (acct_inst_count == 1 and acct.get("month_to_date") is not None)
+            else inst_prepaid_mtd
+        )
+        item["prepaid_month_to_date"] = round(eff_prepaid_mtd, 6)
+        item["account_prepaid_month_to_date"] = round(acct_prepaid_mtd, 6)
+        item["account_payg_month_to_date"] = acct.get("payg_month_to_date")
+        item["payg_month_to_date"] = (
+            round(max(0.0, float(item["month_to_date"]) - eff_prepaid_mtd), 6)
+            if item.get("month_to_date") is not None
+            else None
+        )
+        item["payg_projected_month"] = (
+            round(max(0.0, float(item["projected_month"]) - eff_prepaid_mtd), 6)
+            if item.get("projected_month") is not None
+            else None
+        )
+        # 国际站按账号整月按量消费判免单（< $0.50）：账号预计实付为 0 时成员预计实付为 0
         threshold = acct.get("waiver_threshold")
         item["waiver_threshold"] = threshold
         if threshold is not None and acct.get("projected_payable") is not None and acct.get("projected_payable") == 0:
@@ -2462,11 +2624,11 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
             item["projected_payable"] = item.get("projected_month")
         pool = acct.get("global_pool_projected")
         if item["target_source"] == "instance":
-            projected = item.get("projected_month")
+            payg_projected = item.get("payg_projected_month")
             item["global_pool_projected"] = None
             item["over_target"] = (
-                None if projected is None or item["target_line"] is None
-                else bool(projected > item["target_line"])
+                None if payg_projected is None or item["target_line"] is None
+                else bool(payg_projected > item["target_line"])
             )
         elif item["target_source"] == "global":
             item["global_pool_projected"] = pool
@@ -2550,7 +2712,10 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
         "accounts": account_items,
         "daily_curve": daily_curve,
         "fx_rate": get_fx_rate(config),
-        "has_data": any(int(item.get("days_observed") or 0) > 0 for item in items),
+        "has_data": any(
+            int(item.get("days_observed") or 0) > 0 or item.get("month_to_date") is not None
+            for item in items
+        ),
     }
 
 
@@ -2780,6 +2945,8 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             for row in rows:
                 if str(row["billing_date"]) not in recent_set:
                     continue
+                if is_subscription_row(row):
+                    continue
                 pay = _f(row.get("pretax_amount"))
                 iid = str(row.get("instance_id") or "")
                 if is_compute(row):
@@ -2807,6 +2974,8 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         variable: list[tuple[dict[str, Any], dict[str, Any], float]] = []
         normal_stop: list[tuple[dict[str, Any], dict[str, Any], float]] = []
         for server, profile in shared:
+            if profile.get("is_prepaid"):
+                continue
             mean_u = profile.get("open_hourly")
             p90_u = profile.get("open_hourly_p90") or mean_u
             if int(profile.get("days_observed") or 0) > 0 and p90_u and float(p90_u) > 0:
@@ -2866,8 +3035,16 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             and str(row["billing_date"]) <= today_iso
             and str(row.get("instance_id") or "") in own_inst_ids
         )
+        pool_prepaid_mtd = sum(
+            _f(row.get("pretax_amount"))
+            for row in rows
+            if str(row["billing_date"]).startswith(cycle)
+            and str(row["billing_date"]) <= today_iso
+            and is_subscription_row(row)
+            and str(row.get("instance_id") or "") not in own_inst_ids
+        )
         # 组队建议的预算基准与费用预测对齐：使用上次分析时刻的官网已出基线（含抹零优惠），
-        # 避免 10 分钟轮询的新增已出与尚未扣除的剩余小时重复计费，也避免未抹零日账单之和顶高 0.01。
+        # 并扣除包年包月一次性预付订单，避免预付大额订单挤占同账号按量机的可用时长预算。
         if has_analysis_ov:
             ana_acct_mtd: float | None = max(0.0, float(raw_ana_mtd))
         elif ov_mtd is not None:
@@ -2880,6 +3057,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             month_mtd = ana_acct_mtd if not own_inst_ids else max(0.0, ana_acct_mtd - own_mtd)
         else:
             month_mtd = max(0.0, raw_acct_mtd - own_mtd)
+        month_mtd = max(0.0, month_mtd - pool_prepaid_mtd)
 
         def _member_mtd(prof: dict[str, Any]) -> float:
             if single_inst_acct and ana_acct_mtd is not None:
@@ -2993,7 +3171,15 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
             sid = int(server["id"])
             if sid in recs:
                 continue
-            if int(profile.get("days_observed") or 0) == 0:
+            if profile.get("is_prepaid"):
+                recs[sid] = (
+                    None,
+                    profile.get("projected_month"),
+                    "包年包月预付实例不按开机时长计费，无需按预算限时长",
+                    limit_line,
+                    shared_source,
+                )
+            elif int(profile.get("days_observed") or 0) == 0:
                 recs[sid] = (
                     None,
                     profile.get("projected_month"),
@@ -3013,6 +3199,15 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         # 实例级目标上限：权重高于全局参数，按自己的预算单独推算建议时长
         for server, profile, own_line in own:
             sid = int(server["id"])
+            if profile.get("is_prepaid"):
+                recs[sid] = (
+                    None,
+                    profile.get("projected_month"),
+                    "包年包月预付实例不按开机时长计费，无需按预算限时长",
+                    own_line,
+                    "instance",
+                )
+                continue
             stop = repo.normalize_stop_mode(server.get("stop_mode")) != "StopCharging"
             mean_u = profile.get("open_hourly")
             p90_u = profile.get("open_hourly_p90") or mean_u

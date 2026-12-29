@@ -908,6 +908,7 @@ def server_summary(
         "bandwidth_mbps": int(server.get("bandwidth_mbps") or 0),
         "bandwidth_type": str(server.get("bandwidth_type") or ""),
         "bandwidth_package_id": str(server.get("bandwidth_package_id") or ""),
+        "charge_type": str(server.get("charge_type") or ""),
         "traffic_checked_at": server.get("traffic_checked_at") or 0,
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),

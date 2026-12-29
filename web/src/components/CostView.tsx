@@ -72,6 +72,7 @@ function hostingLabel(item: CostItem): string {
 }
 
 function ledgerSubLabel(item: CostItem): { text: string; warn?: boolean } {
+  if (item.ledger_status === 'prepaid') return { text: '预付不按小时推算' }
   if (item.days_observed <= 0) return { text: '尚未拉取账单' }
   if (item.unbilled_gap_days && item.unbilled_gap_days > 0) {
     return { text: `缺 ${item.unbilled_gap_days} 天待补拉`, warn: true }
@@ -190,8 +191,11 @@ function ItemRow({
   const openLeft = item.remaining_open_hours ?? 0
   const idleLeft = item.remaining_idle_hours ?? 0
   const cutoffClock = clockText(item.ledger_cutoff_hours)
-  const boundaryNote =
-    item.unbilled_gap_days && item.unbilled_gap_days > 0
+  const isPrepaid = Boolean(item.is_prepaid)
+  const isPurePrepaid = isPrepaid && item.ledger_status === 'prepaid'
+  const boundaryNote = isPurePrepaid
+    ? '包年包月一次性预付，不再按小时推算'
+    : item.unbilled_gap_days && item.unbilled_gap_days > 0
       ? `含 ${item.unbilled_gap_days} 天未拉取断档补算`
       : item.today_billed
         ? item.ledger_cutoff_hours && item.ledger_cutoff_hours > 0
@@ -211,31 +215,42 @@ function ItemRow({
     liveMtd !== null &&
     liveMtd !== undefined &&
     Math.abs(liveMtd - baseMtd) >= 0.005
-  const planTitle =
-    `预测本月 ${amount(item.projected_month, item.currency)}${item.projected_floored_by_live ? '（已按当前最新已出兜底）' : ''}\n` +
-    `= ${hasLiveDelta ? '上次分析已出' : '本月已出'} ${amount(baseMtd, item.currency)}（${mtdBreak}${boundaryNote}）\n` +
-    `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
-    `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
-    (hasLiveDelta
-      ? `\n当前最新已出 ${amount(liveMtd, item.currency)}（${
-          item.projected_floored_by_live
-            ? '已超过上次预测，点「重新分析」后重算'
-            : '下次定时或点「重新分析」后更新预测'
-        }）`
-      : '')
+  const prepaidMtd = item.prepaid_month_to_date ?? 0
+  const hasPrepaidOrder = prepaidMtd > 1e-4
+  const paygMtd =
+    item.payg_month_to_date ??
+    (item.month_to_date !== null ? Math.max(0, item.month_to_date - prepaidMtd) : null)
+  const paygProjected =
+    item.payg_projected_month ??
+    (projected !== null ? Math.max(0, projected - prepaidMtd) : null)
+  const planTitle = isPurePrepaid
+    ? `预测本月 ${amount(item.projected_month, item.currency)}（${boundaryNote}）\n` +
+      `= 包年预付 ${amount(prepaidMtd, item.currency)} + 额外按量已出 ${amount(paygMtd, item.currency)}` +
+      (mtdBreak ? `\n（${mtdBreak.slice(0, -1)}）` : '')
+    : `预测本月 ${amount(item.projected_month, item.currency)}${item.projected_floored_by_live ? '（已按当前最新已出兜底）' : ''}\n` +
+      `= ${hasLiveDelta ? '上次分析已出' : '本月已出'} ${amount(baseMtd, item.currency)}（${mtdBreak}${hasPrepaidOrder ? `含包年预付 ${amount(prepaidMtd, item.currency)} + 按量已出 ${amount(paygMtd, item.currency)}，` : ''}${boundaryNote}）\n` +
+      `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
+      `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
+      (hasLiveDelta
+        ? `\n当前最新已出 ${amount(liveMtd, item.currency)}（${
+            item.projected_floored_by_live
+              ? '已超过上次预测，点「重新分析」后重算'
+              : '下次定时或点「重新分析」后更新预测'
+          }）`
+        : '')
   const targetNote =
     item.instance_target !== null ? '自定义' : item.global_target !== null ? '全局' : ''
   const compareValue =
     item.target_source === 'instance'
-      ? projected
+      ? paygProjected
       : item.target_source === 'global'
         ? item.global_pool_projected
         : null
   const refLine = item.target_line ?? item.waiver_threshold
   const actualCompare =
     item.target_source === 'instance'
-      ? item.month_to_date
-      : (item.account_month_to_date ?? item.month_to_date)
+      ? paygMtd
+      : (item.account_payg_month_to_date ?? paygMtd)
   const usagePct =
     refLine !== null && refLine > 0 && actualCompare !== null && Number.isFinite(actualCompare)
       ? Math.max(0, Math.min(100, (actualCompare / refLine) * 100))
@@ -247,22 +262,31 @@ function ItemRow({
         ? 'is-warn'
         : 'is-ok'
   const ledgerSub = ledgerSubLabel(item)
+  const prepaidCompareHint =
+    hasPrepaidOrder || (item.account_prepaid_month_to_date ?? 0) > 1e-4
+      ? '（已扣包年预付）'
+      : ''
   const targetTitle =
     item.target_line !== null
-      ? `\n目标上限 ${amount(item.target_line, item.currency)}${targetNote ? `（${targetNote}）` : ''}` +
+      ? `\n目标上限 ${amount(item.target_line, item.currency)}${targetNote ? `（${targetNote}）` : ''}${prepaidCompareHint}` +
         (compareValue !== null && targetKnown
-          ? `\n${item.target_source === 'global' ? '账号合计预测' : '自定义预测'} ${amount(compareValue, item.currency)}（${over ? '超上限' : '目标内'}）`
+          ? `\n${item.target_source === 'global' ? '账号按量合计预测' : '额外按量预测'} ${amount(compareValue, item.currency)}（${over ? '超上限' : '目标内'}）`
           : '')
       : '\n未设目标上限'
   const avgOpen = Math.round((item.avg_daily_hours ?? 0) * 10) / 10
-  const openTitle =
-    item.open_hourly !== null
+  const openTitle = isPrepaid && item.open_hourly === null
+    ? '包年包月预付实例，不按开机小时计费'
+    : item.open_hourly !== null
       ? `到月底剩余正常开机 ${openLeft}h（${hostLabel}）\n` +
         `${rate(item.open_hourly, item.currency)}/小时 · 近 ${days} 天开机日账单平均（日均开机 ${avgOpen}h，含固定扣费）` +
         (item.price_fallback ? `\n近 ${days} 天缺少开机样本，已用更早账单估算` : '')
       : '已拉取的账单里还没有开机记录'
-  const idleTitle =
-    item.idle_hourly !== null
+  const hasPaygIdle = (item.idle_hourly ?? 0) > 1e-9
+  const idleTitle = isPrepaid
+    ? hasPaygIdle
+      ? `包年包月实例下的按量附加项（如额外按量盘/流量等）：${rate(item.idle_hourly, item.currency)}/小时`
+      : '包年包月预付实例，停机不额外按小时计费'
+    : item.idle_hourly !== null
       ? `到月底剩余停机 ${idleLeft}h（${hostLabel}）\n` +
         `${rate(item.idle_hourly, item.currency)}/小时 · ` +
         (item.stop_mode === 'Stop'
@@ -297,19 +321,27 @@ function ItemRow({
       <div className="cost-cell-num" data-label="正常开机 / 小时费" title={openTitle}>
         <b className="tabular">{rate(item.open_hourly, item.currency)}</b>
         <em className="tabular">
-          {item.open_hourly !== null
-            ? hostLabel
-            : '暂无开机样本'}
+          {isPrepaid && item.open_hourly === null
+            ? '包年预付'
+            : item.open_hourly !== null
+              ? hostLabel
+              : '暂无开机样本'}
         </em>
       </div>
       <div className="cost-cell-num" data-label="停机 / 小时费" title={idleTitle}>
-        <b className="tabular">{rate(item.idle_hourly, item.currency)}</b>
+        <b className="tabular">
+          {isPrepaid && !hasPaygIdle ? '—' : rate(item.idle_hourly, item.currency)}
+        </b>
         <em className={`tabular${item.stop_degraded ? ' cost-warn-text' : ''}`}>
-          {item.stop_degraded
-            ? '节省停机退化!'
-            : item.idle_hourly !== null
-              ? stopLabel(item)
-              : stopHint(item)}
+          {isPrepaid
+            ? hasPaygIdle
+              ? '按量附加项'
+              : '包年包月'
+            : item.stop_degraded
+              ? '节省停机退化!'
+              : item.idle_hourly !== null
+                ? stopLabel(item)
+                : stopHint(item)}
         </em>
       </div>
       <TargetCell item={item} onSaved={onSaved} />
@@ -319,11 +351,13 @@ function ItemRow({
         title={
           item.last_day
             ? `已拉取 ${item.days_observed} 天账单 · 最近账单日 ${item.last_day} · ${boundaryNote}`
-            : undefined
+            : isPurePrepaid
+              ? boundaryNote
+              : undefined
         }
       >
-        <Badge tone={ledgerSub.warn ? 'amber' : 'gray'} dot={false}>
-          {item.days_observed > 0 ? `近 ${days} 天单价` : '暂无数据'}
+        <Badge tone={isPurePrepaid ? 'green' : ledgerSub.warn ? 'amber' : 'gray'} dot={false}>
+          {isPurePrepaid ? '包年包月' : item.days_observed > 0 ? `近 ${days} 天单价` : '暂无数据'}
         </Badge>
         <span className={ledgerSub.warn ? 'cost-warn-text' : undefined}>{ledgerSub.text}</span>
       </div>
@@ -346,9 +380,9 @@ function ItemRow({
             {(item.account_instance_count ?? 1) > 1 &&
             item.target_source === 'global' &&
             item.global_pool_projected !== null &&
-            item.projected_month !== null &&
-            Math.abs(item.global_pool_projected - item.projected_month) >= 0.01
-              ? ` · 账号 ${amount(item.global_pool_projected, item.currency)}`
+            paygProjected !== null &&
+            Math.abs(item.global_pool_projected - paygProjected) >= 0.01
+              ? ` · 账号按量 ${amount(item.global_pool_projected, item.currency)}`
               : ''}
           </em>
         </div>
