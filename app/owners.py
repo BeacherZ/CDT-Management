@@ -7,9 +7,13 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 from . import repo
+
+_lock = threading.RLock()
 
 KEEPALIVE = "keepalive"
 # 换班组的 kind 走线上一贯口径 "group"（和 DNS 目标类型同名），不是 "shift"。
@@ -47,7 +51,15 @@ def managed_map() -> dict[int, dict[str, Any]]:
                 "active": bool(group.get("enabled")),
                 "duty": int(member["server_id"]) == duty_id,
             }
+    from .shift import actual_duty
+
+    now_ts = time.time()
     for group in repo.list_groups():
+        duty_id = 0
+        if group.get("enabled"):
+            picked = actual_duty(group, now_ts)
+            if picked is not None:
+                duty_id = int(picked[0]["server_id"])
         for member in group.get("members") or []:
             if not member.get("enabled"):
                 continue
@@ -56,6 +68,7 @@ def managed_map() -> dict[int, dict[str, Any]]:
                 "group_id": int(group["id"]),
                 "name": group.get("name") or "",
                 "active": bool(group.get("enabled")),
+                "duty": bool(group.get("enabled")) and int(member["server_id"]) == duty_id,
             }
     for item in repo.list_keepalives():
         server_id = int(item["server_id"])

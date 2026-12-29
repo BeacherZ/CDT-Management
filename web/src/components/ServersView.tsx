@@ -198,9 +198,7 @@ export default function ServersView({
     }
     const nextVisible = [...visibleIds]
     const [moved] = nextVisible.splice(from, 1)
-    // 向下拖时 to 是删除前算的：先 splice 掉 from，目标整体左移一位，
-    // 直接插到 to 会落在目标后面（差一格）。向上拖不受影响。
-    nextVisible.splice(from < to ? to - 1 : to, 0, moved)
+    nextVisible.splice(to, 0, moved)
     // 筛选状态下只重排「看得见的那些位置」，被筛掉的机器原地不动
     const slots = new Set(visibleIds)
     let cursor = 0
@@ -301,6 +299,8 @@ export default function ServersView({
           onAddToKeepalive={onAddToKeepalive}
           onBilling={onBilling}
           onReplaceEip={onReplaceEip}
+          onRollbackEip={onRollbackEip}
+          onReleaseOldEip={onReleaseOldEip}
         />
       ) : (
         <div className="server-grid">
@@ -518,6 +518,8 @@ function ServerTable({
   onAddToKeepalive,
   onBilling,
   onReplaceEip,
+  onRollbackEip,
+  onReleaseOldEip,
 }: {
   servers: Server[]
   owners: Map<number, Managed>
@@ -531,6 +533,8 @@ function ServerTable({
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
   onReplaceEip: (server: Server) => void
+  onRollbackEip: (server: Server) => void
+  onReleaseOldEip: (server: Server) => void
 }) {
   const mask = useMask()
   return (
@@ -561,7 +565,7 @@ function ServerTable({
             const refreshing = refreshingId === server.id
             const locked = !ownerManualFree(owner)
             return (
-              <tr key={server.id}>
+              <tr key={server.id} className={running ? 'is-live' : undefined}>
                 <td data-label="状态">
                   {/* 状态与停机模式拆成两行：并排塞进一枚胶囊时「已停机 · 节省停机」
                       比整列还宽，会溢出压到右边的站点/地域列上 */}
@@ -632,10 +636,10 @@ function ServerTable({
                     }
                   >
                     <span className="server-table-mono">
-                      {gb(server.traffic_used ?? 0)}
+                      {server.traffic_used === null ? '未读取' : gb(server.traffic_used)}
                     </span>
                     <span className="server-table-muted"> / {server.quota_gb} GB</span>
-                    {(server.traffic_used ?? 0) >= server.threshold_gb && (
+                    {server.traffic_used !== null && server.traffic_used >= server.threshold_gb && (
                       <AlertTriangle size={11} style={{ color: 'var(--red)' }} />
                     )}
                   </div>
@@ -684,6 +688,25 @@ function ServerTable({
                       >
                         <HeartPulse size={13} />
                       </button>
+                    )}
+                    {server.eip?.old_kept && !server.eip?.pending && (
+                      <>
+                        <button
+                          className="btn ghost sm"
+                          title={`回退旧 IP ${mask.ip(server.eip.old_ip)}`}
+                          onClick={() => onRollbackEip(server)}
+                        >
+                          回退 IP
+                        </button>
+                        <button
+                          className="btn ghost sm"
+                          title={`释放保留的旧 IP ${mask.ip(server.eip.old_ip)}`}
+                          style={{ color: 'var(--red)' }}
+                          onClick={() => onReleaseOldEip(server)}
+                        >
+                          释放旧 IP
+                        </button>
+                      </>
                     )}
                     <button
                       className="btn ghost icon sm"

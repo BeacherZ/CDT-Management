@@ -528,6 +528,17 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def close() -> None:
+    """关闭并清理当前线程持有的 SQLite 连接（供优雅停机或测试清理使用）。"""
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _local.conn = None
+
+
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
@@ -822,12 +833,18 @@ def init_db() -> None:
             return
         conn = connect()
         conn.executescript(SCHEMA)
-        _migrate(conn)
-        for key, value in DEFAULTS.items():
-            conn.execute(
-                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
-                (key, value),
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _migrate(conn)
+            for key, value in DEFAULTS.items():
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+                    (key, value),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         _initialized = True
 
 

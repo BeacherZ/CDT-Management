@@ -66,19 +66,34 @@ format_ver() {
     esac
 }
 
+HOST_IP=""
+INHERITED_ENVS=""
+HAS_CUSTOM_UID=0
+
 inherit_container_config() {
     if [ -z "$PORT_EXPLICIT" ]; then
-        local old_port
+        local old_port old_ip
         old_port="$(docker inspect -f '{{range $p, $conf := .HostConfig.PortBindings}}{{if eq $p "8080/tcp"}}{{(index $conf 0).HostPort}}{{end}}{{end}}' "$NAME" 2>/dev/null || true)"
+        old_ip="$(docker inspect -f '{{range $p, $conf := .HostConfig.PortBindings}}{{if eq $p "8080/tcp"}}{{(index $conf 0).HostIp}}{{end}}{{end}}' "$NAME" 2>/dev/null || true)"
         case "$old_port" in
             ''|*[!0-9]*) ;;
             *) PORT="$old_port" ;;
+        esac
+        case "$old_ip" in
+            ''|'0.0.0.0'|'::') HOST_IP="" ;;
+            *) HOST_IP="$old_ip" ;;
         esac
     fi
     if [ -z "$DIR_EXPLICIT" ]; then
         local old_dir
         old_dir="$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' "$NAME" 2>/dev/null || true)"
         [ -n "$old_dir" ] && DIR="$old_dir"
+    fi
+    # 继承用户自定义的环境变量（代理、PUID/PGID、TZ、CDT_* 等），不丢失原有配置
+    local env_line
+    INHERITED_ENVS="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" 2>/dev/null || true)"
+    if printf '%s\n' "$INHERITED_ENVS" | grep -qE '^(PUID|PGID)='; then
+        HAS_CUSTOM_UID=1
     fi
 }
 
@@ -115,37 +130,52 @@ show_url() {
 }
 
 remove_project() {
-    # 防手滑：DIR 传成系统目录时直接拒绝，rm -rf 不能赌
-    case "$DIR" in
+    # 规范化路径（去掉尾部斜杠）防 /etc/ 绕过保护检查
+    local clean_dir="$DIR"
+    while [ "$clean_dir" != "/" ] && [ "${clean_dir%/}" != "$clean_dir" ]; do
+        clean_dir="${clean_dir%/}"
+    done
+    case "$clean_dir" in
         "" | "/" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/opt" | "/bin" | "/boot")
             die "拒绝删除 $DIR：这不像项目数据目录，请用 DIR=/your/path 明确指定"
             ;;
     esac
     if command -v docker >/dev/null 2>&1; then
+        local cur_img
+        cur_img="$(docker inspect -f '{{.Config.Image}}' "$NAME" 2>/dev/null || true)"
         say "删除容器 $NAME"
         docker rm -f "$NAME" >/dev/null 2>&1 || true
-        # 镜像名去掉 tag 部分：localhost:5000/x/y:latest 要留 registry 的端口，
-        # 所以不能简单按第一个冒号切。
-        case "$IMAGE" in
-            *@*) repo="${IMAGE%@*}" ;;
-            *:*) repo="${IMAGE%:*}" ;;
-            *) repo="$IMAGE" ;;
-        esac
-        say "删除镜像 $repo"
-        # 镜像在本地可能挂着多个 tag（比如用户手动 pull 过 :1.1.12）。这时
-        # `docker rmi <单个 tag>` 会以「image is referenced in multiple
-        # repositories」失败退出；错误再被吞掉，镜像就留在本地了 —— 下次安装的
-        # docker pull 直接命中缓存、一个字节都不下载，GHCR 那边也就统计不到。
-        # 所以按仓库名把所有本地 tag 一起清掉，而不是只删 $IMAGE 那一个。
-        docker rmi -f "$IMAGE" >/dev/null 2>&1 || true
-        docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
-            { grep -F "${repo}:" || true; } |
-            while read -r ref; do
-                docker rmi -f "$ref" >/dev/null 2>&1 || true
-            done
+        # 仅当最后一个 '/' 之后存在 ':' 才视为 tag（避免 localhost:5000/cdt 误截为 localhost）
+        local img_ref repo tail_seg
+        for img_ref in "$IMAGE" "$cur_img"; do
+            [ -n "$img_ref" ] || continue
+            case "$img_ref" in
+                *@*) repo="${img_ref%@*}" ;;
+                *)
+                    tail_seg="${img_ref##*/}"
+                    case "$tail_seg" in
+                        *:*) repo="${img_ref%:*}" ;;
+                        *) repo="$img_ref" ;;
+                    esac
+                    ;;
+            esac
+            say "删除镜像 $repo"
+            docker rmi -f "$img_ref" >/dev/null 2>&1 || true
+            docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
+                { grep -F "${repo}:" || true; } |
+                while read -r ref; do
+                    docker rmi -f "$ref" >/dev/null 2>&1 || true
+                done
+        done
         # 删完自检：还留着就明确告警，别静默当成功
+        local base_tail="${IMAGE##*/}"
+        local base_repo="$IMAGE"
+        case "$IMAGE" in
+            *@*) base_repo="${IMAGE%@*}" ;;
+            *) case "$base_tail" in *:*) base_repo="${IMAGE%:*}" ;; esac ;;
+        esac
         left="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
-            { grep -F "${repo}:" || true; })"
+            { grep -F "${base_repo}:" || true; })"
         if [ -n "$left" ]; then
             warn "镜像没删干净，下次安装会命中本地缓存、不会重新下载："
             printf '%s\n' "$left" | sed 's/^/      /'
@@ -333,26 +363,58 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
         say "已安装：当前 ${CUR_TEXT} → 最新 ${LATEST_TEXT}，开始升级"
         OLD_IMG_ID="$CUR_ID"
     fi
-    docker rm -f "$NAME" >/dev/null
+    OLD_BACKUP_NAME="${NAME}-old-$$"
+    docker stop "$NAME" >/dev/null 2>&1 || true
+    docker rename "$NAME" "$OLD_BACKUP_NAME" >/dev/null
 fi
 
 say "数据目录：$DIR"
 mkdir -p "$DIR"
-# 容器入口会自己把 /data 交给运行用户，这里先做一遍只是双保险：
-# 万一镜像被换成了旧版本、或者宿主机是 NFS 这种容器内改不动属主的挂载，能提前兜住。
-chown -R 10001:10001 "$DIR" 2>/dev/null ||
-    warn "改不了 $DIR 的属主，交给容器自己处理；若仍报权限错误，手动执行：sudo chown -R 10001:10001 $DIR"
+# 若原容器未设置自定义 PUID/PGID，才把宿主机目录交给默认 10001:10001
+if [ "$HAS_CUSTOM_UID" != "1" ]; then
+    chown -R 10001:10001 "$DIR" 2>/dev/null ||
+        warn "改不了 $DIR 的属主，交给容器自己处理；若仍报权限错误，手动执行：sudo chown -R 10001:10001 $DIR"
+fi
+
+PORT_BIND="${HOST_IP:+${HOST_IP}:}${PORT}:8080"
+EXTRA_ENV_ARGS=()
+HAS_TZ=0
+HAS_DATA_DIR=0
+if [ -n "$INHERITED_ENVS" ]; then
+    while IFS= read -r env_item; do
+        [ -n "$env_item" ] || continue
+        case "$env_item" in
+            PATH=*|HOME=*|HOSTNAME=*|LANG=*|GPG_KEY=*|PYTHON_*|PYTHONUNBUFFERED=*|PYTHONDONTWRITEBYTECODE=*|PIP_*|CDT_CHANNEL=*)
+                continue
+                ;;
+            TZ=*) HAS_TZ=1; EXTRA_ENV_ARGS+=(-e "$env_item") ;;
+            CDT_DATA_DIR=*) HAS_DATA_DIR=1; EXTRA_ENV_ARGS+=(-e "$env_item") ;;
+            *) EXTRA_ENV_ARGS+=(-e "$env_item") ;;
+        esac
+    done <<EOF
+$INHERITED_ENVS
+EOF
+fi
+[ "$HAS_TZ" = "1" ] || EXTRA_ENV_ARGS+=(-e "TZ=Asia/Shanghai")
+[ "$HAS_DATA_DIR" = "1" ] || EXTRA_ENV_ARGS+=(-e "CDT_DATA_DIR=/data")
 
 say "启动容器"
 if ! docker run -d --name "$NAME" --restart unless-stopped \
     --init \
     --log-opt max-size=10m --log-opt max-file=3 \
-    -p "${PORT}:8080" \
-    -e TZ=Asia/Shanghai \
-    -e CDT_DATA_DIR=/data \
+    -p "$PORT_BIND" \
+    "${EXTRA_ENV_ARGS[@]}" \
     -v "${DIR}:/data" \
     "$IMAGE" >/dev/null; then
+    if [ -n "${OLD_BACKUP_NAME:-}" ]; then
+        warn "新容器启动失败，正在回滚恢复旧容器"
+        docker rename "$OLD_BACKUP_NAME" "$NAME" >/dev/null 2>&1 || true
+        docker start "$NAME" >/dev/null 2>&1 || true
+    fi
     die "容器没起来。多半是端口 ${PORT} 被占用：换一个端口重跑，例如 PORT=18282"
+fi
+if [ -n "${OLD_BACKUP_NAME:-}" ]; then
+    docker rm -f "$OLD_BACKUP_NAME" >/dev/null 2>&1 || true
 fi
 
 say "等待面板响应"

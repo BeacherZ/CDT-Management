@@ -59,7 +59,7 @@ AWAITING_PHASES = ("starting", "switching", "settling")
 # 所以这里只列「开着的」三种。DNS 巡检靠这份清单判断「此刻别动解析」：
 # 漏一个（比如新建组的 balance_new、掉线拉起的 balance_recover），巡检就会在
 # 切换中途抢先把域名指过去，结算时再写一句「IP 未变化」，前后矛盾。
-RUNNING_EVENT_KINDS = ("balance_switch", "balance_new", "balance_recover")
+RUNNING_EVENT_KINDS = ("balance_switch", "balance_new", "balance_recover", "balance_failover")
 
 # 「当班超限、但组里关了故障转移」这条熔断的原因标记。
 # 它和「全员到阈值」共用 phase=exhausted，但解除条件完全不同，靠这句话分辨。
@@ -174,6 +174,28 @@ def _candidate_status(rows: list[dict[str, Any]], exclude: set[int]) -> str:
         if not over_limit(row):
             return "ok"
     return "over" if known else "unknown"
+
+
+def _tried_prefix(group_id: int) -> str:
+    return f"balance_tried:{int(group_id)}:"
+
+
+def _load_tried(group_id: int, rows: list[dict[str, Any]]) -> set[int]:
+    prefix = _tried_prefix(group_id)
+    out: set[int] = set()
+    for row in rows:
+        sid = int(row["id"])
+        if repo.get_flag(f"{prefix}{sid}"):
+            out.add(sid)
+    return out
+
+
+def _mark_tried(group_id: int, server_id: int) -> None:
+    repo.set_flag(f"{_tried_prefix(group_id)}{int(server_id)}")
+
+
+def _clear_tried(group_id: int) -> None:
+    repo.clear_flags_like(_tried_prefix(group_id))
 
 
 def _stall_key(group_id: int, server_id: int) -> str:
@@ -392,12 +414,14 @@ def _reconcile(
 
     interval = max(60, int(group.get("interval_minutes") or 60)) * 60
     tz = shift._timezone(config.get("timezone") or "Asia/Shanghai")
-    cycle = _month_key(now, tz)
+    # 账期键严格按阿里云北京时间（UTC+8）自然月重置，避免海外时区用户跨月偏移
+    cycle = _month_key(now, shift._BILL_TZ)  # noqa: SLF001
     state = repo.get_balance_state(group_id) or {}
+    cycle_rolled = str(state.get("cycle_key") or "") != cycle
 
     # 跨月：额度归零，档位起点跟着清。当前当班先不动 —— 月初全员都是 0，
     # 这时候按规则评会立刻乱切一轮，等下一个评估点再看。
-    if str(state.get("cycle_key") or "") != cycle:
+    if cycle_rolled:
         state = repo.upsert_balance_state(
             group_id,
             cycle_key=cycle,
@@ -418,26 +442,48 @@ def _reconcile(
     if phase in AWAITING_PHASES:
         return _advance(group, state, rows, config, now, fast)
     if phase == "exhausted":
+        due_recheck = cycle_rolled or (not fast and now >= int(state.get("next_eval_at") or 0))
         if str(state.get("note") or "") == STOP_DUTY_NOTE:
-            # 关着故障转移时只停了当班：必须等**这台自己**流量回落（月初重置 /
-            # 调高阈值）才恢复。不能因为「别的成员没超」就换人 —— 那等于绕过了
-            # 用户的开关，绕了一圈还是自动换了一台。
             held = _find(rows, int(state.get("duty_server_id") or 0))
             if held is None:
-                # 被停的那台已经不在组里（用户改了成员）：没有「等它回落」可言，
-                # 直接解除，让下一轮按新成员重新指派，否则整组永久卡在熔断上
                 ready = True
             else:
+                if due_recheck:
+                    try:
+                        shift._refresh(held, with_traffic=True)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("均衡组熔断复查当班流量失败 group=%s: %s", group_id, exc)
+                    # 同时检查开启了 off_action=keep 仍在运行的待机成员，防止熔断期白烧流量
+                    for other in rows:
+                        if int(other["id"]) == int(held["id"]):
+                            continue
+                        if not _is_running(other):
+                            continue
+                        try:
+                            shift._refresh(other, with_traffic=True)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if over_limit(other):
+                            _stop_member(group, other, config)
+                    state = repo.upsert_balance_state(
+                        group_id, next_eval_at=int(now + EXHAUSTED_RECHECK)
+                    )
                 ready = _used(held) is not None and not over_limit(held)
                 if not ready:
-                    # 上一轮停机可能失败了（限流 / 瞬态）：按几分钟一次的节奏补停。
-                    # 不补的话这台会把额度烧穿 —— exhausted 之后不会再走正常换人流程，
-                    # 事件里那句「下一轮还会再来」也就成了空话。
                     _retry_stop_held(group_id, held)
         else:
-            # 熔断（能读到的都到阈值）：任一台流量回落就解除，下一轮重新指派
+            if due_recheck:
+                for row in rows:
+                    try:
+                        shift._refresh(row, with_traffic=True)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("均衡组熔断复查流量失败 group=%s server=%s: %s", group_id, row.get("id"), exc)
+                state = repo.upsert_balance_state(
+                    group_id, next_eval_at=int(now + EXHAUSTED_RECHECK)
+                )
             ready = any(_used(row) is not None and not over_limit(row) for row in rows)
         if ready:
+            _clear_tried(group_id)
             state = repo.upsert_balance_state(
                 group_id, phase="idle", duty_server_id=0, next_eval_at=0
             )
@@ -645,15 +691,34 @@ def _advance(
         return {"group": group_id, "state": "idle"}
 
     target_id = int(target["id"])
+    prev_id = int(state.get("prev_duty_id") or 0)
+    prev_row = _find(rows, prev_id) if prev_id else None
+    note_reason = str(state.get("note") or "")
+    failover_enabled = bool(group.get("failover_enabled"))
     shift._refresh(target, with_traffic=not fast)
+
+    def _prev_healthy() -> bool:
+        return bool(
+            prev_row is not None
+            and note_reason in ("flow", "manual")
+            and _is_running(prev_row)
+            and not over_limit(prev_row)
+        )
 
     # 接替的那台自己已经到阈值了：别把域名指过去，换下一个。
     # 放在「是否 Running」之前判断：跑着但超限同样不能接，否则结算完下一轮又要切，
     # 这中间域名还白白指了一趟烧穿流量的机器。
     if over_limit(target):
-        exclude = {target_id, int(state.get("prev_duty_id") or 0)}
+        if not failover_enabled:
+            if _prev_healthy():
+                return _give_up_switch(group_id, state, "接替成员已到阈值，保持原当班继续运行")
+            return _stop_duty(group, state, rows, config, now, target)
+        tried = _load_tried(group_id, rows) | {target_id}
+        exclude = tried | ({prev_id} if prev_id else set())
         pick = _least(rows, exclude=exclude)
         if pick is None:
+            if _prev_healthy():
+                return _give_up_switch(group_id, state, "接替成员已到阈值，保持原当班继续运行")
             result = _no_candidate(
                 group, rows, config, now, exclude, note="接替成员也已到阈值"
             )
@@ -661,19 +726,22 @@ def _advance(
                 return result
             # 读不到流量、又没人能接：别把这一轮挂在 starting 上无限等
             return _give_up_switch(group_id, state, "接替成员超限且没有其他可用成员，切换中止")
-        repo.add_event_progress(
-            int(state.get("event_id") or 0),
-            f"{target.get('label') or '接替成员'} 流量已到阈值，改由 {pick.get('label') or '其他成员'} 接替",
-        )
+        _mark_tried(group_id, target_id)
+        old_eid = int(state.get("event_id") or 0)
+        msg = f"{target.get('label') or '接替成员'} 流量已到阈值，改由 {pick.get('label') or '其他成员'} 接替"
+        repo.add_event_progress(old_eid, msg)
+        if old_eid:
+            repo.finish_event(old_eid, "done", msg)
         _clear_wait(group_id, target_id)
-        repo.upsert_balance_state(group_id, phase="idle")
+        repo.upsert_balance_state(group_id, phase="idle", event_id=0)
         fresh = repo.get_balance_state(group_id) or {}
         return _begin(group, fresh, rows, config, now, pick, "traffic", verify=not fast)
 
     if _is_running(target):
-        # 起来了：把「掉线多久 / 试了几次」清掉，下次它再掉线从头算
+        # 起来了：把「掉线多久 / 试了几次 / 已试列表」清掉，下次它再掉线从头算
         _clear_wait(group_id, target_id)
-        return _settle(group, state, rows, config, now, str(state.get("note") or ""))
+        _clear_tried(group_id)
+        return _settle(group, state, rows, config, now, note_reason)
 
     attempts = int(state.get("attempts") or 0)
     waited = now - float(state.get("last_switch_at") or 0)
@@ -690,9 +758,24 @@ def _advance(
         )
 
     if (attempts >= START_TRIES and down_for >= STALL_SECONDS) or waited > START_TIMEOUT:
-        exclude = {target_id, int(state.get("prev_duty_id") or 0)}
+        if not failover_enabled:
+            if _prev_healthy():
+                return _give_up_switch(group_id, state, "接替成员未就绪，保持原当班继续运行")
+            # 关故障转移时不允许自动切给别的成员：收尾超时事件并继续按限频拉起或回退
+            if _start(group_id, target):
+                repo.upsert_balance_state(group_id, attempts=attempts + 1)
+            return {"group": group_id, "state": "starting"}
+        tried = _load_tried(group_id, rows) | {target_id}
+        exclude = tried | ({prev_id} if prev_id else set())
         pick = _least(rows, exclude=exclude)
         if pick is None:
+            if _prev_healthy():
+                return _give_up_switch(group_id, state, "接替成员多次拉起未成功，保持原当班继续运行")
+            # 所有成员均已试过但没有全部超限时，中止切换避免 3+ 机无限乒乓或误把健康机熔断
+            if _candidate_status(rows, {target_id} | ({prev_id} if prev_id else set())) != "over":
+                return _give_up_switch(
+                    group_id, state, "候选成员均未能拉起，切换中止"
+                )
             result = _no_candidate(
                 group, rows, config, now, exclude, note="接替成员多次拉起未成功"
             )
@@ -701,15 +784,17 @@ def _advance(
             return _give_up_switch(
                 group_id, state, "接替成员未就绪且没有其他可用成员，切换中止"
             )
-        repo.add_event_progress(
-            int(state.get("event_id") or 0),
-            f"{target.get('label') or '接替成员'} 未就绪，改由 {pick.get('label') or '其他成员'} 接替",
-        )
+        _mark_tried(group_id, target_id)
+        old_eid = int(state.get("event_id") or 0)
+        msg = f"{target.get('label') or '接替成员'} 未就绪，改由 {pick.get('label') or '其他成员'} 接替"
+        repo.add_event_progress(old_eid, msg)
+        if old_eid:
+            repo.finish_event(old_eid, "done", msg)
         # 只清 phase，保留 duty_server_id：_begin 会把它写进 prev_duty_id，
         # 结算通知里「超限/离线账号」才指得准。以前这里连 duty 一起清零，
         # 换人结算后 prev 变成 0，故障转移通知只剩「当班账号」一段。
         _clear_wait(group_id, target_id)
-        repo.upsert_balance_state(group_id, phase="idle")
+        repo.upsert_balance_state(group_id, phase="idle", event_id=0)
         fresh = repo.get_balance_state(group_id) or {}
         return _begin(group, fresh, rows, config, now, pick, "stall", verify=not fast)
 
@@ -1465,6 +1550,7 @@ def _give_up_switch(group_id: int, state: dict[str, Any], note: str) -> dict[str
       - 当班必须退回 prev。这时候域名还指着原来那台（DNS 只在 _settle 里改），
         状态不能跑到现实前面，否则下一轮会按「当班是那台没起来的机器」去判断。
     """
+    _clear_tried(group_id)
     _abort_event(state, note)
     repo.upsert_balance_state(
         group_id,
@@ -1852,6 +1938,7 @@ def pause_group(group_id: int) -> None:
     """均衡组被手动暂停：加锁立即收尾尚未完成的等待事件，不再占用加速通道。"""
     gid = int(group_id)
     with _lock:
+        _clear_tried(gid)
         _settle_abandon(gid, "均衡组已停用，停止等待成员到位")
 
 
@@ -1889,16 +1976,18 @@ def resume_group(group_id: int) -> None:
 
 def dissolve_group(group_id: int) -> dict[str, Any]:
     """解散只删配置：成员保持当前状态回到闲散手动，不下发任何指令。"""
-    group = repo.get_balance_group(group_id)
-    if group is None:
-        raise ValueError("均衡组不存在")
-    # 先收尾在等成员到位的事件：delete 会把 balance_state 一起删掉，
-    # 留一条永远 running 的事件在列表里转圈，用户点开什么也看不到。
-    _settle_abandon(group_id, "均衡组已解散，停止等待成员到位")
-    repo.delete_balance_group(group_id)
-    title = messages.ev("已解散", messages.obj_balance(str(group.get("name") or "")))
-    repo.add_event("balance_dissolve", title, "组员恢复为闲散手动，未下发启停指令", group_id=group_id)
-    return {"ok": True}
+    with _lock:
+        group = repo.get_balance_group(group_id)
+        if group is None:
+            raise ValueError("均衡组不存在")
+        # 先收尾在等成员到位的事件：delete 会把 balance_state 一起删掉，
+        # 留一条永远 running 的事件在列表里转圈，用户点开什么也看不到。
+        _clear_tried(group_id)
+        _settle_abandon(group_id, "均衡组已解散，停止等待成员到位")
+        repo.delete_balance_group(group_id)
+        title = messages.ev("已解散", messages.obj_balance(str(group.get("name") or "")))
+        repo.add_event("balance_dissolve", title, "组员恢复为闲散手动，未下发启停指令", group_id=group_id)
+        return {"ok": True}
 
 
 def groups_of_server(server_id: int) -> list[int]:

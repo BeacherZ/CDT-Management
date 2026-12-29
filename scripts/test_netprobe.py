@@ -160,7 +160,14 @@ class NetProbeTest(unittest.TestCase):
         self.assertIn("CDT 三网恢复报告（单机保活）", self.sent[1].title)
 
     def test_auto_replace_eip_daily_cap_and_min_targets_guard(self) -> None:
+        from app import aliyun
+        import time as _time
+
         srv = self._add_running_server()
+        # 干跑模式下初始化该实例对应的模拟弹性公网 IP，确保换 IP 预检能查到绑定关系
+        info = aliyun.get_instance(repo.get_server(int(srv["id"]), decrypt_secret=True))
+        repo.update_server_runtime(int(srv["id"]), status="Running", public_ip=info.public_ip)
+        srv = repo.get_server(int(srv["id"]))
         netprobe.save_config({"action": "replace_eip", "confirm_rounds": 2, "daily_eip_cap": 1, "cooldown_min": 15})
         base = 1_700_000_000
 
@@ -174,7 +181,11 @@ class NetProbeTest(unittest.TestCase):
         netprobe.reset_server_state(int(srv["id"]))
         netprobe.ingest(srv, {"targets": self._targets((False, False, False)), "intl_ok": True}, now_ts=base + 120)
         netprobe.ingest(srv, {"targets": self._targets((False, False, False)), "intl_ok": True}, now_ts=base + 180)
-        jobs = db.query("SELECT * FROM eip_replacements")
+        for _ in range(20):
+            jobs = db.query("SELECT * FROM eip_replacements")
+            if jobs:
+                break
+            _time.sleep(0.05)
         self.assertEqual(len(jobs), 1)
         st = netprobe.describe_server(srv, now_ts=base + 180)
         self.assertEqual(st["daily_eip_count"], 1)

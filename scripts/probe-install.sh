@@ -380,13 +380,19 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
       cron_remove
       ;;
   esac
-  # 先回面板销号：脚本手里还有令牌，顺手清掉面板那边的读数与令牌，
-  # 省得人再回去点一次「停用探针」；连不上就提示手动处理，不中断卸载。
-  if [ -f "$STATE_DIR/token" ] && [ -f "$STATE_DIR/base" ]; then
+  # 先回面板销号：优先使用最新注入脚本的 $CDT_TOKEN/$CDT_BASE（防止重置令牌后旧本地文件 401），
+  # 若为空再回退到本机落盘的 $STATE_DIR/token 与 $STATE_DIR/base。
+  UNINST_TOKEN=""
+  UNINST_BASE=""
+  case "$CDT_TOKEN" in ""|__*__) ;; *) UNINST_TOKEN="$CDT_TOKEN" ;; esac
+  case "$CDT_BASE" in ""|__*__) ;; *) UNINST_BASE="$CDT_BASE" ;; esac
+  [ -n "$UNINST_TOKEN" ] || { [ -f "$STATE_DIR/token" ] && UNINST_TOKEN="$(cat "$STATE_DIR/token")"; }
+  [ -n "$UNINST_BASE" ] || { [ -f "$STATE_DIR/base" ] && UNINST_BASE="$(cat "$STATE_DIR/base")"; }
+  if [ -n "$UNINST_TOKEN" ] && [ -n "$UNINST_BASE" ]; then
     step "回面板销号（最多 15 秒）"
     UCODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -X POST \
-      -H "Authorization: Bearer $(cat "$STATE_DIR/token")" \
-      "$(cat "$STATE_DIR/base")/api/v1/probe/uninstall" 2>/dev/null)" || UCODE=000
+      -H "Authorization: Bearer $UNINST_TOKEN" \
+      "$UNINST_BASE/api/v1/probe/uninstall" 2>/dev/null)" || UCODE=000
     case "$UCODE" in
       200) UN_PANEL="记录与令牌已清除" ;;
       *)   UN_PANEL="没清掉（HTTP $UCODE），请回面板点「停用探针」" ;;

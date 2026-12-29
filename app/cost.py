@@ -480,6 +480,22 @@ def is_subscription_row(row: dict[str, Any]) -> bool:
     return False
 
 
+def is_subscription_refund_row(row: dict[str, Any]) -> bool:
+    """判定是否为包年包月预付订单的退款/冲红行（需从 prepaid_mtd 中扣减，防止虚高预付额）。"""
+    amt_raw = row.get("pretax_amount")
+    if amt_raw is None:
+        amt_raw = row.get("PretaxAmount")
+    if amt_raw is None or _f(amt_raw) >= 0:
+        return False
+    sub = str(row.get("subscription_type") or row.get("SubscriptionType") or "").strip().lower()
+    if sub in ("subscription", "prepaid") or "包年" in sub or "包月" in sub:
+        return True
+    item_name = str(
+        row.get("item_name") or row.get("Item") or row.get("ItemName") or ""
+    ).strip().lower()
+    return item_name in _SUBSCRIPTION_ITEM_NAMES or "subscription" in item_name or "包年" in item_name or "包月" in item_name
+
+
 def is_non_recurring_row(row: dict[str, Any]) -> bool:
     """判定是否为非持续按小时计费行（包年预付、退款、调账或负金额），不参与小时单价与持续日均推算。"""
     if is_subscription_row(row):
@@ -885,11 +901,16 @@ def refresh_account(
             currency = str(ov["currency"])
     except Exception as exc:  # noqa: BLE001
         log.warning("费用分析拉取月账单汇总失败 account=%s: %s", key, exc)
-    # 探测到站点与实例配置不一致时，同步纠正同 AK 实例站点，避免后续 account_key 漂移丢失 30 天账单缓存
+    # 探测到站点与实例配置不一致时，同步纠正同 AK 实例站点并迁移 3 张账单表的 account_key，
+    # 避免新旧 key 分裂导致已拉取的 31 天日账单缓存不可见或重复拉取。
     if site and site != configured_site:
         for srv in servers:
             if repo.normalize_site(srv.get("site")) != site:
                 repo.update_server_site(int(srv["id"]), site)
+        new_key = account_key({**servers[0], "site": site})
+        if new_key != key:
+            _migrate_account_key(key, new_key)
+            key = new_key
     if not currency:
         currency = _currency_of(key) or ("USD" if site == "international" else "CNY")
     # 仅在昨日/今日日账单拉取完整且月汇总成功时更新 analysis_overview_mtd；
@@ -919,6 +940,72 @@ def refresh_account(
             servers=servers,
         )
     return {"account": key, "fetched": fetched, "error": error} if error else {"account": key, "fetched": fetched}
+
+
+def _migrate_account_key(old_key: str, new_key: str) -> None:
+    """站点自动纠偏导致 account_key 变更时，将 3 张账单表的缓存无缝迁至新 key。"""
+    if not old_key or not new_key or old_key == new_key:
+        return
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO bill_daily("
+            "  account_key, billing_date, instance_id, billing_item, billing_item_code,"
+            "  product_code, product_name, item_name, service_seconds, usage, pretax_amount,"
+            "  currency, subscription_type, owner_id, updated_at"
+            ") SELECT ?, billing_date, instance_id, billing_item, billing_item_code,"
+            "  product_code, product_name, item_name, service_seconds, usage, pretax_amount,"
+            "  currency, subscription_type, owner_id, updated_at "
+            "FROM bill_daily WHERE account_key=?",
+            (new_key, old_key),
+        )
+        conn.execute("DELETE FROM bill_daily WHERE account_key=?", (old_key,))
+        conn.execute(
+            "INSERT OR REPLACE INTO cost_days(account_key, day, fetched_at) "
+            "SELECT ?, day, fetched_at FROM cost_days WHERE account_key=?",
+            (new_key, old_key),
+        )
+        conn.execute("DELETE FROM cost_days WHERE account_key=?", (old_key,))
+        conn.execute(
+            "INSERT OR IGNORE INTO cost_accounts("
+            "  account_key, site, currency, fetched_at, last_day, error, error_at, owner_id,"
+            "  overview_mtd, overview_cycle, analysis_overview_mtd, analysis_cycle"
+            ") SELECT ?, site, currency, fetched_at, last_day, error, error_at, owner_id,"
+            "  overview_mtd, overview_cycle, analysis_overview_mtd, analysis_cycle "
+            "FROM cost_accounts WHERE account_key=?",
+            (new_key, old_key),
+        )
+        conn.execute("DELETE FROM cost_accounts WHERE account_key=?", (old_key,))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def prune_orphan_accounts() -> None:
+    """删除实例后清理已无任何纳管实例引用的孤儿账号账单缓存，防同 OwnerID 旧 AK 行污染汇总。"""
+    servers = repo.list_servers()
+    active_keys = {account_key(s) for s in servers}
+    all_keys = {
+        str(r["account_key"])
+        for r in db.query("SELECT account_key FROM cost_accounts")
+        if r["account_key"]
+    }
+    orphans = all_keys - active_keys
+    if not orphans:
+        return
+    conn = db.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for ok in orphans:
+            conn.execute("DELETE FROM bill_daily WHERE account_key=?", (ok,))
+            conn.execute("DELETE FROM cost_days WHERE account_key=?", (ok,))
+            conn.execute("DELETE FROM cost_accounts WHERE account_key=?", (ok,))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 _auto_fail_ts = 0.0
@@ -2122,7 +2209,7 @@ def _account_summary(
             mtd += pay
             if inst not in targeted_ids:
                 pool_mtd += pay
-            if is_subscription_row(row):
+            if is_subscription_row(row) or is_subscription_refund_row(row):
                 prepaid_mtd += pay
                 if inst not in targeted_ids:
                     pool_prepaid_mtd += pay
@@ -2199,10 +2286,12 @@ def _account_summary(
     has_analysis_ov = raw_ana_mtd is not None and str(info.get("analysis_cycle") or "") == cycle
     if has_analysis_ov:
         analysis_mtd = max(0.0, float(raw_ana_mtd))
+    elif observed:
+        # 月汇总失败清空 analysis_overview_mtd 时，优先回退到与日账本截止时刻对齐的 ledger_mtd，
+        # 避免拿 10 分钟实时 overview_mtd 叠加旧日账本剩余小时导致重复计费向上漂移。
+        analysis_mtd = ledger_mtd
     elif has_overview:
         analysis_mtd = mtd
-    elif observed:
-        analysis_mtd = ledger_mtd
     else:
         analysis_mtd = mtd
     analysis_pool_mtd = analysis_mtd if not targeted_ids else ledger_pool_mtd
@@ -2227,6 +2316,8 @@ def _account_summary(
         else None
     )
     # 扣掉包年包月一次性预付金额，仅拿额外按量费用对比全局目标上限与国际站免单线
+    prepaid_mtd = min(max(0.0, prepaid_mtd), max(0.0, mtd)) if has_acct_base else max(0.0, prepaid_mtd)
+    pool_prepaid_mtd = min(max(0.0, pool_prepaid_mtd), max(0.0, pool_mtd)) if has_acct_base else max(0.0, pool_prepaid_mtd)
     payg_mtd = max(0.0, mtd - prepaid_mtd) if has_acct_base else None
     payg_pool_mtd = max(0.0, pool_mtd - pool_prepaid_mtd) if has_acct_base else None
     payg_projected = max(0.0, projected - prepaid_mtd) if projected is not None else None
@@ -3152,7 +3243,7 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
                 for row in rows
                 if str(row["billing_date"]).startswith(cycle)
                 and str(row["billing_date"]) <= today_iso
-                and is_subscription_row(row)
+                and (is_subscription_row(row) or is_subscription_refund_row(row))
                 and str(row.get("instance_id") or "") not in own_inst_ids
             ),
         )
@@ -3160,10 +3251,10 @@ def recommend(server_ids: list[int]) -> dict[str, Any]:
         # 并扣除包年包月一次性预付订单，避免预付大额订单挤占同账号按量机的可用时长预算。
         if has_analysis_ov:
             ana_acct_mtd: float | None = max(0.0, float(raw_ana_mtd))
-        elif ov_mtd is not None:
-            ana_acct_mtd = ov_mtd
         elif observed:
             ana_acct_mtd = raw_acct_mtd
+        elif ov_mtd is not None:
+            ana_acct_mtd = ov_mtd
         else:
             ana_acct_mtd = None
         if ana_acct_mtd is not None:

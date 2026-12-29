@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   BellRing,
   Gauge,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import type { Overview, Server } from '../types'
 import { useMask } from '../privacy'
+import { acquireOverlayLayer, isTopOverlayLayer, releaseOverlayLayer, statusLabel } from './ui'
 
 type CmdItem = {
   id: string
@@ -73,7 +75,7 @@ export default function CommandPalette({
       { id: 'nav-servers', group: '导航', label: '实例管理', sub: `${overview.servers.length} 台实例`, icon: ServerIcon, run: () => onNavigate('servers') },
       { id: 'nav-keepalive', group: '导航', label: '托管 · 单机保活', sub: `${overview.keepalives.length} 台`, icon: HeartPulse, run: () => onNavigate('automation', 'keepalive') },
       { id: 'nav-shift', group: '导航', label: '托管 · 联合换班', sub: `${overview.groups.length} 组`, icon: Repeat, run: () => onNavigate('automation', 'shift') },
-      { id: 'nav-balance', group: '导航', label: '托管 · 流量均衡', sub: `${overview.balances.length} 组`, icon: Scale, run: () => onNavigate('automation', 'balance') },
+      { id: 'nav-balance', group: '导航', label: '托管 · 流量均衡', sub: `${(overview.balances ?? []).length} 组`, icon: Scale, run: () => onNavigate('automation', 'balance') },
       { id: 'nav-dns', group: '导航', label: '模块 · DDNS', sub: `${overview.dns.records.length} 条记录`, icon: Globe2, run: () => onNavigate('modules', undefined, 'ddns') },
       { id: 'nav-notify', group: '导航', label: '模块 · 事件报告', sub: '事件列表、通知渠道与推送类别', icon: BellRing, run: () => onNavigate('modules', undefined, 'notify') },
       { id: 'nav-cost', group: '导航', label: '模块 · 费用分析', sub: '月账单预测与费用排雷', icon: Wallet, run: () => onNavigate('modules', undefined, 'cost') },
@@ -103,7 +105,7 @@ export default function CommandPalette({
         id: `srv-${s.id}`,
         group: '节点',
         label: s.label,
-        sub: `${s.public_ip ? mask.ip(s.public_ip) : '无公网IP'} · ${s.instance_status === 'Running' ? '运行中' : '已停机'}`,
+        sub: `${s.public_ip ? mask.ip(s.public_ip) : '无公网IP'} · ${statusLabel(s.instance_status)}`,
         icon: ServerIcon,
         run: () => onSelectServer(s),
       })
@@ -134,11 +136,17 @@ export default function CommandPalette({
     setActive(0)
   }, [query])
 
+  const layerId = useRef(Symbol('cmd-palette'))
+
   useEffect(() => {
     if (!open) return
+    const id = layerId.current
+    acquireOverlayLayer(id)
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (!isTopOverlayLayer(id)) return
         e.preventDefault()
+        e.stopPropagation()
         onClose()
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -153,13 +161,16 @@ export default function CommandPalette({
       }
     }
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      releaseOverlayLayer(id)
+    }
   }, [open, items, active, onClose])
 
   if (!open) return null
 
   let lastGroup = ''
-  return (
+  return createPortal(
     <div className="overlay is-center" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="cmd-dialog" role="dialog" aria-modal="true" aria-label="快捷指令面板">
         <div className="cmd-input-row">
@@ -212,6 +223,7 @@ export default function CommandPalette({
           <span>⌘K / Ctrl+K 随时呼出</span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

@@ -238,7 +238,7 @@ class ManualSwitch(unittest.TestCase):
         events = repo.list_events(limit=50, group_id=self.group_id)
         manual = [e for e in events if e["kind"] == "manual"][0]
         manual_texts = [step["text"] for step in manual["progress"]]
-        self.assertIn(f"DDNS：{ddns.STATUS_DISABLED}", manual_texts)
+        self.assertIn(f"DDNS：{dns.STATUS_UNBOUND}", manual_texts)
 
         # 报告里同样保留这一行
         self.assertEqual(len(self.sent), sent_before + 1, self.sent)

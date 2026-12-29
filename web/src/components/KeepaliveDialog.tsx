@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { HeartPulse, TriangleAlert, Wallet } from 'lucide-react'
 import { post } from '../api'
+import { useMask } from '../privacy'
 import type { CostAccountAdvice, CostMemberAdvice, CostRecommendation, Keepalive, Server } from '../types'
 import { Modal, Segmented, Switch, money } from './ui'
 import TimeField from './TimeField'
@@ -44,6 +45,7 @@ function clockText(hours: number | null | undefined): string {
  * 误导成「必须填」。
  */
 export default function KeepaliveDialog({ server, item, onClose, onSaved, onOpenCost }: Props) {
+  const mask = useMask()
   const editing = Boolean(item?.id)
   const target = (item ?? server) as { label?: string; instance_id?: string } | null
   const [enabled, setEnabled] = useState(item ? item.enabled : true)
@@ -330,9 +332,13 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved, onOpen
         setError('运行窗口要填完整的起止时刻，或者切回「不限」')
         return
       }
-      // 24:00 是「到午夜」的自然写法，库里和接口只认 00:00；终点早于起点表示跨午夜
+      // 24:00 是「到午夜」的自然写法，库里和接口只认 00:00；00:00–24:00 覆盖全天等价于「不限」
       start_time = startTime === '24:00' ? '00:00' : startTime
       end_time = endTime === '24:00' ? '00:00' : endTime
+      if (start_time === '00:00' && end_time === '00:00') {
+        start_time = ''
+        end_time = ''
+      }
     }
 
     let start_day = 0
@@ -407,7 +413,9 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved, onOpen
         <label>实例</label>
         <div className="meta-line" style={{ marginTop: 0 }}>
           <strong style={{ fontSize: 13 }}>{target?.label || '未知实例'}</strong>
-          <code style={{ marginLeft: 8 }}>{target?.instance_id || '未填实例 ID'}</code>
+          <code style={{ marginLeft: 8 }}>
+            {target?.instance_id ? mask.id(target.instance_id) : '未填实例 ID'}
+          </code>
         </div>
         <div className="hint">机器固定不可改；要换机器就移出保活后重新添加。</div>
       </div>

@@ -55,7 +55,8 @@ export default function KeepaliveView({
   onRefresh,
 }: Props) {
   const mask = useMask()
-  const available = servers.length - keepalives.length
+  const keepaliveIds = new Set(keepalives.map((item) => item.server_id))
+  const available = servers.filter((s) => !keepaliveIds.has(s.id) && !groupedIds.has(s.id)).length
 
   return (
     <>
@@ -202,8 +203,8 @@ export default function KeepaliveView({
                   <div className="toggle-text">
                     {groupedIds.has(item.server_id) ? (
                       <>
-                        <strong style={{ fontSize: 13, color: 'var(--amber)' }}>已让位给换班组</strong>
-                        <span>这台机器在换班组里，启停由班次决定，保活不会插手</span>
+                        <strong style={{ fontSize: 13, color: 'var(--amber)' }}>已让位给托管组</strong>
+                        <span>这台机器已加入换班组或均衡组，启停由组流程决定，保活不会插手</span>
                       </>
                     ) : (
                       <>

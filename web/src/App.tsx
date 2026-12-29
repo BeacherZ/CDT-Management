@@ -60,7 +60,7 @@ import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { dnsProviderLabel } from './dnsProviders'
 import { syncClock } from './time'
 import { applySkin, applyTheme, resolveSkin, resolveTheme, watchSystemTheme } from './theme'
-import { PrivacyProvider } from './privacy'
+import { PrivacyProvider, maskInstanceId, maskText } from './privacy'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
 type View = 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings'
@@ -183,18 +183,23 @@ export default function App() {
       : 'classic',
   )
   const [privacyMode, setPrivacyMode] = useState(false)
+  const privacyModeRef = useRef(false)
+  privacyModeRef.current = privacyMode
   const polling = useRef<number | null>(null)
   const pollingBusy = useRef(false)
+  const overviewSeq = useRef(0)
   const failedRounds = useRef(0)
   const settingsRef = useRef<Settings | null>(null)
 
   const toast = useCallback((message: string, tone: Toast['tone'] = 'info') => {
     const id = Date.now() + Math.random()
-    setToasts((current) => [...current, { id, message, tone }])
+    const shown = privacyModeRef.current ? maskText(message) : message
+    setToasts((current) => [...current, { id, message: shown, tone }])
     window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== id)), 4200)
   }, [])
 
   const loadAll = useCallback(async (): Promise<void> => {
+    const seq = ++overviewSeq.current
     const [overviewResult, settingsResult] = await Promise.allSettled([
       api<Overview>('/api/v1/overview'),
       api<Settings>('/api/v1/settings'),
@@ -208,7 +213,9 @@ export default function App() {
       }
       throw error
     }
-    setOverview(overviewResult.value)
+    if (seq >= overviewSeq.current) {
+      setOverview(overviewResult.value)
+    }
 
     if (settingsResult.status === 'fulfilled') {
       settingsRef.current = settingsResult.value
@@ -333,9 +340,12 @@ export default function App() {
     polling.current = window.setInterval(() => {
       if (pollingBusy.current) return
       pollingBusy.current = true
+      const seq = ++overviewSeq.current
       void api<Overview>('/api/v1/overview')
         .then((next) => {
-          setOverview(next)
+          if (seq === overviewSeq.current) {
+            setOverview(next)
+          }
           failedRounds.current = 0
           setStale(false)
         })
@@ -391,7 +401,11 @@ export default function App() {
   async function togglePrivacyMask() {
     const next = !privacyMode
     setPrivacyMode(next)
-    setSettings((cur) => (cur ? { ...cur, privacy_mask: next } : cur))
+    setSettings((cur) => {
+      const updated = cur ? { ...cur, privacy_mask: next } : cur
+      settingsRef.current = updated
+      return updated
+    })
     toast(next ? '隐私打码已开启' : '隐私打码已关闭', 'info')
     try {
       await post('/api/v1/settings', { privacy_mask: next })
@@ -1563,7 +1577,11 @@ export default function App() {
 
       {serverDialog.open && (
         <ServerDialog
-          server={serverDialog.server}
+          server={
+            serverDialog.server?.id
+              ? (overview.servers.find((s) => s.id === serverDialog.server!.id) ?? serverDialog.server)
+              : serverDialog.server
+          }
           defaultThresholdPercent={Number(settings.traffic_threshold_pct) || 90}
           onClose={() => setServerDialog({ open: false, server: null })}
           onSaved={(message) => {
@@ -1597,6 +1615,7 @@ export default function App() {
           group={balanceDialog.group}
           servers={overview.servers}
           onClose={() => setBalanceDialog({ open: false, group: null })}
+          onKeepaliveCleared={() => void loadAll()}
           onSaved={(message) => {
             setBalanceDialog({ open: false, group: null })
             void refreshAfterSave(message)
@@ -1627,12 +1646,12 @@ export default function App() {
                 const inKeepalive = keepaliveIds.has(server.id)
                 const inGroup = groupedIds.has(server.id)
                 const blocked = inKeepalive || inGroup
+                const display = owners.get(server.id) ?? server.managed ?? null
                 const reason = inGroup
-                  ? '已加入联合换班组，一台机器只能进一个组'
+                  ? `已加入${display?.kind === 'balance' ? '流量均衡组' : '联合换班组'}，一台机器只能进一个组`
                   : inKeepalive
                     ? '已加入单机保活，先移出后再添加'
                     : ''
-                const display = owners.get(server.id) ?? server.managed ?? null
                 return (
                   <button
                     type="button"
@@ -1644,7 +1663,13 @@ export default function App() {
                   >
                     <span className="server-pick-main">
                       <span className="server-pick-name">{server.label}</span>
-                      <code className="server-pick-id">{server.instance_id || '未填实例 ID'}</code>
+                      <code className="server-pick-id">
+                        {server.instance_id
+                          ? privacyMode
+                            ? maskInstanceId(server.instance_id)
+                            : server.instance_id
+                          : '未填实例 ID'}
+                      </code>
                     </span>
                     <span
                       className={`owner-tag ${ownerTone(display)}${display && !display.active ? ' paused' : ''}`}

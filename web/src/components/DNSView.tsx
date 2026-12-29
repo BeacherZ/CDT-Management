@@ -911,7 +911,7 @@ export default function DNSView({
                   />
                 </div>
 
-                <div className="dns-col-status" title={record.last_detail || undefined}>
+                <div className="dns-col-status" title={record.last_detail ? mask.text(record.last_detail) : undefined}>
                   <Badge tone={meta.tone} dot pulse={record.state === 'synced' && dns.enabled}>
                     {meta.text}
                   </Badge>
@@ -956,6 +956,7 @@ export default function DNSView({
                   <button
                     className="btn ghost icon sm"
                     title="删除记录（同时删除云端解析记录）"
+                    disabled={working}
                     onClick={() => onRemoveRecord(record.record)}
                   >
                     <Trash2 size={13} style={{ color: 'var(--red)' }} />
@@ -963,8 +964,8 @@ export default function DNSView({
                 </div>
 
                 {record.state === 'error' && (record.last_detail || record.last_status) && (
-                  <div className="dns-error" title={record.last_detail || record.last_status}>
-                    {record.last_detail || record.last_status}
+                  <div className="dns-error" title={mask.text(record.last_detail || record.last_status)}>
+                    {mask.text(record.last_detail || record.last_status)}
                   </div>
                 )}
               </div>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -38,12 +39,30 @@ def create_app() -> FastAPI:
     db.init_db()
     _bootstrap_admin()
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        # 老版本把域名直接写在换班组上，启动时接进绑定表（只接还没绑过的）
+        try:
+            config = repo.get_settings()
+            dns.sync_registry(config)
+            dns.adopt_legacy(config)
+        except Exception:  # noqa: BLE001
+            log.exception("DNS 绑定初始化失败，等待下次对账重试")
+        scheduler.start()
+        log.info("%s v%s 已启动，数据目录 %s", settings.BRAND, settings.VERSION, settings.DATA_DIR)
+        try:
+            yield
+        finally:
+            scheduler.stop()
+            db.close()
+
     app = FastAPI(
         title=settings.BRAND,
         version=settings.VERSION,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_lifespan,
     )
     api.register(app)
 
@@ -96,22 +115,6 @@ def create_app() -> FastAPI:
                 },
                 status_code=503,
             )
-
-    @app.on_event("startup")
-    def _startup() -> None:  # noqa: ANN202
-        # 老版本把域名直接写在换班组上，启动时接进绑定表（只接还没绑过的）
-        try:
-            config = repo.get_settings()
-            dns.sync_registry(config)
-            dns.adopt_legacy(config)
-        except Exception:  # noqa: BLE001
-            log.exception("DNS 绑定初始化失败，等待下次对账重试")
-        scheduler.start()
-        log.info("%s v%s 已启动，数据目录 %s", settings.BRAND, settings.VERSION, settings.DATA_DIR)
-
-    @app.on_event("shutdown")
-    def _shutdown() -> None:  # noqa: ANN202
-        scheduler.stop()
 
     return app
 

@@ -151,6 +151,115 @@ class CostAuditTest(unittest.TestCase):
                 }
             )
 
+    def test_transient_network_retries_and_distinguishes_from_permission(self) -> None:
+        from unittest.mock import patch
+        from app import aliyun, settings
+
+        self._add_server("CN-HK", "china", "cn-hongkong", "i-cn-net", "LTAI5tAuditNet")
+        orig_dry = settings.DRY_RUN
+        settings.DRY_RUN = False
+        try:
+            # 1) 偶发网络不可达：第 1 次失败，第 2 次成功 → 0 告警
+            disk_calls = {"n": 0}
+
+            def _flaky_disks(_acct, _reg):
+                disk_calls["n"] += 1
+                if disk_calls["n"] == 1:
+                    raise aliyun.AliyunError("ECS 接口 DescribeDisks 调用失败：网络不可达", kind="transient")
+                return []
+
+            # 2) 持续网络不可达 → 标记 kind=network，绝不带「需 AliyunEIPFullAccess」
+            def _dead_eips(_acct, _reg):
+                raise aliyun.EIPRequestError("网络不可达（vpc.cn-hongkong.aliyuncs.com）", uncertain=True)
+
+            # 3) 真权限不足 → 立刻失败（仅调用 1 次不重试），标记 kind=auth 且带「需 AliyunECSFullAccess」
+            snap_calls = {"n": 0}
+
+            def _denied_snaps(_acct, _reg):
+                snap_calls["n"] += 1
+                raise aliyun.AliyunError("当前 RAM 凭据未获准执行 ecs:DescribeSnapshots", kind="auth")
+
+            with (
+                patch.object(aliyun, "list_region_available_disks", side_effect=_flaky_disks),
+                patch.object(aliyun, "list_region_available_eips", side_effect=_dead_eips),
+                patch.object(aliyun, "list_region_snapshots", side_effect=_denied_snaps),
+                patch.object(aliyun, "list_region_instances", return_value=[]),
+                patch("time.sleep", lambda _s: None),
+            ):
+                res = cost_audit.scan()
+
+            self.assertEqual(disk_calls["n"], 2)
+            self.assertEqual(snap_calls["n"], 1)
+            by_scope = {w["scope"]: w for w in res["warnings"]}
+            self.assertIn("闲置 EIP", by_scope)
+            self.assertEqual(by_scope["闲置 EIP"]["kind"], "network")
+            self.assertNotIn("需 Aliyun", by_scope["闲置 EIP"]["scope"])
+            self.assertIn("孤儿快照（需 AliyunECSFullAccess）", by_scope)
+            self.assertEqual(by_scope["孤儿快照（需 AliyunECSFullAccess）"]["kind"], "auth")
+        finally:
+            settings.DRY_RUN = orig_dry
+
+    def test_idle_eip_in_cbwp_can_remove_and_release(self) -> None:
+        from unittest.mock import patch
+        from app import aliyun, settings
+
+        self._add_server("CN-CBWP", "china", "cn-hongkong", "i-cn-cbwp", "LTAI5tAuditCbwp")
+        orig_dry = settings.DRY_RUN
+        settings.DRY_RUN = False
+        try:
+            eip_row = {
+                "AllocationId": "eip-cbwp-idle-1",
+                "IpAddress": "8.210.1.2",
+                "Status": "Available",
+                "ChargeType": "PostPaid",
+                "InternetChargeType": "PayByTraffic",
+                "BandwidthPackageId": "cbwp-test-999",
+                "AllocationTime": "2026-12-01T00:00:00Z",
+            }
+            state = {"in_pkg": True, "removed": [], "released": []}
+
+            def _desc(_acct, *, allocation_id="", name=""):  # noqa: ARG001
+                return {**eip_row, "BandwidthPackageId": "cbwp-test-999" if state["in_pkg"] else ""}
+
+            def _remove(_acct, pkg_id, alloc_id, _tok):
+                state["removed"].append((pkg_id, alloc_id))
+                state["in_pkg"] = False
+
+            def _release(_acct, alloc_id):
+                self.assertFalse(state["in_pkg"], "释放前必须已移出共享带宽包")
+                state["released"].append(alloc_id)
+
+            with (
+                patch.object(aliyun, "list_region_available_eips", return_value=[eip_row]),
+                patch.object(aliyun, "list_region_available_disks", return_value=[]),
+                patch.object(aliyun, "list_region_snapshots", return_value=[]),
+                patch.object(aliyun, "list_region_instances", return_value=[]),
+                patch.object(aliyun, "describe_eip", side_effect=_desc),
+                patch.object(aliyun, "remove_bandwidth_package_ip", side_effect=_remove),
+                patch.object(aliyun, "release_eip", side_effect=_release),
+                patch("time.sleep", lambda _s: None),
+            ):
+                res = cost_audit.scan()
+                item = [i for i in res["items"] if i["resource_id"] == "eip-cbwp-idle-1"][0]
+                self.assertEqual(item["action"], "release_eip")
+                self.assertEqual(item["action_label"], "移出并释放")
+                self.assertFalse(item["protected"])
+
+                done = cost_audit.execute_action(
+                    {
+                        "action": "release_eip",
+                        "account_key": item["account_key"],
+                        "region_id": item["region_id"],
+                        "resource_id": item["resource_id"],
+                    }
+                )
+                self.assertTrue(done["ok"])
+                self.assertIn("cbwp-test-999", done["message"])
+                self.assertEqual(state["removed"], [("cbwp-test-999", "eip-cbwp-idle-1")])
+                self.assertEqual(state["released"], ["eip-cbwp-idle-1"])
+        finally:
+            settings.DRY_RUN = orig_dry
+
 
 def tearDownModule() -> None:
     shutil.rmtree(_TMP, ignore_errors=True)

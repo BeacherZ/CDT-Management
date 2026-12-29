@@ -9,6 +9,7 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
+import { useMask } from '../privacy'
 import type { BalanceGroup, Server } from '../types'
 import { Modal, Switch } from './ui'
 import ServerPicker from './ServerPicker'
@@ -40,12 +41,14 @@ type Props = {
   group: BalanceGroup | null
   servers: Server[]
   onClose: () => void
+  onKeepaliveCleared?: () => void
   onSaved: (message: string) => void
 }
 
 const KEEP_MULTI_DDNS = '__keep_multi__'
 
-export default function BalanceDialog({ group, servers, onClose, onSaved }: Props) {
+export default function BalanceDialog({ group, servers, onClose, onKeepaliveCleared, onSaved }: Props) {
+  const mask = useMask()
   const editing = Boolean(group && group.id)
   const initialRecords = (group?.ddns_record ?? '')
     .split('、')
@@ -87,7 +90,7 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
         if (alive) setOptions(result.items ?? [])
       })
       .catch(() => {
-        if (alive) setOptions(group?.ddns_record ? [group.ddns_record] : [])
+        if (alive) setOptions(isMultiBound ? [] : initialRecords)
       })
     return () => {
       alive = false
@@ -341,13 +344,13 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
         >
           {isMultiBound && (
             <option value={KEEP_MULTI_DDNS}>
-              保持当前 {initialRecords.length} 条域名（{initialRecords.join('、')}）
+              保持当前 {initialRecords.length} 条域名（{initialRecords.map((r) => mask.domain(r)).join('、')}）
             </option>
           )}
           <option value="">不绑定 —— 切换时不改任何域名</option>
           {options.map((item) => (
             <option key={item} value={item}>
-              {item}
+              {mask.domain(item)}
             </option>
           ))}
         </select>
@@ -386,6 +389,7 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
             )
           }
           onClose={() => setPicking(null)}
+          onKeepaliveCleared={onKeepaliveCleared}
           onPick={(server) => {
             const index = picking
             patchRow(index, { server_id: server.id })

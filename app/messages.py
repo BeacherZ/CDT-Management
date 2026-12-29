@@ -363,31 +363,32 @@ def eip_replace(
     """
     icon = "✅" if success else "⚠️"
     title = f"CDT {event}报告（实例：{label or '—'}）"
+    esc = html_lib.escape
     lines: list[str] = []
     if not success:
-        lines += [f"❌ <b>{reason or '未知原因'}</b>", ""]
+        lines += [f"❌ <b>{esc(reason or '未知原因')}</b>", ""]
     elif from_ip and to_ip:
-        lines += [f"🌐 <b>{from_ip} → {to_ip}</b>", ""]
-    lines.append(f"🖥 {label or '—'}")
+        lines += [f"🌐 <b>{esc(from_ip)} → {esc(to_ip)}</b>", ""]
+    lines.append(f"🖥 {esc(label or '—')}")
     if instance_id:
-        lines.append(f"┃ 📦 实例：<code>{instance_id}</code>")
+        lines.append(f"┃ 📦 实例：<code>{esc(instance_id)}</code>")
     if region_id:
-        lines.append(f"┃ 📍 地域：{REGION_LABELS.get(region_id, region_id)}")
+        lines.append(f"┃ 📍 地域：{esc(REGION_LABELS.get(region_id, region_id))}")
     if not success and from_ip:
-        lines.append(f"┃ 🌐 当前 IP：{from_ip}")
+        lines.append(f"┃ 🌐 当前 IP：{esc(from_ip)}")
     elif success and ip:
-        lines.append(f"┃ 🌐 IP：{ip}")
+        lines.append(f"┃ 🌐 IP：{esc(ip)}")
     if ddns:
-        lines.append(f"┃ ☁️ DDNS：{ddns}")
+        lines.append(f"┃ ☁️ DDNS：{esc(ddns)}")
     if bandwidth:
-        lines.append(f"┃ 📶 带宽：{bandwidth}")
+        lines.append(f"┃ 📶 带宽：{esc(bandwidth)}")
     if peer_label and (peer_ip or peer_state):
         # 保留的用回退箭头，释放掉的用垃圾桶：一眼能看出那张 IP 还在不在
         peer_icon = "🔙" if "保留" in peer_state else "🗑"
         detail = f"{peer_ip} {peer_state}".strip() if peer_ip else peer_state
-        lines.append(f"┃ {peer_icon} {peer_label}：{detail}")
+        lines.append(f"┃ {peer_icon} {esc(peer_label)}：{esc(detail)}")
     if warning:
-        lines.append(f"┃ ⚠️ 注意：{warning}")
+        lines.append(f"┃ ⚠️ 注意：{esc(warning)}")
     lines.append(SEP)
     return _titled("eip_replace", icon, title, "\n".join(lines))
 
@@ -474,7 +475,7 @@ def running_block(
             f"┃ 🏷 别名：{_label(server)}",
             f"┃ 📦 实例：<code>{_instance(server)}</code>",
             f"┃ 🌐 ＩＰ：{_ip(server)}",
-            f"┃ ☁️ DDNS：{ddns_status}",
+            f"┃ ☁️ DDNS：{html_lib.escape(str(ddns_status or ''))}",
             f"┃ 📍 地域：{_region(server)}",
             traffic_line(server),
             f"┃ {icon} 状态：{status_text}",
@@ -714,7 +715,7 @@ def balance_error(
     """
     header = f"⏳ <b>均衡超时：切换指令已执行 {minutes} 分钟，但状态未就绪。</b>"
     if reason:
-        header += f"\n原因：{reason}"
+        header += f"\n原因：{html_lib.escape(str(reason))}"
     parts: list[str] = []
     if duty is not None:
         parts.append(
@@ -1064,7 +1065,7 @@ def recovery(
         f"🖥 {_label(server)}",
         f"┃ 📦 实例：<code>{_instance(server)}</code>",
         f"┃ 🌐 ＩＰ：{_ip(server)}",
-        f"┃ ☁️ DDNS：{ddns_status}",
+        f"┃ ☁️ DDNS：{html_lib.escape(str(ddns_status or ''))}",
         f"┃ 📍 地域：{_region(server)}",
         traffic_line(server),
         "┃ 🟢 状态：Running",
@@ -1093,7 +1094,7 @@ def shift_error(
         f"┃ 🌐 ＩＰ：{_ip(duty)}",
     ]
     if ddns_status:
-        duty_lines.append(f"┃ ☁️ DDNS：{ddns_status}")
+        duty_lines.append(f"┃ ☁️ DDNS：{html_lib.escape(str(ddns_status))}")
     duty_lines.append(f"┃ 📍 地域：{_region(duty)}")
     duty_lines.append(traffic_line(duty))
     duty_lines.append(f"┃ {_state_icon(duty)} 状态：{_status(duty)}")

@@ -140,39 +140,61 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
     }
   }
 
-  async function toggleServerEnabled(serverId: number, next: boolean) {
-    setError('')
+  const [busyServers, setBusyServers] = useState<Set<number>>(() => new Set())
+
+  async function withServerBusy(serverId: number, fn: () => Promise<void>) {
+    if (busyServers.has(serverId)) return
+    setBusyServers((cur) => new Set(cur).add(serverId))
     try {
-      const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/enabled`, {
-        enabled: next,
+      await fn()
+    } finally {
+      setBusyServers((cur) => {
+        const next = new Set(cur)
+        next.delete(serverId)
+        return next
       })
-      setSnap(data)
-      onChanged?.()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '切换该实例反向探针失败')
     }
+  }
+
+  async function toggleServerEnabled(serverId: number, next: boolean) {
+    await withServerBusy(serverId, async () => {
+      setError('')
+      try {
+        const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/enabled`, {
+          enabled: next,
+        })
+        setSnap(data)
+        onChanged?.()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '切换该实例反向探针失败')
+      }
+    })
   }
 
   async function toggleAutoHeal(serverId: number, next: boolean) {
-    setError('')
-    try {
-      const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/auto-heal`, {
-        auto_heal: next,
-      })
-      setSnap(data)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '更新本机处置开关失败')
-    }
+    await withServerBusy(serverId, async () => {
+      setError('')
+      try {
+        const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/auto-heal`, {
+          auto_heal: next,
+        })
+        setSnap(data)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '更新本机处置开关失败')
+      }
+    })
   }
 
   async function resetServer(serverId: number) {
-    setError('')
-    try {
-      const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/reset`, {})
-      setSnap(data)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '重置失败')
-    }
+    await withServerBusy(serverId, async () => {
+      setError('')
+      try {
+        const data = await post<NetProbeSnapshot>(`/api/v1/netprobe/servers/${serverId}/reset`, {})
+        setSnap(data)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '重置失败')
+      }
+    })
   }
 
   function addDraftTarget() {
@@ -180,15 +202,42 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
     if (!raw) return
     let host = raw
     let port = 80
-    if (raw.includes(':')) {
-      const idx = raw.lastIndexOf(':')
-      host = raw.slice(0, idx).trim()
-      const parsed = Number(raw.slice(idx + 1).trim())
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-        setCfgError('端口应为 1–65535 的整数，例如 sh-ct-v4.ip.zstaticcdn.com:80')
+    if (raw.startsWith('[')) {
+      const closeIdx = raw.indexOf(']')
+      if (closeIdx < 2) {
+        setCfgError('IPv6 格式应为 [2400:3200::1] 或 [2400:3200::1]:80')
         return
       }
-      port = parsed
+      host = raw.slice(1, closeIdx).trim()
+      const tail = raw.slice(closeIdx + 1).trim()
+      if (tail) {
+        if (!tail.startsWith(':')) {
+          setCfgError('IPv6 端口格式应为 [ipv6]:端口')
+          return
+        }
+        const parsed = Number(tail.slice(1).trim())
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+          setCfgError('端口应为 1–65535 的整数')
+          return
+        }
+        port = parsed
+      }
+    } else if (raw.includes(':')) {
+      const firstColon = raw.indexOf(':')
+      const lastColon = raw.lastIndexOf(':')
+      if (firstColon === lastColon) {
+        host = raw.slice(0, lastColon).trim()
+        const parsed = Number(raw.slice(lastColon + 1).trim())
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+          setCfgError('端口应为 1–65535 的整数，例如 sh-ct-v4.ip.zstaticcdn.com:80')
+          return
+        }
+        port = parsed
+      } else {
+        // 裸 IPv6 地址（多个冒号）：不拆末尾段，按默认 80 端口处理
+        host = raw
+        port = 80
+      }
     }
     if (!host || /\s/.test(host)) {
       setCfgError('请填写合法的域名或 IP（可带 :端口，默认 80）')

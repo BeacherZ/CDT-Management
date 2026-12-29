@@ -39,6 +39,15 @@ WAKE = threading.Event()
 _preview_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 _preview_lock = threading.Lock()
 
+
+class _WaitRetry(Exception):
+    """正常云端状态稳定/延迟创建观察窗口的延后重试信号：不计入连续失败次数。"""
+
+
+def clear_caches() -> None:
+    with _preview_lock:
+        _preview_cache.clear()
+
 # 保留巡检、换班加速、均衡加速之间原有的并发。只有 IP 执行时独占。
 _gate = threading.Lock()
 _readers = 0
@@ -269,8 +278,19 @@ def _too_many_failures(job: dict[str, Any], config: dict[str, str], warning: str
         _step(job, warning)
         _finish(job, config, success=False)
     else:
-        _step(job, f"自动重试已达上限，请手动处理：{warning}")
-        _save(job, "finished", warning=warning)
+        final_msg = f"自动重试已达上限，请前往阿里云控制台手动清理：{warning}"
+        _step(job, final_msg)
+        _save(job, "finished", warning=final_msg)
+        repo.update_event(
+            job["event_id"],
+            level="error",
+            detail=_detail(job["data"], success=False) or final_msg,
+        )
+        try:
+            verb = {"rollback": "回退", "release": "释放"}.get(str(job["data"].get("action") or ""), "更换")
+            _notify(job, f"{verb} IP 清理失败（请手动处理）", final_msg, config, success=False)
+        except Exception:  # noqa: BLE001
+            log.exception("EIP 清理达上限告警通知失败 event=%s", job["event_id"])
 
 
 def _step(job: dict[str, Any], detail: str) -> None:
@@ -477,8 +497,15 @@ def _error(exc: Exception, config: dict[str, str]) -> str:
     return notify.safe_error(text, config)
 
 
-def _defer(job: dict[str, Any], config: dict[str, str], warning: str, *, seconds: int = 30) -> None:
-    if _bump_fail(job) >= MAX_CONSECUTIVE_FAILURES:
+def _defer(
+    job: dict[str, Any],
+    config: dict[str, str],
+    warning: str,
+    *,
+    seconds: int = 30,
+    count_failure: bool = True,
+) -> None:
+    if count_failure and _bump_fail(job) >= MAX_CONSECUTIVE_FAILURES:
         _too_many_failures(job, config, warning)
         return
     first = not job["data"].get("warning")
@@ -1060,7 +1087,7 @@ def _rollback(job: dict[str, Any], account: dict, config: dict[str, str]) -> Non
         found = aliyun.describe_eip(account, name=data["name"])
         if found is None:
             if time.time() - data["allocation_started"] < ALLOCATION_LOOKUP_WINDOW:
-                raise ValueError(f"正在查找可能延迟创建的 IP（{data['name']}）")
+                raise _WaitRetry(f"正在查找可能延迟创建的 IP（{data['name']}）")
             _step(job, f"在观察窗口内未查到新 IP（{data['name']}）")
         else:
             new_id = str(found.get("AllocationId") or "")
@@ -1079,7 +1106,7 @@ def _rollback(job: dict[str, Any], account: dict, config: dict[str, str]) -> Non
         if time.time() - data.get("pending_since", 0) < AMBIGUOUS_TIMEOUT and (
             (pending == "detach" and _bound(old, account)) or (pending == "attach" and _free(new))
         ):
-            raise ValueError("等待上一个云端请求的状态稳定")
+            raise _WaitRetry("等待上一个云端请求的状态稳定")
         if new and not _free(new):
             if not _bound(new, account):
                 raise ValueError("新 IP 正在转换状态或已绑定其他资源")
@@ -1231,16 +1258,17 @@ def _rollback_kept(job: dict[str, Any], account: dict, config: dict[str, str]) -
         if not _free(old):
             raise ValueError("旧 IP 已被其他资源占用，无法回退")
         new = _described(account, new_id)
-        if new is None or not _bound(new, account):
-            raise ValueError("新 IP 当前未绑定到这台实例，回退操作已中止")
-        _save(job, pending="detach", pending_since=int(time.time()))
-        _step(job, f"正在解绑新 IP {new_ip}")
-        _write_and_wait(
-            job, lambda: aliyun.unassociate_eip(account, new_id, job["request_id"] + "-undo-new"),
-            lambda: _free(_described(account, new_id)), "解绑新 IP",
-        )
+        if new and not _free(new):
+            if not _bound(new, account):
+                raise ValueError("新 IP 正在转换状态或已绑定其他资源，回退操作已中止")
+            _save(job, pending="detach", pending_since=int(time.time()))
+            _step(job, f"正在解绑新 IP {new_ip}")
+            _write_and_wait(
+                job, lambda: aliyun.unassociate_eip(account, new_id, job["request_id"] + "-undo-new"),
+                lambda: _free(_described(account, new_id)), "解绑新 IP",
+            )
         _save(job, pending="attach", pending_since=int(time.time()))
-        _wait_instance_detached(account, new_id)
+        _wait_instance_detached(account, old_id, new_id)
         _step(job, f"正在重新绑定旧 IP {old_ip}")
         _write_and_wait(
             job, lambda: aliyun.associate_eip(account, old_id, job["request_id"] + "-undo-old"),
@@ -1356,6 +1384,8 @@ def _run(job: dict[str, Any]) -> None:
     if job["stage"] == "reverting":
         try:
             _rollback(job, account, config)
+        except _WaitRetry as exc:
+            _defer(job, config, f"恢复等待中，将自动重试：{_error(exc, config)}", count_failure=False)
         except Exception as exc:  # noqa: BLE001
             _defer(job, config, f"恢复尚未确认，将自动重试：{_error(exc, config)}")
     if job["stage"] == "sync_dns":

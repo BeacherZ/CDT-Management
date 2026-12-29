@@ -22,6 +22,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { useState } from 'react'
+import { useMask } from '../privacy'
 import type { EventItem } from '../types'
 import { clockText, timeAgo } from '../time'
 
@@ -120,6 +121,7 @@ export function classifyEvent(event: EventItem): Exclude<EventCategory, 'all'> {
 }
 
 export default function EventRow({ event }: { event: EventItem }) {
+  const mask = useMask()
   const [open, setOpen] = useState(false)
   const Icon = EVENT_ICON[event.kind] ?? Info
   const level = event.level === 'error' ? 'error' : event.level === 'warning' ? 'warning' : 'info'
@@ -143,7 +145,7 @@ export default function EventRow({ event }: { event: EventItem }) {
         </div>
         <div className="event-body">
           <div className="event-title-line">
-            <strong>{event.title}</strong>
+            <strong>{mask.text(event.title)}</strong>
             {running ? (
               <span className="event-status running">
                 <Loader2 size={10} className="spin" /> 进行中
@@ -158,7 +160,7 @@ export default function EventRow({ event }: { event: EventItem }) {
               </span>
             )}
           </div>
-          {event.detail && !open && <p>{event.detail}</p>}
+          {event.detail && !open && <p>{mask.text(event.detail)}</p>}
         </div>
         <span className="event-time">{timeAgo(event.ts)}</span>
         <ChevronDown size={14} className={`event-chevron ${open ? 'open' : ''}`} />
@@ -166,7 +168,7 @@ export default function EventRow({ event }: { event: EventItem }) {
 
       {open && (
         <div className="event-detail">
-          {event.detail && <p className="event-detail-summary">{event.detail}</p>}
+          {event.detail && <p className="event-detail-summary">{mask.text(event.detail)}</p>}
 
           {hasProgress && (
             <ol className="event-progress">
@@ -174,7 +176,7 @@ export default function EventRow({ event }: { event: EventItem }) {
                 <li key={index}>
                   <span className="event-progress-time">{clockText(step.ts)}</span>
                   <span className="event-progress-dot" />
-                  <span className="event-progress-text">{step.text}</span>
+                  <span className="event-progress-text">{mask.text(step.text)}</span>
                 </li>
               ))}
             </ol>

@@ -12,8 +12,10 @@ import {
   Upload,
 } from 'lucide-react'
 import { post } from '../api'
+import { useMask } from '../privacy'
+import { dateTimeText } from '../time'
 import type { Settings } from '../types'
-import { Badge } from './ui'
+import { Badge, copyToClipboard } from './ui'
 
 type BackupSummary = {
   app_version: string
@@ -38,9 +40,7 @@ type Props = {
 
 function fmtTs(ts: number): string {
   if (!ts) return '—'
-  const d = new Date(ts * 1000)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return dateTimeText(ts)
 }
 
 export default function SecurityBackupPanel({
@@ -49,6 +49,7 @@ export default function SecurityBackupPanel({
   onChanged,
   onNotify,
 }: Props) {
+  const mask = useMask()
   // ---- 2FA 状态 ----
   const [setupData, setSetupData] = useState<{ secret: string; uri: string } | null>(null)
   const [qrUrl, setQrUrl] = useState('')
@@ -98,8 +99,12 @@ export default function SecurityBackupPanel({
     }
   }, [setupData?.uri])
 
-  function copyText(key: string, text: string, label: string) {
-    void navigator.clipboard?.writeText(text)
+  async function copyText(key: string, text: string, label: string) {
+    const ok = await copyToClipboard(text)
+    if (!ok) {
+      onNotify(`当前环境不支持自动复制，请手动选中并复制${label}`, 'err')
+      return
+    }
     setCopiedKey(key)
     onNotify(`已复制${label}`, 'ok')
     window.setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1600)
@@ -278,7 +283,7 @@ export default function SecurityBackupPanel({
               {settings.last_login_ip && (
                 <>
                   {' '}
-                  · 最近登录 IP：<code className="mono">{settings.last_login_ip}</code>
+                  · 最近登录 IP：<code className="mono">{mask.ip(settings.last_login_ip)}</code>
                 </>
               )}
             </div>

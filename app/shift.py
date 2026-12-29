@@ -183,8 +183,11 @@ def keepalive_window(item: dict[str, Any], now: dt.datetime) -> tuple[bool, str]
             if not (minute >= start or minute < end):
                 return False, summary
     if dated:
-        month_days = calendar.monthrange(now.year, now.month)[1]
-        if not (min(day_start, month_days) <= now.day <= min(day_end, month_days)):
+        check_dt = now
+        if timed and 0 < end < start and minute < end:
+            check_dt = now - dt.timedelta(days=1)
+        month_days = calendar.monthrange(check_dt.year, check_dt.month)[1]
+        if not (day_start <= check_dt.day <= min(day_end, month_days)):
             return False, summary
     return True, summary
 
@@ -912,11 +915,23 @@ class Engine:
     def _clear_awaiting(self, group_id: int) -> None:
         self._close_awaiting(group_id)
 
+    def clear_caches(self) -> None:
+        with self._await_guard:
+            self._awaiting.clear()
+            self._await_used.clear()
+            self._traffic_checked.clear()
+        clear_tz_cache()
+
     def pause_group(self, group_id: int) -> None:
-        """换班组被手动暂停：立即清掉加速窗口并收尾进行中的换班事件，不等下一轮巡检。"""
+        """换班组被手动暂停：先争组锁再清加速窗口并收尾进行中的换班事件，避免与在途对账竞争。"""
         gid = int(group_id)
-        self._clear_awaiting(gid)
-        _close_group_events(gid, "换班组已停用，本节流程中止")
+        locked = self._group_lock(gid, timeout=min(_GROUP_LOCK_TIMEOUT, 3.0))
+        try:
+            self._clear_awaiting(gid)
+            _close_group_events(gid, "换班组已停用，本节流程中止")
+        finally:
+            if locked:
+                self._group_unlock(gid)
 
     def resume_group(self, group_id: int) -> None:
         """换班组从暂停切回启用：立即在后台对该组执行一次对账并重置本班次加速预算。
@@ -1425,8 +1440,36 @@ class Engine:
         但分开写更清楚，也避免一种范围的清除误伤另一种）。
         """
         flag = f"limit_stop:{scope}:{server_id}"
-        if repo.get_flag(flag):
-            return False
+        already_notified = bool(repo.get_flag(flag))
+        if already_notified:
+            # 已记过超限事件/通知，但如果机器仍在运行（停机未落地或在控制台被重新开机），
+            # 仍需按冷却节奏补发停机指令，不能整个月放任继续烧流量。
+            status = str(server.get("instance_status") or "")
+            if _is_stopped_any_mode(server) or status in TRANSIENT_STATUS:
+                return False
+            cmd_flag = f"limit_stop_cmd:{scope}:{server_id}"
+            age = repo.flag_age(cmd_flag)
+            if 0 <= age < _BREAKER_STOP_COOLDOWN:
+                return False
+            try:
+                stop_server_by_pref(server)
+                repo.clear_flag(f"limit_stop_err:{scope}:{server_id}")
+            except Exception as exc:  # noqa: BLE001
+                err = f"limit_stop_err:{scope}:{server_id}"
+                if not repo.get_flag(err):
+                    repo.set_flag(err)
+                    repo.add_event(
+                        "error",
+                        messages.ev("流量超限停机失败", messages.obj_server(str(server.get('label') or ''))),
+                        aliyun.brief_error(exc),
+                        level="error",
+                        server_id=server_id,
+                    )
+                return False
+            finally:
+                repo.clear_flag(cmd_flag)
+                repo.set_flag(cmd_flag)
+            return True
 
         # 已经物理停机（含不支持节省停机的 Not-applicable）就不重发指令
         mode = str(server.get("stopped_mode") or "")
@@ -1805,6 +1848,7 @@ class Engine:
                 failover_reason = "traffic"
                 duty = replacement
                 failover = True
+                manual_switch = False
                 # 和被接管者一起落库：结算通知里「被接管账号」按它取，
                 # 多台都超限时才不会挑错人。
                 #
@@ -1819,6 +1863,7 @@ class Engine:
                     started_at=int(time.time()),
                     failover_from=failover_from,
                     failover_reason=failover_reason,
+                    manual=0,
                 )
                 # 本地 run 快照同步过来：下面 previously_settled 按它判断，
                 # 还拿着旧的 settled 会把这次转移当成「已结算班次的恢复」，
@@ -2659,6 +2704,26 @@ class Engine:
         run = repo.get_run(group_id, slot_key) or {}
         _close_running_event(int(run.get("event_id") or 0), "当班流量超限，触发超限停机")
 
+        # 关掉故障转移时，换班边界上仍在运行的非当班成员（同池或前班未停机）也必须一并停机，
+        # 否则非当班机被 reconcile_idle_limits 跳过，会整班白烧流量。
+        for other in others:
+            other_id = int(other["id"])
+            other_status = str(other.get("instance_status") or "")
+            if _is_stopped_any_mode(other) or other_status in TRANSIENT_STATUS:
+                repo.clear_flag(f"limit_stop_other_cmd:{group_id}:{slot_key}:{other_id}")
+                continue
+            ostamp = f"limit_stop_other_cmd:{group_id}:{slot_key}:{other_id}"
+            oage = repo.flag_age(ostamp)
+            if 0 <= oage < _BREAKER_STOP_COOLDOWN:
+                continue
+            try:
+                stop_server_by_pref(other)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("超限停机顺带停止非当班成员失败 group=%s server=%s: %s", group_id, other_id, exc)
+            finally:
+                repo.clear_flag(ostamp)
+                repo.set_flag(ostamp)
+
         # 只有物理停机（Stopped 且 mode 合法）才算到位；否则（运行中/中间态）下指令
         if not _is_stopped_any_mode(duty):
             if duty_status not in TRANSIENT_STATUS:
@@ -2896,6 +2961,8 @@ class Engine:
         scope = "failover" if is_failover else ("manual" if is_manual else "settled")
         if is_manual and shift_event_id:
             flag = f"notify:{group_id}:manual:{shift_event_id}"
+        elif is_failover and shift_event_id:
+            flag = f"notify:{group_id}:failover:{shift_event_id}"
         elif is_failover and is_month_cycle(group):
             # 一月一轮按天代班：同一个段（slot）里每天都可能转移一次，去重键必须带上
             # 日期。否则 1 号那条发完，后面几天全被当成重复静默吞掉 —— 用户明确要的
@@ -3525,8 +3592,6 @@ class Engine:
             repo.add_event_progress(
                 event_id, f"反向探针确认 {from_label} 三网阻断，触发组内故障转移 → {to_label}"
             )
-            # 清掉本班次旧的结算去重标记，保证本次故障转移落位后会正常发出故障转移报告
-            repo.clear_flag(f"settled:{group_id}:{slot_key}")
             repo.upsert_run(
                 group_id,
                 slot_key,
@@ -3624,12 +3689,15 @@ class Engine:
         note, managed_mode, managed_group_id = self._managed_note(server_id)
         hint = self._managed_detail(note, managed_mode)
 
-        # 均衡组正在给新当班开机 / 切 DNS 的窗口里，手动启停会和那条在飞的指令
+        # 均衡组正在给新当班开机 / 切 DNS / 等成员停机的窗口里，手动启停会和那条在飞的指令
         # 打架（一边起一边停，最后状态谁也说不清）。等它这轮走完再操作。
         if managed_mode.startswith("balance") and managed_group_id:
-            state = repo.get_balance_state(managed_group_id) or {}
-            if str(state.get("phase") or "") in ("starting", "switching"):
-                raise ValueError("该机器所在的均衡组正在切换，请稍后重试")
+            from . import balance
+
+            with balance._lock:
+                state = repo.get_balance_state(managed_group_id) or {}
+                if str(state.get("phase") or "") in balance.AWAITING_PHASES:
+                    raise ValueError("该机器所在的均衡组正在切换，请稍后重试")
 
         # 幂等：同一台机器同一目标状态已有进行中的手动事件，直接返回，不再重复
         # 下发指令。否则快速连点会连发两次启停、产生多条转圈事件。
@@ -3779,6 +3847,11 @@ def _timezone(name: str) -> dt.tzinfo:
 
 
 _TZ_CACHE: dict[str, Any] = {"at": 0.0, "name": ""}
+
+
+def clear_tz_cache() -> None:
+    _TZ_CACHE["at"] = 0.0
+    _TZ_CACHE["name"] = ""
 
 
 def timezone_name() -> str:
@@ -3960,12 +4033,11 @@ def _month_key(ts: int) -> str:
     return dt.datetime.fromtimestamp(ts, _BILL_TZ).strftime("%Y-%m")
 
 
-def _resolve_empty_traffic(server: dict[str, Any]) -> float:
-    """CDT 接口成功但没返回流量明细时的兜底：返回本轮该用的流量值。
+def _resolve_empty_traffic_detail(server: dict[str, Any]) -> tuple[float, bool]:
+    """返回 (本轮使用的流量值, 是否属于翻月归零)。
 
-    - 优先沿用真实官方 API 读数 `traffic_api_gb`（退回 `traffic_used`），不让探针误填反污染 API 侧；
-    - 忽略每月 1 日 00:00–00:59 翻月窗口写入的样本：该窗口可能仍带着上月大值，
-      01:00 后 CDT 翻月返回空明细属于正常新月归零，不能把上月大值续写进新月。
+    翻月归零时必须显式把 traffic_api_gb 清成 0.0，避免残留上月大值把新月探针补差污染；
+    月中接口瞬时返回空时沿用旧值，且不推进 traffic_checked_at。
     """
     server_id = int(server["id"])
     raw_api = server.get("traffic_api_gb")
@@ -3975,7 +4047,7 @@ def _resolve_empty_traffic(server: dict[str, Any]) -> float:
     if known > 0 and last_ts and _month_key(last_ts) == _month_key(now_ts):
         last_bj = dt.datetime.fromtimestamp(last_ts, _BILL_TZ)
         if last_bj.day == 1 and last_bj.hour < 1:
-            return 0.0
+            return 0.0, True
         flag = f"traffic_empty:{server_id}"
         if not repo.get_flag(flag):
             repo.set_flag(flag)
@@ -3986,8 +4058,14 @@ def _resolve_empty_traffic(server: dict[str, Any]) -> float:
                 level="warning",
                 server_id=server_id,
             )
-        return known
-    return 0.0
+        return known, False
+    return 0.0, True
+
+
+def _resolve_empty_traffic(server: dict[str, Any]) -> float:
+    """CDT 接口成功但没返回流量明细时的兜底：返回本轮该用的流量值。"""
+    value, _ = _resolve_empty_traffic_detail(server)
+    return value
 
 
 # --------------------------------------------------------------------------
@@ -4486,17 +4564,17 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     读数过期、从没上报过的机器一律返回 None，这时 `merge()` 原样返回 API 值，
     与没有这个功能时完全一致。
     """
-    probe_gb = probe.current(server) if with_traffic else None
     if with_traffic:
         real_traffic = aliyun.get_traffic_gb(server)
         empty_reading = real_traffic is None
-        api_traffic = _resolve_empty_traffic(server) if empty_reading else float(real_traffic)
+        if empty_reading:
+            api_traffic, is_rollover_zero = _resolve_empty_traffic_detail(server)
+        else:
+            api_traffic, is_rollover_zero = float(real_traffic), False
     else:
         empty_reading = False
+        is_rollover_zero = False
         api_traffic = None
-    # 取大：探针只能让保护更早，不能更晚。API 空读数已经由上面收敛成
-    # 「沿用旧值」或「月初 0」，这里不再区分来源。
-    traffic = probe.merge(api_traffic, probe_gb)
     info = aliyun.get_instance(server)
     disk_gb = info.disk_gb
     if disk_gb <= 0 and (int(server.get("disk_gb") or 0) <= 0 or not with_traffic):
@@ -4513,19 +4591,31 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     )
     if need_bw_detail:
         bw_mbps, bw_type, bw_pkg = aliyun.get_instance_bandwidth(server, info)
-        probe.apply_detected_net_mode(server, bw_type, bw_pkg=bw_pkg, record_event=True)
+        if bw_type:
+            probe.apply_detected_net_mode(server, bw_type, bw_pkg=bw_pkg, record_event=True)
+        else:
+            # 本次 DescribeEipAddresses 失败/空返回：保留库里已有的带宽峰值与共享带宽包归属
+            bw_mbps, bw_type, bw_pkg = None, None, None
     elif info.eip_id:
         # 常规 60 秒对账跳过 DescribeEipAddresses 时，不拿 DescribeInstances 的粗略 EIP 信息
         # 覆盖掉已入库的共享带宽包（shared_bw / cbwp-* / 共享峰值）
         bw_mbps, bw_type, bw_pkg = None, None, None
     else:
         bw_mbps, bw_type, bw_pkg = info.bandwidth_mbps, info.bandwidth_type, info.bandwidth_package_id
+    # 探针读数在阿里云 HTTP 调用**之后**重新从库里取，防止阻塞期间到达的突发流量心跳
+    # 或用户卸载探针操作被旧快照回滚；且 _refresh 绝不反向覆写 traffic_probe_gb。
+    if with_traffic:
+        latest_srv = repo.get_server(int(server["id"])) or server
+        probe_gb = probe.current(latest_srv)
+    else:
+        probe_gb = None
+    traffic = probe.merge(api_traffic, probe_gb)
     repo.update_server_runtime(
         int(server["id"]),
         traffic=traffic,
-        # 空读数时绝不拿兜底值（可能源自探针）反向覆写 traffic_api_gb，以免污染自动补差基准
-        traffic_api=None if empty_reading else api_traffic,
-        traffic_probe=probe_gb,
+        # 翻月归零显式写入 0.0 清掉上月 traffic_api_gb；月中空读数不覆写且不推进 traffic_checked_at
+        traffic_api=0.0 if (empty_reading and is_rollover_zero) else (None if empty_reading else api_traffic),
+        touch_traffic_ts=not (empty_reading and not is_rollover_zero),
         status=info.status,
         stopped_mode=info.stopped_mode,
         public_ip=info.public_ip,

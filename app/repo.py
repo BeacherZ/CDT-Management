@@ -74,7 +74,7 @@ def get_setting(key: str, fallback: str = "") -> str:
 
 def set_settings(values: dict[str, str]) -> None:
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         for key, value in values.items():
             stored = security.encrypt(value) if key in SENSITIVE_SETTINGS else value
@@ -423,7 +423,7 @@ def reorder_servers(ordered_ids: list[int]) -> None:
     if not ordered_ids:
         return
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         # 先把全部清零，避免「拖到前面后，原位置残留旧序号」
         conn.execute("UPDATE servers SET sort_order=0")
@@ -442,16 +442,31 @@ def delete_server(server_id: int) -> None:
     used = db.query_one("SELECT 1 FROM shift_members WHERE server_id=?", (server_id,))
     if used is not None:
         raise ValueError("该服务器仍在某个换班组里，请先移出")
+    bal_used = db.query_one("SELECT 1 FROM balance_members WHERE server_id=?", (server_id,))
+    if bal_used is not None:
+        raise ValueError("该服务器仍在某个流量均衡组里，请先移出")
+    eip_rows = db.query(
+        "SELECT stage, data FROM eip_replacements WHERE server_id=? ORDER BY event_id DESC",
+        (server_id,),
+    )
+    for erow in eip_rows:
+        if str(erow["stage"] or "") != "finished":
+            raise ValueError("该服务器存在进行中的换 IP 任务，请等待完成后再删除")
+    if eip_rows:
+        try:
+            latest_data = json.loads(eip_rows[0]["data"] or "{}")
+        except Exception:  # noqa: BLE001
+            latest_data = {}
+        if isinstance(latest_data, dict) and latest_data.get("old_kept"):
+            raise ValueError("该服务器保留着未释放的旧公网 IP，请先回退或释放旧 IP 后再删除")
     # 多步删除包进一个事务：中途任何一条失败都整体回滚，别留半截状态。
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DELETE FROM servers WHERE id=?", (server_id,))
         conn.execute("DELETE FROM keepalives WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM traffic_samples WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM net_probe_state WHERE server_id=?", (server_id,))
-        # 这台机器专属的一次性标记一并清掉。SQLite 的 AUTOINCREMENT 不复用 id，
-        # 留着不会被新机器撞上，但也没人再去清 —— 只能等 90 天的兜底清理，白占表。
         conn.execute(
             "DELETE FROM flags WHERE key IN (?,?,?,?,?,?,?)",
             (
@@ -459,20 +474,31 @@ def delete_server(server_id: int) -> None:
                 f"keepalive_err:{server_id}",
                 f"keepalive_fail:{server_id}",
                 f"keepalive_tries:{server_id}",
-                # 休止时段标记：机器删了还留着，重新加一台同 id 永远进不了运行窗口
                 f"keepalive_rest:{server_id}",
                 f"keepalive_rest_fail:{server_id}",
-                # 1.2.36 及以前用过的等待标记，已不再写入，顺手把残留扫掉
                 f"keepalive_wait:{server_id}",
             ),
         )
-        # 目标没了，DNS 绑定必须一并松掉，否则记录还挂在已经不存在的机器上
         conn.execute(
             "UPDATE dns_records SET target_kind='', target_id=0, last_ip='', "
             "last_status='', last_at=0, updated_at=? "
             "WHERE target_kind='server' AND target_id=?",
             (int(time.time()), server_id),
         )
+        row_tgt = conn.execute(
+            "SELECT value FROM settings WHERE key='cost_instance_targets'"
+        ).fetchone()
+        if row_tgt and row_tgt["value"]:
+            try:
+                tmap = json.loads(row_tgt["value"])
+                if isinstance(tmap, dict) and str(server_id) in tmap:
+                    tmap.pop(str(server_id), None)
+                    conn.execute(
+                        "UPDATE settings SET value=? WHERE key='cost_instance_targets'",
+                        (json.dumps(tmap, ensure_ascii=False),),
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -538,13 +564,20 @@ def update_server_runtime(
     bandwidth_type: str | None = None,
     bandwidth_package_id: str | None = None,
     charge_type: str | None = None,
+    touch_traffic_ts: bool = True,
 ) -> None:
     now = int(time.time())
     if traffic is not None:
-        db.execute(
-            "UPDATE servers SET traffic_used=?, traffic_checked_at=? WHERE id=?",
-            (traffic, now, server_id),
-        )
+        if touch_traffic_ts:
+            db.execute(
+                "UPDATE servers SET traffic_used=?, traffic_checked_at=? WHERE id=?",
+                (traffic, now, server_id),
+            )
+        else:
+            db.execute(
+                "UPDATE servers SET traffic_used=? WHERE id=?",
+                (traffic, server_id),
+            )
     # 两个原始读数分开存，只给界面展示用，不参与判定。
     # traffic_api 只在真的读到值时写：CDT 接口偶尔返回空，写 NULL 会让卡片
     # 那一行从「175.2」变成「未读取」，看起来像退步，其实只是这一轮没读上。
@@ -898,7 +931,7 @@ def reorder_dns_records(ordered: list[str]) -> None:
     if not any(str(record) in known for record in ordered):
         return
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("UPDATE dns_records SET sort_order=0")
         for index, record in enumerate(ordered, start=1):
@@ -1340,7 +1373,7 @@ def upsert_group(payload: dict[str, Any]) -> int:
             raise ValueError(conflict)
 
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         if group_id:
             if conn.execute("SELECT 1 FROM shift_groups WHERE id=?", (group_id,)).fetchone() is None:
@@ -1458,7 +1491,7 @@ def upsert_group(payload: dict[str, Any]) -> int:
 
 def delete_group(group_id: int) -> None:
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DELETE FROM shift_members WHERE group_id=?", (group_id,))
         conn.execute("DELETE FROM shift_runs WHERE group_id=?", (group_id,))
@@ -1565,9 +1598,14 @@ def upsert_balance_group(payload: dict[str, Any]) -> int:
         raise ValueError("流量均衡组至少要有 2 台实例")
 
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
+        for member in members:
+            if conn.execute("SELECT 1 FROM servers WHERE id=?", (member["server_id"],)).fetchone() is None:
+                raise ValueError(f"实例 #{member['server_id']} 不存在或已被删除")
         if group_id:
+            if conn.execute("SELECT 1 FROM balance_groups WHERE id=?", (group_id,)).fetchone() is None:
+                raise ValueError("流量均衡组不存在")
             conn.execute(
                 "UPDATE balance_groups SET name=?, enabled=?, failover_enabled=?, "
                 "interval_minutes=?, diff_gb=?, min_duty_minutes=? WHERE id=?",
@@ -1597,7 +1635,7 @@ def upsert_balance_group(payload: dict[str, Any]) -> int:
 
 def delete_balance_group(group_id: int) -> None:
     conn = db.connect()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DELETE FROM balance_members WHERE group_id=?", (group_id,))
         conn.execute("DELETE FROM balance_state WHERE group_id=?", (group_id,))

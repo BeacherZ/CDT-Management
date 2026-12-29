@@ -423,11 +423,16 @@ body {
     align-items: center;
     flex-wrap: wrap;
     gap: 6px 8px;
-    padding: 8px 14px 86px;
+    padding: 8px 14px calc(78px + env(safe-area-inset-bottom, 0px));
     font-size: 11.5px;
   }
   .ab-foot-meta {
     gap: 6px 8px;
+  }
+  /* 手机端右下角提示条避开底部导航栏 */
+  .toasts {
+    right: 12px;
+    bottom: calc(70px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -1473,16 +1478,25 @@ body {
   background: color-mix(in srgb, var(--amber) 18%, transparent);
 }
 
-/* 手机端 / 触屏：总览页卡片与事件行滑动时不变色、不抖动 */
-@media (max-width: 768px), (hover: none) {
+/* 821–1260px 隐藏 DDNS 表头后，首条记录悬停补顶部圆角，防止方角溢出卡片 */
+@media (min-width: 821px) and (max-width: 1260px) {
+  .dns-table-list .dns-row:nth-child(2),
+  .dns-table-list .dns-row.is-live:nth-child(2) {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0 !important;
+  }
+}
+
+/* 手机端 / 触屏：卡片与事件行滑动时不变色、不抖动 */
+@media (max-width: 820px) {
   .inst-table tbody tr:hover {
-    background: var(--panel-solid);
+    background: var(--icard-stop-bg);
   }
   .inst-table tbody tr.is-live:hover {
-    background:
-      linear-gradient(180deg, var(--accent-soft), transparent 72%),
-      var(--panel-solid);
+    background: var(--icard-run-bg);
   }
+}
+
+@media (max-width: 768px), (hover: none) {
   .event-main:hover {
     background: transparent;
   }

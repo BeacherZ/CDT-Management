@@ -14,7 +14,8 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import type { CostSnapshot, Overview, TrafficSummary } from '../types'
-import { regionLabel } from '../regions'
+import { poolOf, regionLabel } from '../regions'
+import { dateTimeText } from '../time'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
 import { useMask } from '../privacy'
 import EventRow from './EventRow'
@@ -203,7 +204,7 @@ export default function DashboardView({
 
   // ---- 流量全景数据（真实实例聚合，Top 4 + 其余聚合） ----
   const totalTraffic = servers.reduce((s, srv) => s + (srv.traffic_used ?? 0), 0)
-  const totalQuota = servers.reduce((s, srv) => s + (srv.quota_gb || 200), 0)
+  const totalQuota = servers.reduce((s, srv) => s + (srv.quota_gb || poolOf(srv.region_id).quota), 0)
   const totalPctNum = totalQuota > 0 ? (totalTraffic / totalQuota) * 100 : 0
   const totalPct = totalPctNum.toFixed(1)
   const trafficNumColor =
@@ -224,7 +225,7 @@ export default function DashboardView({
       ? costSnap.fx_rate.usd_cny
       : FALLBACK_USD_TO_CNY
   const fxTitle = costSnap?.fx_rate?.updated_at
-    ? `实时汇率 1 USD = ¥${usdToCny.toFixed(4)}（来源 ${costSnap.fx_rate.source}，更新于 ${new Date(costSnap.fx_rate.updated_at * 1000).toLocaleString()}）\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
+    ? `实时汇率 1 USD = ¥${usdToCny.toFixed(4)}（来源 ${costSnap.fx_rate.source}，更新于 ${dateTimeText(costSnap.fx_rate.updated_at)}）\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
     : `参考汇率 1 USD ≈ ¥${usdToCny.toFixed(2)}\n更新方式：① 每日随费用分析定时自动同步；② 在费用分析页点击「重新分析」手动刷新`
 
   const trafficChart = useMemo(() => {
@@ -363,7 +364,12 @@ export default function DashboardView({
         }
       }
     } else {
+      // 未做首次费用分析前按账号去重汇总，避免同账号多台 ECS 重复叠加账单金额
+      const seenAcct = new Set<string>()
       for (const s of servers) {
+        const acctKey = `${s.site || 'china'}:${s.access_key_id_masked || s.id}`
+        if (seenAcct.has(acctKey)) continue
+        seenAcct.add(acctKey)
         const m = s.billing.monthly_cost ?? 0
         if (s.billing.currency === 'USD') {
           hasUSD = true

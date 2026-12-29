@@ -295,7 +295,7 @@ export default function CostAuditModal({
         <div className="audit-banner is-ok audit-banner-between">
           <div className="audit-banner-left">
             <CheckCircle2 size={14} />
-            <span>{notice}</span>
+            <span>{mask.text(notice)}</span>
           </div>
           <button
             type="button"
@@ -315,21 +315,33 @@ export default function CostAuditModal({
         </div>
       )}
 
-      {/* 权限或单地域降级告警 */}
-      {audit && audit.warnings.length > 0 && (
-        <div className="audit-banner is-warn">
-          <Info size={14} />
-          <div className="audit-warn-list">
-            <strong>部分检查项权限不足或跳过（其余检查仍正常完成）：</strong>
-            {audit.warnings.map((w, idx) => (
-              <span key={`${w.account_key}-${w.region_id}-${idx}`}>
-                {w.account_label}
-                {w.region_id ? ` · ${regionLabel(w.region_id)}` : ''} · {w.scope}：{w.message}
-              </span>
-            ))}
+      {/* 权限或单地域网络降级告警 */}
+      {audit && audit.warnings.length > 0 && (() => {
+        const isPerm = (w: { kind?: string; scope: string; message: string }) =>
+          w.kind === 'auth' || w.scope.includes('需 Aliyun') || w.message.includes('未获准执行')
+        const hasPerm = audit.warnings.some(isPerm)
+        const hasOther = audit.warnings.some((w) => !isPerm(w))
+        const heading =
+          hasPerm && hasOther
+            ? '部分检查项权限不足或请求失败已跳过（其余检查仍正常完成）：'
+            : hasPerm
+              ? '部分检查项权限不足（其余检查仍正常完成）：'
+              : '部分检查项网络异常已跳过，可点击「重新排雷」重试（其余检查仍正常完成）：'
+        return (
+          <div className="audit-banner is-warn">
+            <Info size={14} />
+            <div className="audit-warn-list">
+              <strong>{heading}</strong>
+              {audit.warnings.map((w, idx) => (
+                <span key={`${w.account_key}-${w.region_id}-${idx}`}>
+                  {w.account_label}
+                  {w.region_id ? ` · ${regionLabel(w.region_id)}` : ''} · {w.scope}：{w.message}
+                </span>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* 二次确认面板（原地展开，防止误删云盘/快照） */}
       {pendingItem && (
@@ -339,7 +351,7 @@ export default function CostAuditModal({
             <strong>确认执行：{pendingItem.action_label}</strong>
           </div>
           <p className="audit-confirm-desc">
-            目标资源：<code className="inst-id">{pendingItem.resource_id}</code>（{pendingItem.account_label} ·{' '}
+            目标资源：<code className="inst-id">{pendingItem.require_confirm_id ? pendingItem.resource_id : mask.id(pendingItem.resource_id)}</code>（{pendingItem.account_label} ·{' '}
             {regionLabel(pendingItem.region_id)}）
           </p>
           {pendingItem.action === 'switch_stop_charging' ? (
@@ -359,6 +371,10 @@ export default function CostAuditModal({
                 disabled={acting}
               />
             </>
+          ) : pendingItem.meta?.bw_pkg ? (
+            <p className="audit-confirm-note">
+              将先自动从共享带宽包 <code className="inst-id">{mask.id(String(pendingItem.meta.bw_pkg))}</code> 移出，随后永久释放该公网 IP（释放后不可找回）；已自动核验该 EIP 不属于面板「换 IP」预留的回退 IP。
+            </p>
           ) : (
             <p className="audit-confirm-note">
               释放后该公网 IP 将永久回收且不可找回；已自动核验该 EIP 不属于面板「换 IP」预留的回退 IP。
@@ -406,12 +422,24 @@ export default function CostAuditModal({
           </p>
         </div>
       ) : items.length === 0 ? (
-        <div className="audit-empty-card is-clean">
-          <CheckCircle2 size={22} style={{ color: 'var(--green)' }} />
-          <strong>未发现扣费隐患</strong>
-          <p>
-            已扫描 {audit.accounts_scanned} 个账号 / {audit.regions_scanned} 个地域，一切干净。
-          </p>
+        <div className={`audit-empty-card${audit.warnings.length > 0 ? '' : ' is-clean'}`}>
+          {audit.warnings.length > 0 ? (
+            <>
+              <AlertTriangle size={22} style={{ color: 'var(--amber)' }} />
+              <strong>已完成项未发现扣费隐患（部分检查被跳过）</strong>
+              <p>
+                已扫描 {audit.accounts_scanned} 个账号 / {audit.regions_scanned} 个地域，其中 {audit.warnings.length} 项未完成，结果可能不完整，建议点击右上角「重新排雷」。
+              </p>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 size={22} style={{ color: 'var(--green)' }} />
+              <strong>未发现扣费隐患</strong>
+              <p>
+                已扫描 {audit.accounts_scanned} 个账号 / {audit.regions_scanned} 个地域，一切干净。
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <>
@@ -453,7 +481,7 @@ export default function CostAuditModal({
                             免费额度内
                           </Badge>
                         )}
-                        <strong>{item.title}</strong>
+                        <strong>{mask.text(item.title)}</strong>
                       </div>
                       <div className="audit-card-cost tabular">
                         {isFree ? (
@@ -464,7 +492,7 @@ export default function CostAuditModal({
                             <em>{item.cost_source === 'bill' ? '账单实测' : '参考估算'}</em>
                           </>
                         ) : (
-                          <em>按量计费中</em>
+                          <em>{item.action_label === '包年包月' ? '包年包月' : '按量计费中'}</em>
                         )}
                       </div>
                     </div>
@@ -489,7 +517,7 @@ export default function CostAuditModal({
                     </div>
 
                     <div className="audit-card-foot">
-                      <p className="audit-card-detail">{item.detail}</p>
+                      <p className="audit-card-detail">{mask.text(item.detail)}</p>
                       <div className="audit-card-action">
                         {(() => {
                           const link = consoleLinkOf(item)

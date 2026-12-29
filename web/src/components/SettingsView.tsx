@@ -157,10 +157,12 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
   const [testResult, setTestResult] = useState('')
   const [newUsername, setNewUsername] = useState(settings.admin_username ?? '')
   const [newPassword, setNewPassword] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
 
   // 判断「改过没有」的基线：后端最近一次返回的设置 / 用户名
   const baseline = useRef<string | null>(null)
   const baselineUser = useRef(settings.admin_username ?? '')
+  const prevSettingsRef = useRef<Settings | null>(null)
   // 回调每轮渲染都是新的内联函数，放进依赖会让 effect 反复触发，用 ref 兜住
   const dirtyNotify = useRef(onDirtyChange)
   dirtyNotify.current = onDirtyChange
@@ -169,11 +171,27 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
     if (standaloneTab) setTab(standaloneTab)
   }, [standaloneTab])
 
-  // 设置被后台刷新（如保存后重新拉取）时，草稿跟着走，避免显示过期值
+  // 切换 Tab 时清理上一页残留的错误与测试提示条
   useEffect(() => {
+    setError('')
+    setTestResult('')
+  }, [tab])
+
+  // 设置被后台刷新（如保存后重新拉取）时，草稿跟着走，避免显示过期值；
+  // 若仅仅是顶栏快捷切换了主题/风格/隐私打码，只同步外观字段，绝不清空用户正在编辑的表单。
+  useEffect(() => {
+    const prev = prevSettingsRef.current
+    prevSettingsRef.current = settings
     const draft = makeDraft(settings)
-    // 基线 = 后端当前的样子；保存成功后会 loadAll，settings 引用一变这里就重设，
-    // 于是 dirty 自动回落到 false
+    if (prev) {
+      const stripUi = (s: Settings) =>
+        JSON.stringify({ ...s, theme: '', skin: '', privacy_mask: false })
+      if (stripUi(prev) === stripUi(settings)) {
+        baseline.current = fingerprint(draft)
+        setForm((cur) => ({ ...cur, theme: draft.theme, skin: draft.skin }))
+        return
+      }
+    }
     baseline.current = fingerprint(draft)
     baselineUser.current = settings.admin_username ?? ''
     setForm(draft)
@@ -202,11 +220,14 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
 
   async function save(): Promise<boolean> {
     setError('')
+    const changingAccount =
+      (newUsername.trim() !== '' && newUsername.trim() !== (settings.admin_username ?? '')) ||
+      newPassword !== ''
+    if (changingAccount && !currentPassword) {
+      setError('修改管理员用户名或密码前，请先输入当前登录密码')
+      return false
+    }
     setBusy(true)
-    // 外观（主题 / 皮肤）变了就要整页刷新：皮肤是整份前端 bundle + favicon，
-    // 主题防闪脚本也只在页面加载时跑一次，光改 state 看不到新标签图标
-    const oldTheme = settings.theme
-    const oldSkin = settings.skin ?? 'classic'
     try {
       await post('/api/v1/settings', {
         theme: form.theme,
@@ -264,16 +285,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
         },
         new_username: newUsername || undefined,
         new_password: newPassword || undefined,
+        current_password: changingAccount ? currentPassword : undefined,
       })
       // 密码不回显：保存成功后清空，否则密码框一直是「有输入」状态，
       // 明明已经保存完了，切页还会被判成有未保存的改动
       setNewPassword('')
-      if (form.theme !== oldTheme || (form.skin ?? 'classic') !== oldSkin) {
-        onSaved('设置已保存，正在刷新页面…')
-        window.setTimeout(() => window.location.reload(), 120)
-      } else {
-        onSaved('设置已保存')
-      }
+      setCurrentPassword('')
+      onSaved('设置已保存')
       return true
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -1350,7 +1368,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="newpw">登录密码</label>
+                    <label htmlFor="newpw">新登录密码</label>
                     <input
                       id="newpw"
                       className="input"
@@ -1362,8 +1380,22 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                     />
                   </div>
                 </div>
+                {(newUsername.trim() !== (settings.admin_username ?? '') || newPassword !== '') && (
+                  <div className="field" style={{ marginTop: 10 }}>
+                    <label htmlFor="curpw">当前登录密码（安全校验）</label>
+                    <input
+                      id="curpw"
+                      className="input"
+                      type="password"
+                      value={currentPassword}
+                      onChange={(event) => setCurrentPassword(event.target.value)}
+                      placeholder="修改用户名或密码时需输入当前登录密码"
+                      autoComplete="current-password"
+                    />
+                  </div>
+                )}
                 <div className="hint account-hint">
-                  改用户名或密码后，其它已登录的浏览器会立即退出，需要重新登录。
+                  改用户名或密码需验证当前登录密码；保存后其它已登录的浏览器会立即退出。
                 </div>
               </>
             )}
@@ -1386,7 +1418,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
 
             {tab === 'about' && <AboutPanel repo={form.repo ?? ''} version={form.version ?? ''} channel={form.channel ?? ''} />}
 
-            {testResult && (
+            {!channelModal && testResult && (
               <div
                 className="auth-error"
                 style={{
@@ -1398,7 +1430,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
               </div>
             )}
 
-            {error && (
+            {!channelModal && error && (
               <div className="auth-error">
                 <TriangleAlert size={14} />
                 {error}

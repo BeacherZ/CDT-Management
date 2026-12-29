@@ -13,6 +13,7 @@ from .shift import engine, keepalive_window, _timezone
 log = logging.getLogger("cdt-management.scheduler")
 
 _stop = threading.Event()
+_life_lock = threading.Lock()
 _thread: threading.Thread | None = None
 _last_report_day = ""
 
@@ -44,31 +45,45 @@ _eip_thread: threading.Thread | None = None
 _wake = threading.Event()
 
 
+def clear_caches() -> None:
+    global _last_report_day
+    _last_report_day = ""
+
+
 def start() -> None:
     global _thread, _confirm_thread, _shift_thread, _balance_thread, _eip_thread
-    if _thread is not None and _thread.is_alive():
+    with _life_lock:
+        _stop.clear()
+        _wake.clear()
+        started_any = False
+        if _eip_thread is None or not _eip_thread.is_alive():
+            _eip_thread = threading.Thread(target=_eip_loop, name="cdt-eip", daemon=True)
+            _eip_thread.start()
+            started_any = True
+        if _thread is None or not _thread.is_alive():
+            _thread = threading.Thread(target=_loop, name="cdt-scheduler", daemon=True)
+            _thread.start()
+            started_any = True
+        if _confirm_thread is None or not _confirm_thread.is_alive():
+            _confirm_thread = threading.Thread(
+                target=_confirm_loop, name="cdt-event-confirm", daemon=True
+            )
+            _confirm_thread.start()
+            started_any = True
+        if _shift_thread is None or not _shift_thread.is_alive():
+            _shift_thread = threading.Thread(
+                target=_shift_loop, name="cdt-shift-await", daemon=True
+            )
+            _shift_thread.start()
+            started_any = True
+        if _balance_thread is None or not _balance_thread.is_alive():
+            _balance_thread = threading.Thread(
+                target=_balance_loop, name="cdt-balance-await", daemon=True
+            )
+            _balance_thread.start()
+            started_any = True
+    if not started_any:
         return
-    _stop.clear()
-    if _eip_thread is None or not _eip_thread.is_alive():
-        _eip_thread = threading.Thread(target=_eip_loop, name="cdt-eip", daemon=True)
-        _eip_thread.start()
-    _thread = threading.Thread(target=_loop, name="cdt-scheduler", daemon=True)
-    _thread.start()
-    if _confirm_thread is None or not _confirm_thread.is_alive():
-        _confirm_thread = threading.Thread(
-            target=_confirm_loop, name="cdt-event-confirm", daemon=True
-        )
-        _confirm_thread.start()
-    if _shift_thread is None or not _shift_thread.is_alive():
-        _shift_thread = threading.Thread(
-            target=_shift_loop, name="cdt-shift-await", daemon=True
-        )
-        _shift_thread.start()
-    if _balance_thread is None or not _balance_thread.is_alive():
-        _balance_thread = threading.Thread(
-            target=_balance_loop, name="cdt-balance-await", daemon=True
-        )
-        _balance_thread.start()
     log.info("调度线程已启动，对账间隔 %s 秒", settings.RECONCILE_INTERVAL)
     if settings.GRACE_ORDER_BROKEN:
         # 只在有人把 CDT_SHIFT_TIMEOUT_MINUTES 调到 3 分钟及以下时出现：
@@ -80,10 +95,22 @@ def start() -> None:
         )
 
 
-def stop() -> None:
-    _stop.set()
-    _wake.set()
-    eip.WAKE.set()
+def stop(timeout: float = 6.0) -> None:
+    with _life_lock:
+        _stop.set()
+        _wake.set()
+        eip.WAKE.set()
+        threads = [
+            t
+            for t in (_eip_thread, _thread, _confirm_thread, _shift_thread, _balance_thread)
+            if t is not None and t.is_alive() and t is not threading.current_thread()
+        ]
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    for t in threads:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            break
+        t.join(timeout=remain)
 
 
 def _eip_loop() -> None:

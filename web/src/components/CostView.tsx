@@ -476,7 +476,8 @@ export default function CostView({ onChanged }: { onChanged?: () => void } = {})
         }
       }
     }
-    if (!/^\d{2}:\d{2}$/.test(paramTime)) {
+    const normalizedTime = paramTime === '24:00' ? '00:00' : paramTime
+    if (!/^\d{2}:\d{2}$/.test(normalizedTime)) {
       setParamError('重新分析时间格式应为 HH:MM')
       return
     }
@@ -488,10 +489,16 @@ export default function CostView({ onChanged }: { onChanged?: () => void } = {})
         target_cn: cnRaw,
         balance_alert_intl: balIntlRaw,
         balance_alert_cn: balCnRaw,
-        refresh_time: paramTime,
+        refresh_time: normalizedTime,
         price_days: Number(paramDays),
       })
       setSnapshot(data)
+      try {
+        window.sessionStorage.setItem('cdt:dash:cost', JSON.stringify(data))
+      } catch {
+        /* ignore */
+      }
+      onChanged?.()
       setParamError('')
       setParamOpen(false)
     } catch (err) {
@@ -512,7 +519,9 @@ export default function CostView({ onChanged }: { onChanged?: () => void } = {})
         )
         if (cancelled) return
         setFlow((cur) => (cur ? { ...cur, event: data.event ?? cur.event, pending: data.pending } : cur))
-        if (!data.pending) void load()
+        if (!data.pending) {
+          void load().then(() => onChanged?.())
+        }
       } catch {
         /* 轮询失败不打断流程，下一轮再来 */
       }

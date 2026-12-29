@@ -25,7 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-from . import aliyun, billing, cost, db, messages, repo
+from . import aliyun, billing, cost, db, messages, repo, settings
 
 log = logging.getLogger("cdt-management.cost_audit")
 
@@ -70,20 +70,29 @@ def _parse_iso_days_ago(ts_text: str) -> int | None:
 
 
 def _protected_eip_ids() -> set[str]:
-    """正在执行换 IP 或「换完保留旧 IP 待回退」的 AllocationId 集合，禁止误释放。"""
+    """正在执行换 IP 或「当前最新一条仍保留旧 IP 待回退」的 AllocationId 集合，禁止误释放。"""
     protected: set[str] = set()
-    for row in db.query("SELECT stage, data FROM eip_replacements"):
+    # 1) 任何未完结的换 IP 任务涉及的 old_id / new_id 均受保护
+    for row in db.query("SELECT data FROM eip_replacements WHERE stage <> 'finished'"):
         try:
             data = json.loads(row["data"] or "{}")
         except Exception:
             continue
-        stage = str(row["stage"] or "")
-        if stage != "finished":
-            for k in ("old_id", "new_id"):
-                val = str(data.get(k) or "").strip()
-                if val:
-                    protected.add(val)
-        elif data.get("old_kept"):
+        for k in ("old_id", "new_id"):
+            val = str(data.get(k) or "").strip()
+            if val:
+                protected.add(val)
+    # 2) 仅检查每台实例最新一条换 IP 记录是否仍保留旧 IP（历史已回退/已释放记录不再永久锁死）
+    for row in db.query(
+        "SELECT r.data FROM eip_replacements r "
+        "JOIN (SELECT server_id, MAX(event_id) AS max_eid FROM eip_replacements GROUP BY server_id) m "
+        "ON r.server_id = m.server_id AND r.event_id = m.max_eid"
+    ):
+        try:
+            data = json.loads(row["data"] or "{}")
+        except Exception:
+            continue
+        if data.get("old_kept"):
             val = str(data.get("old_id") or "").strip()
             if val:
                 protected.add(val)
@@ -223,20 +232,47 @@ def _scan_region(
     acct_key = bucket["account_key"]
     acct_label = bucket["account_label"]
 
-    def _warn(scope: str, exc: Exception) -> None:
+    def _is_perm_error(exc: Exception) -> bool:
+        if getattr(exc, "kind", "") == "auth":
+            return True
+        if isinstance(exc, aliyun.EIPRequestError) and not exc.uncertain:
+            text = str(exc)
+            if "未获准执行" in text or "Forbidden" in text or "RAM" in text:
+                return True
+        low = str(exc).lower()
+        return any(
+            k in low
+            for k in ("未获准执行", "forbidden", "nopermission", "unauthorized", "accessdenied", "权限不足")
+        )
+
+    def _call_retry(fn: Any, *args: Any) -> Any:
+        # 排雷只读查询遇到偶发网络不可达 / 超时 / 限流自动退避重试（最多 3 次），
+        # 真正权限不足（kind=auth / Forbidden.RAM）立刻失败不空转。
+        attempts = 1 if settings.DRY_RUN else 3
+        for idx in range(attempts):
+            try:
+                return fn(*args)
+            except Exception as exc:  # noqa: BLE001
+                if idx + 1 >= attempts or _is_perm_error(exc):
+                    raise
+                time.sleep(0.6 * (idx + 1))
+
+    def _warn(label: str, perm: str, exc: Exception) -> None:
+        is_perm = _is_perm_error(exc)
         warnings.append(
             {
                 "account_key": acct_key,
                 "account_label": acct_label,
                 "region_id": region,
-                "scope": scope,
+                "kind": "auth" if is_perm else "network",
+                "scope": f"{label}（需 {perm}）" if (is_perm and perm) else label,
                 "message": str(exc),
             }
         )
 
     # 1. 未绑定闲置 EIP
     try:
-        eips = aliyun.list_region_available_eips(account_cred, region)
+        eips = _call_retry(aliyun.list_region_available_eips, account_cred, region)
         for item in eips:
             if str(item.get("Status") or "") != "Available":
                 continue
@@ -265,7 +301,11 @@ def _scan_region(
             if days_idle is not None and days_idle > 0:
                 detail_parts.append(f"创建已 {days_idle} 天")
             if bw_pkg:
-                detail_parts.append(f"仍在共享带宽包 {bw_pkg} 中，释放前需先移出")
+                detail_parts.append(
+                    f"仍在共享带宽包 {bw_pkg} 中，释放时将先自动移出共享带宽包"
+                    if (not is_protected and charge != "PrePaid")
+                    else f"仍在共享带宽包 {bw_pkg} 中，释放前需先移出"
+                )
             elif charge == "PostPaid":
                 detail_parts.append("存在持续公网 IP 保有费")
             if is_protected:
@@ -287,19 +327,19 @@ def _scan_region(
                     "monthly_loss": monthly,
                     "cost_source": cost_source,
                     "mtd": round(bill_mtd.get(alloc_id, 0.0), 4),
-                    "action": "release_eip" if (charge != "PrePaid" and not bw_pkg and not is_protected) else "",
-                    "action_label": "回退预留" if is_protected else ("需先移出带宽包" if bw_pkg else ("包年包月" if charge == "PrePaid" else "安全释放 EIP")),
-                    "protected": is_protected or bool(bw_pkg) or charge == "PrePaid",
+                    "action": "release_eip" if (charge != "PrePaid" and not is_protected) else "",
+                    "action_label": "回退预留" if is_protected else ("包年包月" if charge == "PrePaid" else ("移出并释放" if bw_pkg else "安全释放 EIP")),
+                    "protected": is_protected or charge == "PrePaid",
                     "require_confirm_id": False,
                     "meta": {"ip": ip, "net_charge": net_charge, "bw_pkg": bw_pkg},
                 }
             )
     except Exception as exc:  # noqa: BLE001
-        _warn("闲置 EIP（需 AliyunEIPFullAccess）", exc)
+        _warn("闲置 EIP", "AliyunEIPFullAccess", exc)
 
     # 2. 未挂载独立云盘（同时收集纳管实例已挂载云盘 ID，防止步骤 5 误报为未纳管孤儿）
     try:
-        disks = aliyun.list_region_available_disks(account_cred, region)
+        disks = _call_retry(aliyun.list_region_available_disks, account_cred, region)
         for disk in disks:
             disk_id = str(disk.get("DiskId") or "").strip()
             attached_iid = str(disk.get("InstanceId") or "").strip()
@@ -363,13 +403,13 @@ def _scan_region(
                 }
             )
     except Exception as exc:  # noqa: BLE001
-        _warn("未挂载云盘（需 AliyunECSFullAccess）", exc)
+        _warn("未挂载云盘", "AliyunECSFullAccess", exc)
 
     # 3. 非镜像孤儿快照（区分免费额度内 vs 实际产生扣费）
     try:
-        snaps = aliyun.list_region_snapshots(account_cred, region)
+        snaps = _call_retry(aliyun.list_region_snapshots, account_cred, region)
         if snaps:
-            image_snap_ids = aliyun.list_region_self_image_snapshots(account_cred, region)
+            image_snap_ids = _call_retry(aliyun.list_region_self_image_snapshots, account_cred, region)
             if image_snap_ids or any("image" in str(s.get("Usage") or "").lower() for s in snaps):
                 known_image_snap_regions.add(region.lower())
             orphan_snaps = [
@@ -447,11 +487,11 @@ def _scan_region(
                     }
                 )
     except Exception as exc:  # noqa: BLE001
-        _warn("孤儿快照（需 AliyunECSFullAccess）", exc)
+        _warn("孤儿快照", "AliyunECSFullAccess", exc)
 
     # 4. KeepCharging 普通停机仍计费实例（同时收集纳管实例已绑定的 EIP/云盘，防止步骤 5 误报）
     try:
-        instances = aliyun.list_region_instances(account_cred, region)
+        instances = _call_retry(aliyun.list_region_instances, account_cred, region)
         for inst in instances:
             iid = str(inst.get("InstanceId") or "").strip()
             if iid and iid in monitored_by_iid:
@@ -507,7 +547,7 @@ def _scan_region(
                 }
             )
     except Exception as exc:  # noqa: BLE001
-        _warn("普通停机实例（需 AliyunECSFullAccess）", exc)
+        _warn("普通停机实例", "AliyunECSFullAccess", exc)
 
     return findings, warnings, known_active_ids, known_image_snap_regions
 
@@ -639,7 +679,8 @@ def _scan_locked() -> dict[str, Any]:
     known_active_resources: set[tuple[str, str]] = set()
     known_image_snap_regions: set[tuple[str, str]] = set()
     if tasks:
-        with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as pool:
+        # 限制并发地域线程数，避免多账号多地域瞬间并发过多 HTTPS 连接触发网络不可达或限流
+        with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
             futs = {
                 pool.submit(
                     _scan_region,
@@ -686,6 +727,7 @@ def _scan_locked() -> dict[str, Any]:
         prod_name_map: dict[tuple[str, str], str] = {}
         is_snap_comp: set[tuple[str, str]] = set()
         active_latest: set[tuple[str, str]] = set()
+        partial_today_comps: set[tuple[str, str]] = set()
         for row in rows:
             if cost.is_non_recurring_row(row):
                 continue
@@ -703,11 +745,14 @@ def _scan_locked() -> dict[str, Any]:
                 is_snap_comp.add(comp)
             pay = float(row.get("pretax_amount") or 0.0)
             day = str(row.get("billing_date") or "")
+            svc = float(row.get("service_seconds") or 0.0)
             if day.startswith(cycle):
                 prod_mtd[comp] = prod_mtd.get(comp, 0.0) + pay
             if day:
                 prod_per_day.setdefault(comp, {})
                 prod_per_day[comp][day] = prod_per_day[comp].get(day, 0.0) + pay
+                if day == today_s and svc < 86340.0:
+                    partial_today_comps.add(comp)
             if pay > 1e-9:
                 label = str(row.get("billing_item") or row.get("item_name") or "").strip()
                 if label:
@@ -731,7 +776,12 @@ def _scan_locked() -> dict[str, Any]:
             if (iid, pcode) not in active_latest:
                 continue
             dmap = prod_per_day.get((iid, pcode)) or {}
-            rec_days = sorted(dmap)[-7:]
+            # 跳过今日未完整出账行（仅无完整日时兜底使用今日），防低估月损
+            full_days = [
+                d for d in sorted(dmap)
+                if not (d == today_s and (iid, pcode) in partial_today_comps)
+            ]
+            rec_days = (full_days or sorted(dmap))[-7:]
             daily = (sum(dmap[d] for d in rec_days) / len(rec_days)) if rec_days else 0.0
             monthly = round(daily * month_days, 4)
             region_match = _REGION_ID_RE.search(iid)
@@ -884,15 +934,40 @@ def _execute_action_locked(
         if resource_id in _protected_eip_ids():
             raise ValueError("该 EIP 正处于换 IP 回退保留状态，请通过实例卡片的「释放旧 IP」处理")
         scoped = {**cred, "region_id": region_id}
+        removed_pkg = ""
         if not aliyun.settings.DRY_RUN:
             info = aliyun.describe_eip(scoped, allocation_id=resource_id)
             if info is not None:
                 if str(info.get("Status") or "") != "Available":
                     raise ValueError(f"EIP 当前状态为 {info.get('Status')}，仅支持释放未绑定（Available）的 EIP")
-                if str(info.get("BandwidthPackageId") or "").strip():
-                    raise ValueError("该 EIP 仍在共享带宽包中，请先在控制台移出共享带宽包后再释放")
+                if str(info.get("ChargeType") or "") == "PrePaid":
+                    raise ValueError("包年包月 EIP 不支持直接释放")
+                pkg_id = str(info.get("BandwidthPackageId") or "").strip()
+                if pkg_id:
+                    token = f"audit-leave-{resource_id[-12:]}-{int(time.time())}"
+                    aliyun.remove_bandwidth_package_ip(scoped, pkg_id, resource_id, token)
+                    deadline = time.time() + 30.0
+                    left = False
+                    while time.time() < deadline:
+                        time.sleep(1.5)
+                        try:
+                            cur = aliyun.describe_eip(scoped, allocation_id=resource_id)
+                        except Exception:  # noqa: BLE001 - 轮询瞬时抖动继续等待
+                            continue
+                        if cur is None:
+                            left = True
+                            break
+                        if not str(cur.get("BandwidthPackageId") or "").strip() and str(cur.get("Status") or "") == "Available":
+                            left = True
+                            break
+                    if not left:
+                        raise ValueError(f"已发起移出共享带宽包 {pkg_id}，等待生效超时，请稍后重新排雷再释放")
+                    removed_pkg = pkg_id
         aliyun.release_eip(scoped, resource_id)
-        message = f"已安全释放闲置 EIP {resource_id}"
+        if removed_pkg:
+            message = f"已移出共享带宽包 {removed_pkg} 并安全释放闲置 EIP {resource_id}"
+        else:
+            message = f"已安全释放闲置 EIP {resource_id}"
         ev_title = messages.ev("释放闲置 EIP", messages.obj_server(bucket["account_label"]))
         ev_lead = "已释放"
     elif action == "delete_disk":

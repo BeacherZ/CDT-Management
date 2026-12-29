@@ -405,9 +405,24 @@ def get_account_bill_overview(
     返回 {"total": float, "site": str, "currency": str, "source": str}。
     """
     if settings.DRY_RUN:
+        import calendar
+
         state = _mock(account)
+        today = dt.date.today()
+        try:
+            year_s, month_s = str(cycle or "").split("-", 1)
+            year, month = int(year_s), int(month_s)
+        except (ValueError, TypeError):
+            year, month = today.year, today.month
+        month_days = calendar.monthrange(year, month)[1]
+        end_day = min(today.day, month_days) if (year, month) == (today.year, today.month) else month_days
+        total = 0.0
+        for d in range(1, end_day + 1):
+            day_str = f"{year:04d}-{month:02d}-{d:02d}"
+            for row in _mock_bill_daily(account, day_str):
+                total += float(row.get("PretaxAmount") or 0.0)
         return {
-            "total": round(float(state["cost"]), 2),
+            "total": round(total, 2),
             "site": str(account.get("site") or "china"),
             "currency": state["currency"],
             "source": "mock",
@@ -743,7 +758,7 @@ def _cdt_traffic_details(client: Any) -> tuple[list[dict[str, Any]], bool]:
     """
     details: list[dict[str, Any]] = []
     token = ""
-    for _ in range(5):
+    for _ in range(50):
         request = CommonRequest()
         request.set_domain(CDT_DOMAIN)
         request.set_version("2021-08-13")
@@ -803,8 +818,8 @@ def get_traffic_gb(account: dict) -> float | None:
             continue
         if pool_of(item_region) == pool:
             matched.append(item)
-    # 没匹配到同池明细且分页没取全：可能就在没拉到的那几页里，不能当成 0
-    if not matched and not complete:
+    # 分页没取全：同池其余地域可能还在后面几页里，返回残值会低估用量削弱超限保护
+    if not complete:
         return None
     total_bytes = sum(float(item.get("Traffic", 0) or 0) for item in matched)
     return total_bytes / (1024 ** 3)
@@ -882,7 +897,7 @@ def get_instance(account: dict) -> InstanceInfo:
             bw_mbps = max(0, int(instance.get("InternetMaxBandwidthOut") or 0))
         except (TypeError, ValueError):
             bw_mbps = 0
-        if public_ip or bw_mbps > 0:
+        if public_ip:
             bw_type = "public_ip"
     return InstanceInfo(
         status, mode, public_ip, region, eip_id,
@@ -892,22 +907,44 @@ def get_instance(account: dict) -> InstanceInfo:
 
 
 def get_instance_bandwidth(account: dict, info: InstanceInfo) -> tuple[int, str, str]:
-    """区分实例当前公网是共享带宽包、独立弹性 EIP 还是固定公网 IP，并返回有效峰值（Mbps）。"""
+    """区分实例当前公网是共享带宽包、独立弹性 EIP 还是固定公网 IP，并返回有效峰值（Mbps）。
+
+    当实例绑定了 EIP（info.eip_id 非空）但 DescribeEipAddresses 查询失败或无返回时，
+    绝不能回落成 info.bandwidth_type（DescribeInstances 永远把 EIP 标成 "eip"，不返回
+    BandwidthPackageId），否则一次网络抖动/限流就会把共享带宽包误判成独立弹性 IP 并触发
+    反复切换；此时返回 (0, "", "") 表示本次归属未知，由上层保持原值。
+    """
+    scoped = (
+        {**account, "region_id": info.region_id}
+        if info.region_id and info.region_id != str(account.get("region_id") or "")
+        else account
+    )
     if settings.DRY_RUN:
         if info.eip_id:
-            row = describe_eip(account, allocation_id=info.eip_id)
-            if row and row.get("BandwidthPackageId"):
-                pkg_id = str(row.get("BandwidthPackageId") or "")
+            try:
+                row = describe_eip(scoped, allocation_id=info.eip_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("查询 EIP 带宽归属失败 allocation=%s: %s", info.eip_id, exc)
+                return 0, "", ""
+            if not row:
+                return 0, "", ""
+            pkg_id = str(row.get("BandwidthPackageId") or "").strip()
+            if pkg_id:
                 try:
                     mbps = int(row.get("BandwidthPackageBandwidth") or row.get("Bandwidth") or 200)
                 except (TypeError, ValueError):
                     mbps = 200
                 return mbps, "shared_bw", pkg_id
+            return info.bandwidth_mbps or 200, "eip", ""
         return info.bandwidth_mbps or 200, info.bandwidth_type or "eip", ""
     if info.eip_id:
-        try:
-            row = describe_eip(account, allocation_id=info.eip_id)
-            if row:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                row = describe_eip(scoped, allocation_id=info.eip_id)
+                if not row:
+                    log.warning("查询 EIP 带宽归属返回空结果 allocation=%s，保持原口径", info.eip_id)
+                    return 0, "", ""
                 pkg_id = str(row.get("BandwidthPackageId") or "").strip()
                 if pkg_id:
                     raw_bw = row.get("BandwidthPackageBandwidth") or row.get("Bandwidth") or info.bandwidth_mbps
@@ -922,8 +959,12 @@ def get_instance_bandwidth(account: dict, info: InstanceInfo) -> tuple[int, str,
                 except (TypeError, ValueError):
                     mbps = info.bandwidth_mbps
                 return mbps, "eip", ""
-        except Exception as exc:  # noqa: BLE001
-            log.debug("查询 EIP 带宽归属跳过 allocation=%s: %s", info.eip_id, exc)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.5)
+        log.warning("查询 EIP 带宽归属失败（已重试）allocation=%s，保持原口径: %s", info.eip_id, last_exc)
+        return 0, "", ""
     return info.bandwidth_mbps, info.bandwidth_type, info.bandwidth_package_id
 
 
@@ -1009,6 +1050,43 @@ def start_instance(account: dict) -> None:
         raise AliyunError(f"启动实例失败：{brief_error(exc)}", kind=classify_error(exc)) from exc
 
 
+def _is_stop_charging_unsupported(exc: Exception) -> bool:
+    """判断停机报错是否属于「当前实例规格/计费类型不支持节省停机」。
+    限流、瞬态网络抖动、鉴权错误、实例状态未就绪一律不降级，防止无谓切成 KeepCharging 持续扣费。
+    """
+    if classify_error(exc) in ("auth", "throttle", "transient"):
+        return False
+    code = _error_code(exc).lower()
+    text = f"{code} {exc}".lower()
+    if "incorrectinstancestatus" in text:
+        return False
+    return any(
+        hint in text
+        for hint in (
+            "stoppedmode",
+            "stopcharging",
+            "unsupportedoperation",
+            "notsupport",
+            "operationdenied",
+            "chargetype",
+            "prepaid",
+            "localdisk",
+        )
+    )
+
+
+def _apply_stopped_mode(request: Any, mode: str, charge_type: str = "") -> None:
+    """将内部停机模式映射为阿里云 StopInstances 合法参数：
+    - StopCharging → StopCharging
+    - Stop / KeepCharging → KeepCharging（阿里云不接受字面量 "Stop"；包年包月不传 StoppedMode）
+    """
+    is_prepaid = str(charge_type or "").strip().lower() == "prepaid"
+    if mode == "StopCharging" and not is_prepaid:
+        request.set_StoppedMode("StopCharging")
+    elif not is_prepaid:
+        request.set_StoppedMode("KeepCharging")
+
+
 def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = False) -> str:
     """mode=StopCharging 为「节省停机」，不计实例规格费用。
 
@@ -1035,26 +1113,30 @@ def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = Fa
                 state["pending_until"] = time.time() + delay
         return mode
     client = _client(account)
+    charge_type = str(account.get("charge_type") or "").strip()
+    effective_mode = "Stop" if charge_type.lower() == "prepaid" else mode
     request = StopInstancesRequest.StopInstancesRequest()
     request.set_InstanceIds([account["instance_id"]])
-    request.set_StoppedMode(mode)
+    _apply_stopped_mode(request, effective_mode, charge_type)
     try:
         client.do_action_with_exception(request)
-        return mode
+        return effective_mode
     except Exception as exc:
         # 瞬态失败时停机指令可能已到达：回查一次，已进入停机态就当作成功，
         # 避免对一台已在停机的实例二次下发、还把停机模式无谓降级。
         if classify_error(exc) == "transient":
             try:
                 if get_instance(account).status in ("Stopped", "Stopping"):
-                    return mode
+                    return effective_mode
             except Exception:  # noqa: BLE001
                 pass
-        if fallback and mode != "Stop":
-            log.warning("节省停机失败，退化为普通停机: %s", brief_error(exc))
-            request.set_StoppedMode("Stop")
+        if fallback and effective_mode != "Stop" and _is_stop_charging_unsupported(exc):
+            log.warning("节省停机不支持，退化为普通停机: %s", brief_error(exc))
+            retry_req = StopInstancesRequest.StopInstancesRequest()
+            retry_req.set_InstanceIds([account["instance_id"]])
+            # 退化普通停机时不传 StoppedMode（PostPaid 默认 KeepCharging，PrePaid 亦合法）
             try:
-                client.do_action_with_exception(request)
+                client.do_action_with_exception(retry_req)
                 return "Stop"
             except Exception as retry_exc:  # noqa: BLE001
                 raise AliyunError(
@@ -1501,8 +1583,10 @@ def list_region_available_disks(account: dict, region: str) -> list[dict[str, An
     out: list[dict[str, Any]] = []
     page = 1
     while page <= 20:
+        # 拉取全部状态云盘（含 In_use 挂载盘与 Available 未挂载盘）：
+        # cost_audit 需要用 In_use 填充已知活跃云盘白名单，再按 Status=="Available" 识别闲置盘。
         payload = _ecs_common_request(
-            account, region, "DescribeDisks", Status="Available", PageNumber=page, PageSize=100,
+            account, region, "DescribeDisks", PageNumber=page, PageSize=100,
         )
         rows = (payload.get("Disks") or {}).get("Disk") or []
         if isinstance(rows, list):
@@ -1676,19 +1760,25 @@ def switch_instance_stop_charging(account: dict, region: str, instance_id: str) 
     if stopped_mode != "KeepCharging":
         raise AliyunError(f"实例当前停机模式为 {stopped_mode or '未知'}，无需切换")
     start_instance(scoped)
-    deadline = time.time() + 55.0
+    deadline = time.time() + 180.0
     while time.time() < deadline:
         time.sleep(3.0)
-        info = get_instance(scoped)
+        try:
+            info = get_instance(scoped)
+        except AliyunError:
+            continue
         if info.status == "Running":
             break
     else:
         raise AliyunError("等待实例开机超时（已下发开机指令，请稍后手动执行节省停机）")
     stop_instance(scoped, mode="StopCharging", fallback=False)
-    deadline = time.time() + 30.0
+    deadline = time.time() + 45.0
     while time.time() < deadline:
         time.sleep(3.0)
-        info = get_instance(scoped)
+        try:
+            info = get_instance(scoped)
+        except AliyunError:
+            continue
         if info.status == "Stopped":
             if info.stopped_mode == "StopCharging":
                 return "已成功切换为节省停机（StopCharging）"

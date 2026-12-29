@@ -19,6 +19,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import socket
 import time
 import urllib.parse
@@ -145,8 +146,11 @@ def ttl_of(config: dict[str, str], provider: str) -> int:
     if prov == "cloudflare":
         raw = config.get("ddns_cf_ttl") or config.get("ddns_ttl") or "60"
         fallback = 60
-    elif prov in ("aliyun", "dnspod"):
-        raw = config.get(f"ddns_{prov}_ttl") or "600"
+    elif prov == "aliyun":
+        raw = config.get("ddns_ali_ttl") or config.get("ddns_aliyun_ttl") or "600"
+        fallback = 600
+    elif prov == "dnspod":
+        raw = config.get("ddns_dnspod_ttl") or "600"
         fallback = 600
     else:
         raw = config.get("ddns_webhook_ttl") or "600"
@@ -344,7 +348,7 @@ def _cf_zones(headers: dict[str, str]) -> list[dict[str, str]]:
             params={"per_page": 50, "page": page, "status": "active"},
             timeout=settings.HTTP_TIMEOUT,
         )
-        payload = response.json() if response.content else {}
+        payload = _safe_json(response) if response.content else {}
         if response.status_code != 200 or not payload.get("success"):
             if _cf_permission_denied(response.status_code, payload):
                 raise ValueError(
@@ -444,7 +448,7 @@ def _cf_move(config: dict[str, str], record: dict[str, str], previous: str, ip: 
         try:
             response = requests.get(url, headers=headers, timeout=settings.HTTP_TIMEOUT)
             response.raise_for_status()
-            payload = response.json()
+            payload = _safe_json(response)
             result = payload.get("result") or {}
             if (
                 not payload.get("success")
@@ -460,7 +464,7 @@ def _cf_move(config: dict[str, str], record: dict[str, str], previous: str, ip: 
                     url, headers=headers, json={"content": ip}, timeout=settings.HTTP_TIMEOUT,
                 )
                 response.raise_for_status()
-                payload = response.json()
+                payload = _safe_json(response)
                 if payload.get("success") and (payload.get("result") or {}).get("content") == ip:
                     return ip
                 last_error = "Cloudflare 未确认写入"
@@ -572,7 +576,7 @@ def _cf_test(config: dict[str, str], names: list[str]) -> DDNSResult:
             params={"per_page": 1},
             timeout=settings.HTTP_TIMEOUT,
         )
-        payload = response.json() if response.content else {}
+        payload = _safe_json(response) if response.content else {}
         if response.status_code != 200 or not payload.get("success"):
             if _cf_permission_denied(response.status_code, payload):
                 raise ValueError(
@@ -1001,17 +1005,14 @@ def _dnspod_move(config: dict[str, str], record: dict[str, str], previous: str, 
 def _dnspod_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify: bool) -> DDNSResult:
     try:
         _dnspod_credentials(config)
-        zone, sub = _dnspod_zone(config, name)
     except ValueError as exc:
         return DDNSResult(STATUS_ERROR, str(exc), ip=ip)
-    except Exception as exc:  # noqa: BLE001 - 网络异常
-        log.warning("DDNS 初始化失败: %s", exc)
-        return DDNSResult(STATUS_ERROR, f"无法连接 DNSPod：{exc}", ip=ip)
 
     last_error = ""
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
+            zone, sub = _dnspod_zone(config, name)
             records = _dnspod_records(config, zone, sub)
             if records:
                 current = str(records[0].get("Value") or "")
@@ -1057,6 +1058,13 @@ def _dnspod_sync(ip: str, name: str, config: dict[str, str], *, force: bool, ver
                 STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous="",
                 zone_id=zone, record_id=str((created or {}).get("RecordId") or ""), created=True,
             )
+        except ProviderError as exc:
+            last_error = str(exc)
+            log.warning("DDNS 第 %s 次更新异常: %s", attempt, exc)
+            low = (exc.code or "").lower()
+            # 凭据/鉴权类错误无需重试 3 次
+            if "authfailure" in low or "unauthorized" in low or "forbidden" in low or "invalidsecret" in low:
+                break
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
             log.warning("DDNS 第 %s 次更新异常: %s", attempt, exc)
@@ -1120,10 +1128,12 @@ def _webhook_settings(config: dict[str, str]) -> tuple[str, str, dict[str, str],
 
 
 def _webhook_fill(template: str, values: dict[str, str]) -> str:
-    result = template
-    for key, value in values.items():
-        result = result.replace("{" + key + "}", value)
-    return result
+    # 单趟正则替换，避免替换值里自带占位符被后续循环二次展开
+    return re.sub(
+        r"\{(domain|ip|old_ip|ttl)\}",
+        lambda m: values.get(m.group(1), m.group(0)),
+        template,
+    )
 
 
 def _webhook_request(config: dict[str, str], domain: str, ip: str, old_ip: str, ttl: int) -> tuple[int, str]:
@@ -1134,13 +1144,19 @@ def _webhook_request(config: dict[str, str], domain: str, ip: str, old_ip: str, 
     final_body = _webhook_fill(body, values)
     try:
         if method == "GET":
-            response = requests.get(final_url, headers=final_headers, timeout=settings.HTTP_TIMEOUT)
+            response = requests.get(
+                final_url, headers=final_headers, timeout=settings.HTTP_TIMEOUT, allow_redirects=False
+            )
         else:
             if not any(key.lower() == "content-type" for key in final_headers):
                 final_headers["Content-Type"] = "application/json"
             response = requests.request(
-                method, final_url, headers=final_headers, data=final_body.encode("utf-8"),
+                method,
+                final_url,
+                headers=final_headers,
+                data=final_body.encode("utf-8"),
                 timeout=settings.HTTP_TIMEOUT,
+                allow_redirects=False,
             )
     except requests.RequestException as exc:
         # requests 异常会携带完整 URL（可能含查询串里的 token/secret），绝不原样外抛

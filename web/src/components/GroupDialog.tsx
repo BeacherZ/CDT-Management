@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert, Wallet } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
+import { useMask } from '../privacy'
 import type {
   CostAccountAdvice,
   CostMemberAdvice,
@@ -212,6 +213,7 @@ export default function GroupDialog({
   onKeepaliveCleared,
   onOpenCost,
 }: Props) {
+  const mask = useMask()
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '联合换班')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
@@ -653,7 +655,7 @@ export default function GroupDialog({
         if (alive) setRecordOptions(result.items ?? [])
       })
       .catch(() => {
-        if (alive) setRecordOptions(record ? [record] : [])
+        if (alive) setRecordOptions(isMultiBound ? [] : initialRecords)
       })
     return () => {
       alive = false
@@ -1395,13 +1397,13 @@ export default function GroupDialog({
         >
           {isMultiBound && (
             <option value={KEEP_MULTI_DDNS}>
-              保持当前 {initialRecords.length} 条域名（{initialRecords.join('、')}）
+              保持当前 {initialRecords.length} 条域名（{initialRecords.map((r) => mask.domain(r)).join('、')}）
             </option>
           )}
           <option value="">不绑定 —— 换班时不改任何域名</option>
           {recordOptions.map((item) => (
             <option key={item} value={item}>
-              {item}
+              {mask.domain(item)}
             </option>
           ))}
         </select>

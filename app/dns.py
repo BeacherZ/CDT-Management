@@ -75,12 +75,12 @@ _record_locks_guard = threading.Lock()
 _record_locks: dict[str, threading.Lock] = {}
 
 
-def _record_lock(record: str) -> threading.Lock:
+def _record_lock(record: str) -> threading.RLock:
     key = normalize(record)
     with _record_locks_guard:
         lock = _record_locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _record_locks[key] = lock
         return lock
 
@@ -551,9 +551,21 @@ def report(names: list[str], results: list[ddns.DDNSResult]) -> DDNSReport:
         return DDNSReport(STATUS_UNBOUND, STATUS_UNBOUND_BRIEF, STATUS_UNBOUND, [])
 
     status = combine_status([result.status for result in results])
-    # 有失败就照旧把原因摆出来，不包装成「已同步（…）」
+    # 单记录失败保持简洁状态文案；多域名部分/全部失败时列出每条记录的域名与原因，避免丢掉错误细节
     if not is_success(status):
-        return DDNSReport(status, status, status, results)
+        if len(names) <= 1:
+            return DDNSReport(status, status, status, results)
+        fail_parts: list[str] = []
+        for index, result in enumerate(results):
+            name = names[index] if index < len(names) else ""
+            prefix = f"{name} " if name else ""
+            if is_success(result.status):
+                fail_parts.append(f"{prefix}已同步")
+            else:
+                reason = str(result.detail or result.status or "更新失败").strip()
+                fail_parts.append(f"{prefix}{reason}")
+        detail = "；".join(fail_parts) if fail_parts else status
+        return DDNSReport(detail, status, status, results)
 
     changed = [result for result in results if result.changed]
     if len(changed) == len(results):
@@ -762,27 +774,34 @@ def bind(record: str, kind: str, target_id: int, config: dict[str, str] | None =
     record = normalize(record)
     if record == "":
         raise ValueError("域名不能为空")
-    if repo.get_dns_record(record) is None:
-        raise ValueError(f"{record} 不在记录名列表里，请先在设置里添加")
-    if kind in ("", None):
-        repo.bind_dns_record(record, TARGET_NONE, 0)
-        # 解绑后清掉残留的解析状态，界面别再把旧 IP 显示成「当前解析」
-        repo.set_dns_state(record, "", "")
-        return {"record": record, "target": None}
+    with _record_lock(record):
+        if repo.get_dns_record(record) is None:
+            raise ValueError(f"{record} 不在记录名列表里，请先在设置里添加")
+        if kind in ("", None):
+            repo.bind_dns_record(record, TARGET_NONE, 0)
+            # 解绑后清掉残留的解析状态，界面别再把旧 IP 显示成「当前解析」
+            repo.set_dns_state(record, "", "")
+            return {"record": record, "target": None}
 
-    if kind not in (TARGET_SERVER, TARGET_GROUP, TARGET_BALANCE):
-        raise ValueError("只能绑定到服务器、换班组或均衡组")
-    if kind == TARGET_SERVER and repo.get_server(int(target_id)) is None:
-        raise ValueError("服务器不存在")
-    if kind == TARGET_GROUP and repo.get_group(int(target_id)) is None:
-        raise ValueError("换班组不存在")
-    if kind == TARGET_BALANCE and repo.get_balance_group(int(target_id)) is None:
-        raise ValueError("均衡组不存在")
+        if kind not in (TARGET_SERVER, TARGET_GROUP, TARGET_BALANCE):
+            raise ValueError("只能绑定到服务器、换班组或均衡组")
+        if kind == TARGET_SERVER and repo.get_server(int(target_id)) is None:
+            raise ValueError("服务器不存在")
+        if kind == TARGET_GROUP and repo.get_group(int(target_id)) is None:
+            raise ValueError("换班组不存在")
+        if kind == TARGET_BALANCE and repo.get_balance_group(int(target_id)) is None:
+            raise ValueError("均衡组不存在")
 
-    # 一条记录只属于一个目标；但一个目标可以挂多条记录 —— 换机器只是把这一条挪走，
-    # 目标身上其它域名原样留着（以前这里会把同目标的另一条松掉）。
-    repo.bind_dns_record(record, kind, int(target_id))
-    target = target_info(kind, int(target_id))
+        # 一条记录只属于一个目标；但一个目标可以挂多条记录 —— 换机器只是把这一条挪走，
+        # 目标身上其它域名原样留着（以前这里会把同目标的另一条松掉）。
+        repo.bind_dns_record(record, kind, int(target_id))
+        target = target_info(kind, int(target_id))
+        return _bind_after(record, kind, int(target_id), target, config)
+
+
+def _bind_after(
+    record: str, kind: str, target_id: int, target: dict[str, Any] | None, config: dict[str, str] | None
+) -> dict[str, Any]:
     label = (target or {}).get("label") or f"#{target_id}"
     records = repo.dns_records_of(kind, int(target_id))
     result: dict[str, Any] = {"record": record, "target": target, "records": records}

@@ -197,37 +197,44 @@ class CostTest(unittest.TestCase):
         a = _server("A", "international", "i-aaa")
         b = _server("B", "international", "i-bbb")
         c = _server("C", "china", "i-ccc")
-        cost.refresh_all(force=True)
-        rec = cost.recommend([a, b, c])
-        intl_accounts = [acct for acct in rec["accounts"] if acct["site"] == "international"]
-        self.assertEqual(len(intl_accounts), 2)
-        for acct in intl_accounts:
-            self.assertTrue(acct["feasible"])
-            self.assertEqual(acct["target_line"], 0.5)
-            self.assertEqual(acct["price_days"], 7)
-            member = acct["members"][0]
-            self.assertGreater(member["recommended_hours"], 0)
-            self.assertLessEqual(member["recommended_hours"], 24)
-            # 按推荐时长估算的月费不能超过 0.5 线
-            self.assertLessEqual(member["estimated_monthly"], 0.5 + 1e-6)
-            self.assertEqual(member["reason"], "")
-        china = [acct for acct in rec["accounts"] if acct["site"] == "china"][0]
-        self.assertIsNone(china["feasible"])
-        self.assertIsNone(china["target_line"])
-        self.assertEqual(china["limit_source"], "none")
-        # 未设上限即不限制：每日最长 24 小时
-        self.assertEqual(china["members"][0]["recommended_hours"], 24.0)
-        # 留空 = 不限制
-        # 国内站通过全局参数设自定义目标后可反推（费用分析与组队建议共用同一份）
-        cost.save_params({"target_cn": 3.0})
-        rec_custom = cost.recommend([c])
-        cn = [acct for acct in rec_custom["accounts"] if acct["site"] == "china"][0]
-        self.assertTrue(cn["feasible"])
-        self.assertEqual(cn["target_line"], 3.0)
-        self.assertGreater(cn["members"][0]["recommended_hours"], 0)
-        self.assertEqual(cost.snapshot()["params"]["target_cn"], 3.0)
-        # 国际站也可自定义；留空 = 不限制（不是恢复默认 0.5）
-        cost.save_params({"target_intl": "1.2"})
+        # 固定在当月 15 日：避免月底 29–31 日干跑模拟账单自然超出 $0.50 免单线导致日期相关误报
+        orig_today = cost._today
+        mid_day = dt.date(TODAY.year, TODAY.month, 15)
+        cost._today = lambda _cfg=None: mid_day  # type: ignore[assignment]
+        try:
+            cost.refresh_all(force=True)
+            rec = cost.recommend([a, b, c])
+            intl_accounts = [acct for acct in rec["accounts"] if acct["site"] == "international"]
+            self.assertEqual(len(intl_accounts), 2)
+            for acct in intl_accounts:
+                self.assertTrue(acct["feasible"])
+                self.assertEqual(acct["target_line"], 0.5)
+                self.assertEqual(acct["price_days"], 7)
+                member = acct["members"][0]
+                self.assertGreater(member["recommended_hours"], 0)
+                self.assertLessEqual(member["recommended_hours"], 24)
+                # 按推荐时长估算的月费不能超过 0.5 线
+                self.assertLessEqual(member["estimated_monthly"], 0.5 + 1e-6)
+                self.assertEqual(member["reason"], "")
+            china = [acct for acct in rec["accounts"] if acct["site"] == "china"][0]
+            self.assertIsNone(china["feasible"])
+            self.assertIsNone(china["target_line"])
+            self.assertEqual(china["limit_source"], "none")
+            # 未设上限即不限制：每日最长 24 小时
+            self.assertEqual(china["members"][0]["recommended_hours"], 24.0)
+            # 留空 = 不限制
+            # 国内站通过全局参数设自定义目标后可反推（费用分析与组队建议共用同一份）
+            cost.save_params({"target_cn": 3.0})
+            rec_custom = cost.recommend([c])
+            cn = [acct for acct in rec_custom["accounts"] if acct["site"] == "china"][0]
+            self.assertTrue(cn["feasible"])
+            self.assertEqual(cn["target_line"], 3.0)
+            self.assertGreater(cn["members"][0]["recommended_hours"], 0)
+            self.assertEqual(cost.snapshot()["params"]["target_cn"], 3.0)
+            # 国际站也可自定义；留空 = 不限制（不是恢复默认 0.5）
+            cost.save_params({"target_intl": "1.2"})
+        finally:
+            cost._today = orig_today
         self.assertEqual(cost.global_params()["target_intl"], 1.2)
         cost.save_params({"target_intl": ""})
         self.assertIsNone(cost.global_params()["target_intl"])

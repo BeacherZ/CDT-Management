@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { Hand, HeartPulse, Repeat, Scale, X } from 'lucide-react'
 import islandBackdropUrl from '../assets/island-backdrop.jpg'
 import type { OwnerKind } from '../owners'
@@ -422,6 +423,57 @@ export function Segmented<T extends string>({
 
 /** 打开中的弹窗栈（底 → 顶）。Esc 只关最上面那一层。 */
 const modalStack: symbol[] = []
+let scrollLockCount = 0
+let savedBodyOverflow = ''
+
+export function acquireOverlayLayer(id: symbol): void {
+  modalStack.push(id)
+  if (scrollLockCount === 0) {
+    savedBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+  }
+  scrollLockCount += 1
+}
+
+export function releaseOverlayLayer(id: symbol): void {
+  const index = modalStack.lastIndexOf(id)
+  if (index >= 0) modalStack.splice(index, 1)
+  scrollLockCount = Math.max(0, scrollLockCount - 1)
+  if (scrollLockCount === 0) {
+    document.body.style.overflow = savedBodyOverflow
+  }
+}
+
+export function isTopOverlayLayer(id: symbol): boolean {
+  return modalStack[modalStack.length - 1] === id
+}
+
+/** 兼容 HTTPS 与纯 HTTP（降级 execCommand）的剪贴板复制，返回真实成败。 */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 降级到 textarea + execCommand
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.top = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export function Modal({
   title,
@@ -442,37 +494,27 @@ export function Modal({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const modalId = useRef(Symbol('modal'))
-  // onClose 每次渲染都是新函数（父组件里是内联箭头），不能进依赖数组：
-  // 否则父组件每秒 setTick 重渲染一次，这个 effect 就每秒重跑一次，
-  // 每次都 focus() 一下会把 <select> 的原生下拉框顶掉——表现就是「点开闪一下就没了」。
   const closeRef = useRef(onClose)
   closeRef.current = onClose
 
   useEffect(() => {
     const id = modalId.current
-    modalStack.push(id)
+    acquireOverlayLayer(id)
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
-      // 只让最上面那一层响应。以前每层都独立监听 document，ServerDialog 里再开
-      // 停机确认框时，一次 Esc 会把两层一起关掉，AK/SK 和没保存的输入全丢。
-      if (modalStack[modalStack.length - 1] !== id) return
+      if (!isTopOverlayLayer(id)) return
       event.stopPropagation()
       closeRef.current()
     }
     document.addEventListener('keydown', onKey)
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    // 只在挂载时抢一次焦点，之后再不碰
     ref.current?.focus()
     return () => {
       document.removeEventListener('keydown', onKey)
-      const index = modalStack.lastIndexOf(id)
-      if (index >= 0) modalStack.splice(index, 1)
-      document.body.style.overflow = previousOverflow
+      releaseOverlayLayer(id)
     }
   }, [])
 
-  return (
+  const node = (
     <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <div className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" tabIndex={-1} ref={ref}>
         <div className="modal-head">
@@ -488,6 +530,7 @@ export function Modal({
       </div>
     </div>
   )
+  return createPortal(node, document.body)
 }
 
 /** 流量读数统一走这里：先按百分位取整再 toFixed，别直接 toFixed(2)。

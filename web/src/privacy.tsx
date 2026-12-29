@@ -61,6 +61,24 @@ export function maskDomain(value?: string | null): string {
   return maskSingleDomain(s)
 }
 
+const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g
+const ALIYUN_ID_RE = /\b(?:i|eip|d|s|cbwp|rg)-[A-Za-z0-9][A-Za-z0-9_-]{5,}\b/g
+const FQDN_RE = /\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,24}\b/g
+
+/** 自由文本隐私打码：把事件摘要、换 IP 日志、排雷文案里的 IP / 阿里云资源 ID / 域名统一脱敏 */
+export function maskText(value?: string | null): string {
+  const s = value ?? ''
+  if (!s) return ''
+  return s
+    .replace(IPV4_RE, (m) => maskIp(m))
+    .replace(ALIYUN_ID_RE, (m) => maskInstanceId(m))
+    .replace(FQDN_RE, (m) => {
+      // 避免把版本号/小数等误判成域名（正则已要求末尾 2–24 位纯字母顶级域）
+      if (/^(?:e\.g|i\.e)$/i.test(m)) return m
+      return maskSingleDomain(m)
+    })
+}
+
 const PrivacyContext = createContext<boolean>(false)
 
 export function PrivacyProvider({ masked, children }: { masked: boolean; children: ReactNode }) {
@@ -75,6 +93,7 @@ export function useMask() {
       id: (v?: string | null) => (masked ? maskInstanceId(v) : (v ?? '')),
       ip: (v?: string | null) => (masked ? maskIp(v) : (v ?? '')),
       domain: (v?: string | null) => (masked ? maskDomain(v) : (v ?? '')),
+      text: (v?: string | null) => (masked ? maskText(v) : (v ?? '')),
     }),
     [masked],
   )

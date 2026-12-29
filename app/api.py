@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import hmac
+import html as html_lib
 import ipaddress
 import json
 import logging
@@ -14,6 +16,7 @@ import time
 from functools import wraps
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -544,7 +547,7 @@ def require_csrf(request: Request) -> None:
         return
     cookie = request.cookies.get(settings.CSRF_COOKIE, "")
     header = request.headers.get("x-cdt-csrf", "")
-    if not cookie or cookie != header:
+    if not cookie or not header or not hmac.compare_digest(cookie, header):
         raise HTTPException(status_code=403, detail="CSRF 校验失败")
 
 
@@ -1090,25 +1093,41 @@ def register(app: FastAPI) -> None:
         }
 
     @app.post("/api/v1/setup")
-    def setup(payload: dict[str, Any]):  # noqa: ANN202
-        if _is_initialized():
-            raise HTTPException(status_code=409, detail="系统已初始化")
+    def setup(request: Request, payload: dict[str, Any]):  # noqa: ANN202
         username = str(payload.get("username") or "").strip()
         password = str(payload.get("password") or "")
         if len(username) < 3:
             raise ValueError("用户名至少 3 个字符")
         if len(password) < 8:
             raise ValueError("密码至少 8 个字符")
-        repo.set_settings(
-            {
-                "admin_username": username,
-                "admin_password": security.hash_password(password),
-                "initialized": "1",
-            }
-        )
+        # 原子校验并写入 initialized='1'，防止并发两个初始化请求竞态覆写管理员凭据
+        pwd_hash = security.encrypt(security.hash_password(password))
+        conn = db.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key='initialized'").fetchone()
+            if row is not None and str(row["value"] or "") == "1":
+                conn.execute("ROLLBACK")
+                raise HTTPException(status_code=409, detail="系统已初始化")
+            for k, v in (
+                ("admin_username", username),
+                ("admin_password", pwd_hash),
+                ("initialized", "1"),
+            ):
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, v),
+                )
+            conn.execute("COMMIT")
+        except HTTPException:
+            raise
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         repo.add_event("system", messages.ev("系统初始化完成"), f"已初始化 / 管理员 {username}")
         response = JSONResponse({"ok": True})
-        _attach_session(response, username)
+        _attach_session(response, username, request=request)
         return response
 
     # -- 登录 -----------------------------------------------------------
@@ -1128,7 +1147,7 @@ def register(app: FastAPI) -> None:
         icon = "🔐" if level == "info" else "⚠️"
         notify_title = f"CDT {title}"
         text = f"{icon} {notify_title}\n{detail}"
-        html = f"<b>{icon} {notify_title}</b>\n{detail}"
+        html = f"<b>{icon} {html_lib.escape(notify_title)}</b>\n{html_lib.escape(detail)}"
         msg = notify.Message(kind="security", title=notify_title, html=html, text=text)
 
         def _send() -> None:
@@ -1143,7 +1162,9 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/auth/login")
     def login(request: Request, payload: dict[str, Any]):  # noqa: ANN202
         keys = _client_keys(request)
-        client_ip = keys[-1]
+        peer = keys[0]
+        # 仅当直连对端属于内网/回环反代地址时才采纳 XFF 作为展示与新 IP 提醒地址
+        client_ip = keys[-1] if (len(keys) > 1 and _is_trusted_proxy(peer)) else peer
         if _rate_limited(keys):
             raise HTTPException(status_code=429, detail="尝试过于频繁，请 5 分钟后再试")
 
@@ -1157,13 +1178,14 @@ def register(app: FastAPI) -> None:
         if username != stored_user or not security.verify_password(password, stored_hash):
             _record_failure(keys)
             with _login_lock:
-                fail_count = len(_login_failures.get(client_ip, []))
+                fail_count = max(len(_login_failures.get(k, [])) for k in keys)
             if fail_count in (3, LOGIN_MAX_FAILURES):
                 try:
+                    safe_user = (username[:64] or "空").replace("\r", " ").replace("\n", " ")
                     _fire_login_alert(
                         config,
                         messages.ev("登录异常警告"),
-                        f"来源 IP {client_ip} 连续登录失败 {fail_count} 次（尝试账号：{username or '空'}）",
+                        f"来源 IP {client_ip} 连续登录失败 {fail_count} 次（尝试账号：{safe_user}）",
                         level="warning",
                     )
                 except Exception:  # noqa: BLE001
@@ -1176,7 +1198,12 @@ def register(app: FastAPI) -> None:
             if not totp_input:
                 return JSONResponse({"ok": False, "require_2fa": True})
             secret = config.get("totp_secret") or ""
-            if not security.verify_totp(secret, totp_input):
+            try:
+                last_step = int(config.get("totp_last_step") or 0)
+            except (TypeError, ValueError):
+                last_step = 0
+            matched_step = security.verify_totp_step(secret, totp_input, last_step=last_step)
+            if matched_step is None:
                 hashes = _parse_recovery_hashes(config.get("totp_recovery_codes") or "[]")
                 matched, remaining = security.consume_recovery_code(totp_input, hashes)
                 if not matched:
@@ -1185,6 +1212,8 @@ def register(app: FastAPI) -> None:
                 used_recovery = True
                 recovery_left = len(remaining)
                 repo.set_settings({"totp_recovery_codes": json.dumps(remaining)})
+            else:
+                repo.set_settings({"totp_last_step": str(matched_step)})
 
         _reset_failures(keys)
         prev_ip = str(config.get("last_login_ip") or "").strip()
@@ -1206,7 +1235,7 @@ def register(app: FastAPI) -> None:
             )
 
         response = JSONResponse({"ok": True, "username": username})
-        _attach_session(response, username)
+        _attach_session(response, username, request=request)
         return response
 
     @app.post("/api/v1/auth/2fa/setup")
@@ -1302,11 +1331,16 @@ def register(app: FastAPI) -> None:
         return {"ok": True, "summary": summary}
 
     @app.post("/api/v1/backup/restore")
+    @_eip_guard
     def restore_backup(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202
         require_csrf(request)
+        if eip.pending_ids():
+            raise HTTPException(status_code=409, detail="存在进行中的换 IP 任务，请等待完成后再恢复备份")
         passphrase = str(payload.get("passphrase") or "")
         content = payload.get("content")
-        summary = backup.restore_encrypted(content, passphrase)
+        with engine._lock, balance._lock:  # noqa: SLF001
+            summary = backup.restore_encrypted(content, passphrase)
+            _probe_last_report.clear()
         c = summary["counts"]
         np_part = f"、{c['net_probe']} 台反向探针" if c.get("net_probe") else ""
         repo.add_event(
@@ -1319,16 +1353,14 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/auth/logout")
     def logout(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
-        # 把这张票据拉黑到它自己过期为止：只删 cookie 的话，票据在有效期内
-        # 依然能用（复制出来的副本照样放行）。只吊销当前这张，别把手机/平板
-        # 上的登录一起踢掉 —— 那是改密码才该发生的事。
         token = request.cookies.get(settings.SESSION_COOKIE, "")
         repo.revoke_session(
             security.session_id(token), int(time.time()) + settings.SESSION_TTL_SECONDS
         )
+        is_secure = _is_https_request(request)
         response = JSONResponse({"ok": True})
-        response.delete_cookie(settings.SESSION_COOKIE, path="/")
-        response.delete_cookie(settings.CSRF_COOKIE, path="/")
+        response.delete_cookie(settings.SESSION_COOKIE, path="/", secure=is_secure)
+        response.delete_cookie(settings.CSRF_COOKIE, path="/", secure=is_secure)
         return response
 
     @app.get("/api/v1/auth/me")
@@ -1456,7 +1488,14 @@ def register(app: FastAPI) -> None:
                 raise HTTPException(
                     status_code=409, detail="公网 IP 操作收尾前不能修改 AccessKey ID、实例 ID 或地域",
                 )
-        return {"id": repo.upsert_server(payload)}
+        prev_server = repo.get_server(server_id) if server_id else None
+        saved_id = repo.upsert_server(payload)
+        if prev_server is not None:
+            new_ak = str(payload.get("access_key_id") or "").strip() or str(prev_server.get("access_key_id") or "")
+            new_site = repo.normalize_site(payload.get("site") or prev_server.get("site"))
+            if new_ak != str(prev_server.get("access_key_id") or "") or new_site != repo.normalize_site(prev_server.get("site")):
+                cost_audit.clear_cache()
+        return {"id": saved_id}
 
     @app.post("/api/v1/servers/reorder")
     def reorder_servers(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1473,11 +1512,15 @@ def register(app: FastAPI) -> None:
         return {"ok": True}
 
     @app.delete("/api/v1/servers/{server_id}")
+    @_eip_guard
     def remove_server(request: Request, server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_server(server_id, include_cleanup=True)
         repo.delete_server(server_id)
         # 限速缓存是内存字典，实例删了不 pop 就永远留着（每台几十字节，无界增长）
         _probe_last_report.pop(server_id, None)
+        cost_audit.clear_cache()
+        cost.prune_orphan_accounts()
         return {"ok": True}
 
     @app.post("/api/v1/servers/{server_id}/refresh")
@@ -1924,18 +1967,19 @@ def register(app: FastAPI) -> None:
             raise ValueError("请选择服务器")
         # 三选一：已在换班组 / 均衡组里的机器不能再加单机保活。
         # 反方向（换班组、均衡组入组时）各自也有 ensure_free，这里补齐才闭环。
-        owners.ensure_free([server_id], owners.KEEPALIVE, labels=_server_labels())
-        start_time, end_time, start_day, end_day = _keepalive_window(payload)
-        return {
-            "id": repo.add_keepalive(
-                server_id,
-                bool(payload.get("enabled", True)),
-                start_time=start_time,
-                end_time=end_time,
-                start_day=start_day,
-                end_day=end_day,
-            )
-        }
+        with owners._lock:  # noqa: SLF001
+            owners.ensure_free([server_id], owners.KEEPALIVE, labels=_server_labels())
+            start_time, end_time, start_day, end_day = _keepalive_window(payload)
+            return {
+                "id": repo.add_keepalive(
+                    server_id,
+                    bool(payload.get("enabled", True)),
+                    start_time=start_time,
+                    end_time=end_time,
+                    start_day=start_day,
+                    end_day=end_day,
+                )
+            }
 
     @app.post("/api/v1/keepalives/{keepalive_id}")
     def update_keepalive(request: Request, keepalive_id: int, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -2108,16 +2152,17 @@ def register(app: FastAPI) -> None:
             for item in payload.get("members") or []
             if int(item.get("server_id") or 0)
         ]
-        # 一台实例只能归一个流程：已在保活或均衡组里的机器不许再进换班组
-        owners.ensure_free(member_ids, owners.SHIFT, group_id, _server_labels())
-        has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
-        if has_ddns:
-            _check_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
-        is_new = not group_id
-        prev_group = None if is_new else repo.get_group(group_id)
-        group_id = repo.upsert_group(payload)
-        if has_ddns:
-            _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+        with owners._lock:  # noqa: SLF001
+            # 一台实例只能归一个流程：已在保活或均衡组里的机器不许再进换班组
+            owners.ensure_free(member_ids, owners.SHIFT, group_id, _server_labels())
+            has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
+            if has_ddns:
+                _check_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+            is_new = not group_id
+            prev_group = None if is_new else repo.get_group(group_id)
+            group_id = repo.upsert_group(payload)
+            if has_ddns:
+                _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
         if not is_new:
             was_enabled = bool((prev_group or {}).get("enabled"))
             now_enabled = bool((repo.get_group(group_id) or {}).get("enabled"))
@@ -2164,15 +2209,16 @@ def register(app: FastAPI) -> None:
             for item in payload.get("members") or []
             if int(item.get("server_id") or 0)
         ]
-        owners.ensure_free(member_ids, owners.BALANCE, group_id, _server_labels())
-        has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
-        if has_ddns:
-            _check_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
-        is_new = not group_id
-        prev_balance = None if is_new else repo.get_balance_group(group_id)
-        group_id = repo.upsert_balance_group(payload)
-        if has_ddns:
-            _bind_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
+        with owners._lock:  # noqa: SLF001
+            owners.ensure_free(member_ids, owners.BALANCE, group_id, _server_labels())
+            has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
+            if has_ddns:
+                _check_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
+            is_new = not group_id
+            prev_balance = None if is_new else repo.get_balance_group(group_id)
+            group_id = repo.upsert_balance_group(payload)
+            if has_ddns:
+                _bind_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
         result: dict[str, Any] = {}
         if is_new:
             # 新建后立刻指一次：选流量最少的，在跑就直接切换，没跑就等它开机
@@ -2570,7 +2616,16 @@ def register(app: FastAPI) -> None:
         if mail:
             put_bool("notify_mail_enabled", mail.get("enabled"))
             put_str("notify_mail_host", mail.get("host"))
-            put_str("notify_mail_port", mail.get("port"))
+            if mail.get("port") is not None and str(mail.get("port")).strip():
+                try:
+                    mail_port = int(str(mail.get("port")).strip())
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("SMTP 端口必须是 1–65535 的数字") from exc
+                if not (1 <= mail_port <= 65535):
+                    raise ValueError("SMTP 端口必须是 1–65535 的数字")
+                updates["notify_mail_port"] = str(mail_port)
+            elif "port" in mail:
+                updates["notify_mail_port"] = ""
             put_str("notify_mail_security", mail.get("security"))
             put_str("notify_mail_username", mail.get("username"))
             put_str("notify_mail_to", mail.get("to"))
@@ -2580,8 +2635,18 @@ def register(app: FastAPI) -> None:
         wh = payload.get("webhook") or {}
         if wh:
             put_bool("notify_wh_enabled", wh.get("enabled"))
-            put_str("notify_wh_url", wh.get("url"))
-            put_str("notify_wh_method", wh.get("method"))
+            if wh.get("url") is not None:
+                wh_url = str(wh.get("url")).strip()
+                if wh_url:
+                    parsed_wh = urlsplit(wh_url)
+                    if parsed_wh.scheme not in ("http", "https") or not parsed_wh.hostname:
+                        raise ValueError("Webhook 地址必须是以 http:// 或 https:// 开头的完整网址")
+                updates["notify_wh_url"] = wh_url
+            if wh.get("method") is not None:
+                wh_method = str(wh.get("method")).strip().upper() or "POST"
+                if wh_method not in ("GET", "POST", "PUT", "PATCH"):
+                    raise ValueError("Webhook 请求方式只支持 GET / POST / PUT / PATCH")
+                updates["notify_wh_method"] = wh_method
             put_str("notify_wh_body", wh.get("body"))
             if wh.get("headers"):
                 updates["notify_wh_headers"] = str(wh["headers"])
@@ -2602,23 +2667,34 @@ def register(app: FastAPI) -> None:
         new_session_user: str | None = None
         new_username = str(payload.get("new_username") or "").strip()
         new_password = payload.get("new_password")
+        current_password = str(payload.get("current_password") or "")
+        cur_admin_user = repo.get_setting("admin_username")
+        changing_username = bool(new_username and new_username != cur_admin_user)
+        changing_password = bool(new_password)
+
+        # 修改管理员用户名或密码时校验当前登录密码（无需再输 2FA，因为会话本身已通过认证）
+        if changing_username or changing_password:
+            stored_hash = repo.get_setting("admin_password")
+            if not current_password or not security.verify_password(current_password, stored_hash):
+                raise HTTPException(status_code=401, detail="当前登录密码不正确")
 
         # 改用户名 / 改密码都会让所有旧票据失效，别让别的浏览器继续挂着；
-        # 当前浏览器在最后重新签一张新票据。
-        if new_username:
+        # session_epoch 严格单调递增，避免同秒内二次改密或时钟回拨导致旧票据未失效。
+        if changing_username:
             if len(new_username) < 3:
                 raise ValueError("用户名至少 3 个字符")
-            if new_username != repo.get_setting("admin_username"):
-                updates["admin_username"] = new_username
-                bumped_epoch = int(time.time())
-                updates["session_epoch"] = str(bumped_epoch)
-                new_session_user = new_username
+            updates["admin_username"] = new_username
+            bumped_epoch = max(_session_epoch() + 1, int(time.time()))
+            updates["session_epoch"] = str(bumped_epoch)
+            new_session_user = new_username
+        elif new_username and len(new_username) < 3:
+            raise ValueError("用户名至少 3 个字符")
 
-        if new_password:
+        if changing_password:
             if len(str(new_password)) < 8:
                 raise ValueError("新密码至少 8 个字符")
             updates["admin_password"] = security.hash_password(str(new_password))
-            bumped_epoch = int(time.time())
+            bumped_epoch = max(_session_epoch() + 1, int(time.time()))
             updates["session_epoch"] = str(bumped_epoch)
 
         if updates:
@@ -2633,6 +2709,18 @@ def register(app: FastAPI) -> None:
             repo.set_settings(updates)
             if any(k.startswith("ddns_cf_") or k == "ddns_zone_id" for k in updates):
                 ddns.clear_zone_cache()
+            # 全局默认 DNS 服务商切换时，清空「沿用默认（provider=''）」记录的旧云端 ID 与状态，
+            # 防止下轮巡检看到 live==last_ip 跳过向新服务商同步，或删除时带错旧服务商 zone_id。
+            if (
+                "ddns_provider" in updates
+                and str(before.get("ddns_provider") or "") != str(updates.get("ddns_provider") or "")
+            ):
+                db.execute(
+                    "UPDATE dns_records SET zone_id='', cloud_record_id='', "
+                    "last_ip='', last_status='', last_at=0, last_detail='', updated_at=? "
+                    "WHERE provider=''",
+                    (int(time.time()),),
+                )
             if "ddns_records" in updates:
                 # 记录名列表变了，把表里的行同步一遍（增的补上、删的连绑定一起清掉）
                 dns.sync_registry(repo.get_settings())
@@ -2643,7 +2731,7 @@ def register(app: FastAPI) -> None:
             # 改用户名 / 改密码的这个浏览器要留住，给它发一张新票据；
             # 改了用户名就用新名字签，否则沿用票据里的 user
             response = JSONResponse({"ok": True, "username": new_session_user or user})
-            _attach_session(response, new_session_user or user, bumped_epoch)
+            _attach_session(response, new_session_user or user, bumped_epoch, request=request)
             return response
         return {"ok": True}
 
@@ -2689,13 +2777,38 @@ def register(app: FastAPI) -> None:
 # 会话 cookie
 # --------------------------------------------------------------------------
 
-def _attach_session(response: JSONResponse, username: str, epoch: int | None = None) -> None:
+def _is_https_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    if request.url.scheme == "https":
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _is_trusted_proxy(peer: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _attach_session(
+    response: JSONResponse,
+    username: str,
+    epoch: int | None = None,
+    *,
+    request: Request | None = None,
+) -> None:
     token = security.issue_session(username, _session_epoch() if epoch is None else epoch)
+    is_secure = _is_https_request(request)
     response.set_cookie(
         settings.SESSION_COOKIE,
         token,
         max_age=settings.SESSION_TTL_SECONDS,
         httponly=True,
+        secure=is_secure,
         samesite="lax",
         path="/",
     )
@@ -2704,6 +2817,7 @@ def _attach_session(response: JSONResponse, username: str, epoch: int | None = N
         security.new_csrf_token(),
         max_age=settings.SESSION_TTL_SECONDS,
         httponly=False,
+        secure=is_secure,
         samesite="lax",
         path="/",
     )

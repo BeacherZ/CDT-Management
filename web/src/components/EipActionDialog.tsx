@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, Network, TriangleAlert } from 'lucide-react'
 import { api, post } from '../api'
+import { useMask } from '../privacy'
+import { clockText } from '../time'
 import type { EipOperation, Server } from '../types'
 import { Modal } from './ui'
 
@@ -43,6 +45,7 @@ const COPY = {
  * 用同一套步骤条和进度日志：核对 → 确认 → 执行，执行阶段每 2 秒读一次任务进度。
  */
 export default function EipActionDialog({ server, action, onClose, onDone }: Props) {
+  const mask = useMask()
   const copy = COPY[action]
   const [step, setStep] = useState(0)
   const [operation, setOperation] = useState<EipOperation | null>(null)
@@ -143,12 +146,17 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
         {(operation.old_ip || operation.new_ip) && (
           <div className="eip-ip-flow">
             <span className="addr-chip">
-              {action === 'rollback' ? operation.new_ip || newIp || '—' : operation.old_ip || oldIp || '—'}
+              {(() => {
+                const raw = action === 'rollback' ? operation.new_ip || newIp : operation.old_ip || oldIp
+                return raw ? mask.ip(raw) : '—'
+              })()}
             </span>
             {action === 'rollback' && (
               <>
                 <ArrowRight size={14} />
-                <span className="addr-chip">{operation.old_ip || oldIp || '—'}</span>
+                <span className="addr-chip">
+                  {operation.old_ip || oldIp ? mask.ip(operation.old_ip || oldIp) : '—'}
+                </span>
               </>
             )}
           </div>
@@ -156,7 +164,7 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
         {operation.warning && (
           <div className="auth-error">
             <TriangleAlert size={14} />
-            {operation.warning}
+            {mask.text(operation.warning)}
           </div>
         )}
         <div
@@ -170,10 +178,8 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
         >
           {(operation.event?.progress ?? []).map((item) => (
             <div className="eip-log-row" key={`${item.ts}-${item.text}`}>
-              <span className="eip-log-time">
-                {new Date(item.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
-              </span>
-              <span>{item.text}</span>
+              <span className="eip-log-time">{clockText(item.ts)}</span>
+              <span>{mask.text(item.text)}</span>
             </div>
           ))}
           {!operation.event?.progress?.length && <div className="eip-log-row">等待执行…</div>}
@@ -229,7 +235,9 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
             <label>实例</label>
             <div className="meta-line" style={{ marginTop: 0 }}>
               <strong style={{ fontSize: 13 }}>{server.label}</strong>
-              <code style={{ marginLeft: 8 }}>{server.instance_id || '未填实例 ID'}</code>
+              <code style={{ marginLeft: 8 }}>
+                {server.instance_id ? mask.id(server.instance_id) : '未填实例 ID'}
+              </code>
             </div>
           </div>
 
@@ -238,12 +246,12 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
             <div className="meta-line" style={{ marginTop: 0 }}>
               {action === 'rollback' ? (
                 <>
-                  <span className="addr-chip">{fromIp || '—'}</span>
+                  <span className="addr-chip">{fromIp ? mask.ip(fromIp) : '—'}</span>
                   <ArrowRight size={14} />
-                  <span className="addr-chip">{toIp || '—'}</span>
+                  <span className="addr-chip">{toIp ? mask.ip(toIp) : '—'}</span>
                 </>
               ) : (
-                <span className="addr-chip">{oldIp || '—'}</span>
+                <span className="addr-chip">{oldIp ? mask.ip(oldIp) : '—'}</span>
               )}
             </div>
           </div>
@@ -255,11 +263,11 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
                 <>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">1. 解绑新 IP</span>
-                    <span className="eip-kv-value">{fromIp || '—'}</span>
+                    <span className="eip-kv-value">{fromIp ? mask.ip(fromIp) : '—'}</span>
                   </div>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">2. 绑回旧 IP</span>
-                    <span className="eip-kv-value">{toIp || '—'}</span>
+                    <span className="eip-kv-value">{toIp ? mask.ip(toIp) : '—'}</span>
                   </div>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">3. 解析改回旧 IP</span>
@@ -267,14 +275,14 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
                   </div>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">4. 释放新 IP</span>
-                    <span className="eip-kv-value">{fromIp || '—'}</span>
+                    <span className="eip-kv-value">{fromIp ? mask.ip(fromIp) : '—'}</span>
                   </div>
                 </>
               ) : (
                 <>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">1. 从带宽包移出</span>
-                    <span className="eip-kv-value">{oldIp || '—'}</span>
+                    <span className="eip-kv-value">{oldIp ? mask.ip(oldIp) : '—'}</span>
                   </div>
                   <div className="eip-kv-row">
                     <span className="eip-kv-key">2. 释放该 IP</span>
@@ -294,11 +302,11 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
               <>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">新 IP</span>
-                  <span className="eip-kv-value">{fromIp || '—'}</span>
+                  <span className="eip-kv-value">{fromIp ? mask.ip(fromIp) : '—'}</span>
                 </div>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">回退到</span>
-                  <span className="eip-kv-value">{toIp || '—'}</span>
+                  <span className="eip-kv-value">{toIp ? mask.ip(toIp) : '—'}</span>
                 </div>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">解析</span>
@@ -313,11 +321,11 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
               <>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">要释放的 IP</span>
-                  <span className="eip-kv-value">{oldIp || '—'}</span>
+                  <span className="eip-kv-value">{oldIp ? mask.ip(oldIp) : '—'}</span>
                 </div>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">新 IP</span>
-                  <span className="eip-kv-value">{newIp || '—'}</span>
+                  <span className="eip-kv-value">{newIp ? mask.ip(newIp) : '—'}</span>
                 </div>
                 <div className="eip-kv-row">
                   <span className="eip-kv-key">释放后</span>
@@ -333,8 +341,8 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
           <div className="auth-error" style={{ background: 'transparent', border: 'none', padding: 0 }}>
             <TriangleAlert size={14} />
             {action === 'rollback'
-              ? `会先把新 IP ${fromIp || ''} 解绑，再把旧 IP ${toIp || ''} 绑回去并改回解析，整个过程有几十秒解析空窗。新 IP 随后释放，不能再找回。`
-              : `${oldIp || '旧 IP'} 释放后无法找回，也不能再回退旧 IP。在用的新 IP ${newIp || ''} 不受影响。`}
+              ? `会先把新 IP ${fromIp ? mask.ip(fromIp) : ''} 解绑，再把旧 IP ${toIp ? mask.ip(toIp) : ''} 绑回去并改回解析，整个过程有几十秒解析空窗。新 IP 随后释放，不能再找回。`
+              : `${oldIp ? mask.ip(oldIp) : '旧 IP'} 释放后无法找回，也不能再回退旧 IP。在用的新 IP ${newIp ? mask.ip(newIp) : ''} 不受影响。`}
           </div>
         </>
       )}

@@ -9,6 +9,8 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { api, post } from '../api'
+import { useMask } from '../privacy'
+import { clockText } from '../time'
 import type { EipOperation, EipPreview, Server } from '../types'
 import { Modal } from './ui'
 
@@ -40,6 +42,7 @@ function newRequestId(): string {
  *   卡片上会出现「回退 / 释放」两个按钮，随时可以退
  */
 export default function EipDialog({ server, onClose, onDone }: Props) {
+  const mask = useMask()
   const [step, setStep] = useState(0)
   const [preview, setPreview] = useState<EipPreview | null>(null)
   const [loading, setLoading] = useState(true)
@@ -181,22 +184,24 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
           <strong>{operation.event?.title || '更换 IP 进行中'}</strong>
         </div>
         <div className="eip-ip-flow">
-          <span className="addr-chip">{operation.old_ip || preview?.old_ip || '—'}</span>
+          <span className="addr-chip">
+            {operation.old_ip || preview?.old_ip ? mask.ip(operation.old_ip || preview?.old_ip) : '—'}
+          </span>
           <ArrowRight size={14} />
           <span className="addr-chip">
-            {operation.new_ip || (operation.pending ? '申请中…' : '—')}
+            {operation.new_ip ? mask.ip(operation.new_ip) : operation.pending ? '申请中…' : '—'}
           </span>
         </div>
         {operation.old_kept && (
           <div className="hint">
-            旧 IP {operation.old_ip} 未释放，仍挂在账号里（未绑定，按闲置计费）。
+            旧 IP {mask.ip(operation.old_ip)} 未释放，仍挂在账号里（未绑定，按闲置计费）。
             在实例卡片上可以「回退」或「释放」。
           </div>
         )}
         {operation.warning && (
           <div className="auth-error">
             <TriangleAlert size={14} />
-            {operation.warning}
+            {mask.text(operation.warning)}
           </div>
         )}
         <div
@@ -210,10 +215,8 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
         >
           {(operation.event?.progress ?? []).map((item) => (
             <div className="eip-log-row" key={`${item.ts}-${item.text}`}>
-              <span className="eip-log-time">
-                {new Date(item.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
-              </span>
-              <span>{item.text}</span>
+              <span className="eip-log-time">{clockText(item.ts)}</span>
+              <span>{mask.text(item.text)}</span>
             </div>
           ))}
           {!operation.event?.progress?.length && <div className="eip-log-row">等待执行…</div>}
@@ -276,7 +279,9 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
             <label>实例</label>
             <div className="meta-line" style={{ marginTop: 0 }}>
               <strong style={{ fontSize: 13 }}>{server.label}</strong>
-              <code style={{ marginLeft: 8 }}>{server.instance_id || '未填实例 ID'}</code>
+              <code style={{ marginLeft: 8 }}>
+                {server.instance_id ? mask.id(server.instance_id) : '未填实例 ID'}
+              </code>
             </div>
             <div className="hint">
               只支持绑定在 ECS 上的普通按量 IP；固定公网 IP、预付费或带宽计费的实例不支持。
@@ -286,7 +291,9 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
           <div className="field">
             <label>当前公网 IP</label>
             <div className="meta-line" style={{ marginTop: 0 }}>
-              <span className="addr-chip">{preview?.old_ip || server.public_ip || '—'}</span>
+              <span className="addr-chip">
+                {preview?.old_ip || server.public_ip ? mask.ip(preview?.old_ip || server.public_ip) : '—'}
+              </span>
               {loading && <span className="hint">正在读取 IP 配置…</span>}
             </div>
           </div>
@@ -294,7 +301,7 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
           {problem && (
             <div className="auth-error">
               <TriangleAlert size={14} />
-              <span style={{ flex: 1 }}>{problem}</span>
+              <span style={{ flex: 1 }}>{mask.text(problem)}</span>
               <button className="btn ghost sm" onClick={() => void load(true)} disabled={loading}>
                 <RefreshCw size={12} /> 重新查询
               </button>
@@ -306,14 +313,17 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
       {step === 1 && (
         <>
           <div className="eip-kv">
-            {fields.map(([key, value]) => (
-              <div className="eip-kv-row" key={key}>
-                <span className="eip-kv-key">{key}</span>
-                <span className="eip-kv-value" title={value}>
-                  {value}
-                </span>
-              </div>
-            ))}
+            {fields.map(([key, value]) => {
+              const shown = mask.text(value)
+              return (
+                <div className="eip-kv-row" key={key}>
+                  <span className="eip-kv-key">{key}</span>
+                  <span className="eip-kv-value" title={shown}>
+                    {shown}
+                  </span>
+                </div>
+              )
+            })}
           </div>
           {/* 这里只说「照旧 IP 模板」这一句。带宽怎么取、包怎么跟、包带宽为什么不动，
               都写进 README，弹窗里不再堆第二句说明。 */}

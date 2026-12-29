@@ -2644,7 +2644,7 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .view-toggle .btn {
-  border-radius: var(--radius-xs);
+  border-radius: calc(var(--radius-sm) - 2px);
 }
 
 /* 拖拽排序：卡片可拖动，拖动中与悬停目标给出视觉反馈 */
@@ -2913,8 +2913,8 @@ input[type='number']::-webkit-inner-spin-button {
 /* 半屏 / 平板：列宽交给内容自己算，装不下就在卡片里横滑，绝不切文本。
    （这段以前是「1100 以下退回 auto」，现在全宽度都是 auto，只剩费用格需要保持两行） */
 
-/* 手机：表格整体改成「一行一张卡」，每格前面带字段名，彻底不用左右拖 */
-@media (max-width: 700px) {
+/* 手机 / 竖屏平板（≤820px）：表格整体改成「一行一张卡」，与总览实例状态/DDNS/费用分析断点一致 */
+@media (max-width: 820px) {
   .server-table-card {
     padding: 0;
     overflow: visible;
@@ -2950,8 +2950,9 @@ input[type='number']::-webkit-inner-spin-button {
     margin-bottom: 10px;
     padding: 12px 14px;
     border: 1px solid var(--line);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
     background: var(--panel-solid);
+    box-shadow: var(--shadow-2);
   }
 
   .server-table tbody tr:last-child {
@@ -4738,7 +4739,7 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .time-field-pick:hover {
-  color: var(--text);
+  color: var(--ink);
 }
 
 .time-field-pick input[type="time"] {
@@ -5499,7 +5500,7 @@ input[type='number']::-webkit-inner-spin-button {
 .probe-fold {
   margin-top: 4px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-md);
   background: var(--panel);
   overflow: hidden;
 }
@@ -5602,7 +5603,7 @@ input[type='number']::-webkit-inner-spin-button {
   gap: 8px;
   padding: 10px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--ink) 3%, transparent);
 }
 

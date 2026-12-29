@@ -21,9 +21,9 @@ import {
 import type { Managed, Server } from '../types'
 import { ownerActionHint, ownerIcon, ownerLabel, ownerManualFree, ownerTone } from '../owners'
 import { regionLabel } from '../regions'
-import { timeAgo } from '../time'
+import { backendToday, timeAgo } from '../time'
 import { useMask } from '../privacy'
-import { Badge, Meter, Modal, OwnerIcon, gb, money, statusLabel, statusTone } from './ui'
+import { Badge, Meter, Modal, OwnerIcon, copyToClipboard, gb, money, statusLabel, statusTone } from './ui'
 
 export default function NodeDetailModal({
   server,
@@ -170,12 +170,11 @@ export default function NodeDetailModal({
 
   const usedGb = server.traffic_used ?? server.traffic_api_gb ?? null
   const thresholdRemain = usedGb !== null ? server.threshold_gb - usedGb : null
-  const nowDate = new Date()
-  const curDay = Math.max(1, nowDate.getDate())
-  const totalMonthDays = Math.max(
-    curDay,
-    new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0).getDate(),
-  )
+  const todayParts = backendToday().split('-').map((n) => Number(n))
+  const curYear = todayParts[0] || new Date().getFullYear()
+  const curMonth = todayParts[1] || new Date().getMonth() + 1
+  const curDay = Math.max(1, todayParts[2] || new Date().getDate())
+  const totalMonthDays = Math.max(curDay, new Date(curYear, curMonth, 0).getDate())
   const projectedTrafficGb =
     usedGb !== null ? (usedGb / curDay) * totalMonthDays : null
   const remainTone =
@@ -303,7 +302,7 @@ export default function NodeDetailModal({
           </div>
           <div className="nd-meter-wrap">
             <Meter
-              used={server.traffic_api_gb ?? server.traffic_used}
+              used={usedGb}
               quota={server.quota_gb}
               threshold={server.threshold_gb}
               region={server.region_id}
@@ -367,7 +366,7 @@ export default function NodeDetailModal({
                   <span
                     className={`np-pill ${!t.ok ? 'is-fail' : (t.rtt_ms ?? 0) >= 220 ? 'is-slow' : 'is-ok'} tabular`}
                     key={`${t.host}:${t.port}`}
-                    title={`${t.host}:${t.port}`}
+                    title={`${mask.text(t.host)}:${t.port}`}
                   >
                     <i className="np-dot" />
                     <span>{t.label}</span>
@@ -400,9 +399,12 @@ export default function NodeDetailModal({
                   className="nd-kv-copy mono"
                   title="点击复制公网 IP"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(server.public_ip)
-                    setCopied(true)
-                    window.setTimeout(() => setCopied(false), 1400)
+                    void copyToClipboard(server.public_ip).then((ok) => {
+                      if (ok) {
+                        setCopied(true)
+                        window.setTimeout(() => setCopied(false), 1400)
+                      }
+                    })
                   }}
                 >
                   <span>{mask.ip(server.public_ip)}</span>

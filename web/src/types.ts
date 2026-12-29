@@ -765,6 +765,7 @@ export type CostAuditWarning = {
   account_key: string
   account_label: string
   region_id: string
+  kind?: string
   scope: string
   message: string
 }

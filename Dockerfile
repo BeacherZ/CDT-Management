@@ -56,7 +56,7 @@ LABEL org.opencontainers.image.title="CDT-Management" \
       cn.cdt-management.version="${VERSION}"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health',timeout=4).status==200 else 1)"]
+    CMD ["python", "-c", "import os,urllib.request,sys;op=urllib.request.build_opener(urllib.request.ProxyHandler({}));sys.exit(0 if op.open(f'http://127.0.0.1:{os.environ.get(\"CDT_LISTEN_PORT\",\"8080\")}/api/health',timeout=4).status==200 else 1)"]
 
 STOPSIGNAL SIGTERM
 

@@ -252,20 +252,36 @@ def totp_code(secret: str, for_time: float | None = None, step: int = 30, digits
     return f"{code_int:0{digits}d}"
 
 
-def verify_totp(secret: str, code: str, *, window: int = 1, for_time: float | None = None) -> bool:
-    """校验 6 位动态口令，允许前后各 1 个周期（±30s）的时钟偏移。"""
+def verify_totp_step(
+    secret: str,
+    code: str,
+    *,
+    window: int = 1,
+    for_time: float | None = None,
+    last_step: int = 0,
+) -> int | None:
+    """校验 6 位动态口令并返回命中的 30s 时间片序号（防 90s 内重放）；失败返回 None。"""
     cleaned = "".join(ch for ch in str(code or "") if ch.isdigit())
     if len(cleaned) != 6 or not secret:
-        return False
+        return None
     now = time.time() if for_time is None else for_time
+    cur_step = int(now // 30)
     try:
         for delta in range(-window, window + 1):
-            expected = totp_code(secret, for_time=now + delta * 30)
+            step = cur_step + delta
+            if step <= last_step:
+                continue
+            expected = totp_code(secret, for_time=step * 30)
             if hmac.compare_digest(expected, cleaned):
-                return True
+                return step
     except Exception:
-        return False
-    return False
+        return None
+    return None
+
+
+def verify_totp(secret: str, code: str, *, window: int = 1, for_time: float | None = None) -> bool:
+    """校验 6 位动态口令，允许前后各 1 个周期（±30s）的时钟偏移。"""
+    return verify_totp_step(secret, code, window=window, for_time=for_time) is not None
 
 
 def totp_uri(secret: str, username: str, issuer: str = "") -> str:

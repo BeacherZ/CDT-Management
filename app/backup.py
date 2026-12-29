@@ -34,10 +34,23 @@ _SKIP_SETTINGS = {
 
 
 def _collect_payload() -> dict[str, Any]:
-    all_settings = repo.get_settings()
-    export_settings = {
-        k: v for k, v in all_settings.items() if k not in _SKIP_SETTINGS
-    }
+    # 显式解密敏感配置：master.key 不匹配或密文损坏时必须明确报错，绝不能静默导出空密钥
+    raw_rows = db.query("SELECT key, value FROM settings")
+    all_settings: dict[str, str] = {}
+    for row in raw_rows:
+        k = str(row["key"])
+        v = str(row["value"] or "")
+        if k in _SKIP_SETTINGS:
+            continue
+        if k in repo.SENSITIVE_SETTINGS and v:
+            try:
+                v = security.decrypt(v)
+            except Exception as exc:
+                raise ValueError(
+                    f"配置项「{k}」无法解密，请检查主密钥文件 master.key"
+                ) from exc
+        all_settings[k] = v
+    export_settings = all_settings
 
     servers: list[dict[str, Any]] = []
     for row in db.query("SELECT * FROM servers ORDER BY sort_order ASC, id ASC"):
@@ -179,8 +192,12 @@ def _collect_payload() -> dict[str, Any]:
         for r in db.query("SELECT * FROM dns_records ORDER BY sort_order ASC, record ASC")
     ]
 
-    # 费用分析缓存：近 35 天账单（覆盖 30 天单价窗口 + 当月账期），恢复后无需等重新分析
-    bill_cutoff = (dt.date.today() - dt.timedelta(days=35)).isoformat()
+    # 费用分析缓存：近 35 天账单（按配置时区对齐，覆盖 30 天单价窗口 + 当月账期）
+    from . import shift as _shift
+
+    tz_name = str(export_settings.get("timezone") or "Asia/Shanghai")
+    today_local = dt.datetime.now(_shift._timezone(tz_name)).date()  # noqa: SLF001
+    bill_cutoff = (today_local - dt.timedelta(days=35)).isoformat()
     bill_daily = [
         {
             "account_key": str(r["account_key"] or ""),
@@ -355,8 +372,8 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
     conn = db.connect()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        # 清理业务配置表与运行态瞬时表
-        for table in (
+        # 清理业务配置表与运行态瞬时表（含 events 与 mock_eip_resources，避免残留旧主机 running 事件误匹配同 ID 实例）
+        wipe_tables = [
             "shift_members",
             "shift_groups",
             "shift_runs",
@@ -368,13 +385,16 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             "net_probe_state",
             "servers",
             "flags",
+            "events",
             "eip_replacements",
+            "mock_eip_resources",
             "traffic_samples",
-        ):
-            conn.execute(f"DELETE FROM {table}")
+        ]
+        # 新版备份（含费用缓存字段，即使为空）清空旧缓存再写入；旧版备份不含这些字段时保留目标机现有缓存
         if has_cost_cache:
-            for table in ("bill_daily", "cost_days", "cost_accounts"):
-                conn.execute(f"DELETE FROM {table}")
+            wipe_tables.extend(("bill_daily", "cost_days", "cost_accounts"))
+        for table in wipe_tables:
+            conn.execute(f"DELETE FROM {table}")
 
         # 恢复 settings（先清掉目标机除登录/2FA 外的旧配置，再写入备份值并补齐新版本默认项，
         # 避免目标机残留配置污染恢复结果，同时保护当前管理员登录会话与 2FA）
@@ -673,15 +693,45 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
                 ),
             )
 
+        # 兼容旧版备份：恢复后补跑班次时刻/按月起止日迁移，并确保 settings.ddns_records 覆盖所有已恢复域名
+        db._migrate_day_slots(conn)  # noqa: SLF001
+        db._migrate_month_days(conn)  # noqa: SLF001
+        if dns_records:
+            restored_names = [
+                str(r.get("record") or "").strip().lower()
+                for r in dns_records
+                if str(r.get("record") or "").strip()
+            ]
+            if restored_names:
+                cur_row = conn.execute("SELECT value FROM settings WHERE key='ddns_records'").fetchone()
+                cur_raw = str(cur_row["value"] if cur_row else "")
+                existing = [x.strip().lower() for x in cur_raw.replace("\r", "\n").replace(",", "\n").splitlines() if x.strip()]
+                merged_names = list(dict.fromkeys(existing + restored_names))
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES('ddns_records', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    ("\n".join(merged_names),),
+                )
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES('ddns_record', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (merged_names[0],),
+                )
+
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
 
-    # 清掉进程内余额/账单/口径/Zone/隐形扣费缓存，避免恢复后短时间读到旧宿主机的内存缓存
+    # 清掉进程内全部运行态缓存（含 EIP 预览、换班加速窗口、时区、日报日期等），避免恢复后读到旧宿主机内存态
+    from . import eip, scheduler, shift
+
     aliyun.clear_caches()
     probe.clear_caches()
     ddns.clear_zone_cache()
     cost_audit.clear_cache()
+    eip.clear_caches()
+    shift.engine.clear_caches()
+    scheduler.clear_caches()
 
     return _summarize(payload, envelope)

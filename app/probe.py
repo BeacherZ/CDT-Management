@@ -90,19 +90,28 @@ def apply_detected_net_mode(
 ) -> str:
     """按阿里云返回的真实带宽归属同步实例的 net_mode；仅在真实发生变化时写库并落事件。"""
     server_id = int(server["id"])
-    current_mode = normalize_net_mode(server.get("net_mode"))
     detected = net_mode_from_bandwidth_type(bw_type)
-    if not detected or detected == current_mode:
-        return current_mode
-    repo.set_net_mode(server_id, detected)
+    if not detected:
+        return normalize_net_mode(server.get("net_mode"))
+    # 正在换 IP 期间新 EIP 可能尚未加入共享带宽包，跳过自动改口径，避免中途误切后又切回
+    from . import eip as _eip
+
+    if server_id in _eip.pending_ids():
+        return normalize_net_mode(server.get("net_mode"))
+    with _net_mode_lock:
+        fresh = repo.get_server(server_id) or server
+        current_mode = normalize_net_mode(fresh.get("net_mode"))
+        if detected == current_mode:
+            return current_mode
+        repo.set_net_mode(server_id, detected)
     log.info(
         "探针公网计费口径已自动同步 server=%s: %s -> %s",
         server_id,
         current_mode,
         detected,
     )
-    if record_event and str(server.get("probe_token_hash") or ""):
-        label = str(server.get("label") or f"#{server_id}")
+    if record_event and str(fresh.get("probe_token_hash") or ""):
+        label = str(fresh.get("label") or f"#{server_id}")
         reason = (
             f"检测到 EIP 已加入共享带宽包{f'（{bw_pkg}）' if bw_pkg else ''}，自动切为出入取大"
             if detected == "shared_bw"

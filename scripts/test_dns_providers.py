@@ -133,11 +133,11 @@ class WebhookFake:
         self.status_code = status_code
         self.calls: list[dict] = []
 
-    def get(self, url, headers=None, timeout=None):  # noqa: ANN001, ARG002
+    def get(self, url, headers=None, timeout=None, allow_redirects=True):  # noqa: ANN001, ARG002
         self.calls.append({"method": "GET", "url": url, "headers": headers, "data": None})
         return FakeResp(self.status_code, text="ok" if self.status_code < 300 else "bad")
 
-    def request(self, method, url, headers=None, data=None, timeout=None):  # noqa: ANN001, ARG002
+    def request(self, method, url, headers=None, data=None, timeout=None, allow_redirects=True):  # noqa: ANN001, ARG002
         self.calls.append({
             "method": method, "url": url, "headers": headers,
             "data": data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data,

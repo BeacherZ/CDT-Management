@@ -1344,19 +1344,58 @@
   }
 }
 
-/* 动态 DNS 与网络探测桌面表格行（手机端为独立卡片，只在桌面端使用细虚线行分隔；排除表头 .np-line-head 保持实线） */
+/* 动态 DNS 桌面表格行（<=820px 拆卡）；反向探针桌面表格行（<=880px 拆卡，分开断点避免 821–880px 虚线/漏底边） */
 @media (min-width: 821px) {
   :root[data-skin='animal'] .dns-table-list .dns-row,
-  :root[data-skin='animal'] .dns-table-list .dns-row.is-live,
-  :root[data-skin='animal'] .np-line:not(.np-line-head) {
+  :root[data-skin='animal'] .dns-table-list .dns-row.is-live {
     border-bottom: 1px dashed var(--border-dashed) !important;
   }
 
   :root[data-skin='animal'] .dns-table-list .dns-row:last-child,
-  :root[data-skin='animal'] .dns-table-list .dns-row.is-live:last-child,
+  :root[data-skin='animal'] .dns-table-list .dns-row.is-live:last-child {
+    border-bottom: 0 !important;
+  }
+}
+
+@media (min-width: 881px) {
+  :root[data-skin='animal'] .np-line:not(.np-line-head) {
+    border-bottom: 1px dashed var(--border-dashed) !important;
+  }
+
   :root[data-skin='animal'] .np-line:not(.np-line-head):last-child {
     border-bottom: 0 !important;
   }
+}
+
+/* 动森浅色高对比绿字统一 + 视图切换胶囊 + 筛选芯片实底 + 通知列表虚线分隔 + 暖棕遮罩 */
+:root[data-skin='animal'] .owner-chip {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+}
+
+:root[data-skin='animal'] .owner-chip.on,
+:root[data-skin='animal'] .ab-tab-item.on,
+:root[data-skin='animal'] .ab-tab-item.on .ab-tab-badge,
+:root[data-skin='animal'] .mobile-kpi-badge.is-blue,
+:root[data-skin='animal'] .event-status.running,
+:root[data-skin='animal'] .dash-section-link:hover {
+  color: var(--green);
+}
+
+:root[data-skin='animal'] .view-toggle {
+  border-radius: 50px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-hairline);
+}
+
+:root[data-skin='animal'] .notify-row,
+:root[data-skin='animal'] .notify-group + .notify-group {
+  border-color: var(--border-dashed);
+  border-style: dashed;
+}
+
+:root[data-skin='animal']:not([data-theme='dark']) .overlay {
+  background: rgba(61, 52, 40, 0.36);
 }
 
 :root[data-skin='animal'] .inst-table tbody tr:hover,
@@ -1494,7 +1533,8 @@
   box-shadow: none;
 }
 
-:root[data-skin='animal'] .toast.success {
+:root[data-skin='animal'] .toast.success,
+:root[data-skin='animal'] .toast.info {
   background: var(--bg-surface);
   border-color: var(--accent-border);
 }
@@ -1509,13 +1549,8 @@
   box-shadow: none;
 }
 
-:root[data-skin='animal'] .toast.info {
-  background: var(--bg-surface);
-  border-color: color-mix(in srgb, var(--blue) 38%, var(--border-hairline));
-}
-
 :root[data-skin='animal'] .toast.info::before {
-  background: var(--blue);
+  background: var(--accent);
   box-shadow: none;
 }
 
@@ -1549,6 +1584,15 @@
   --accent-ring: rgba(111, 209, 103, 0.36);
   --red: #f58173;
   --red-soft: rgba(245, 129, 115, 0.16);
+  --green: #84e079;
+  --green-soft: rgba(111, 209, 103, 0.18);
+  --amber: #ffca63;
+  --amber-soft: rgba(255, 202, 99, 0.16);
+  --hairline: rgba(255, 255, 255, 0.06);
+  --shadow-1: 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-2: 0 6px 18px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 12px 28px rgba(0, 0, 0, 0.44);
+  --shadow-pop: 0 18px 44px rgba(0, 0, 0, 0.54);
 }
 
 :root[data-skin='animal'] .auth-card {
@@ -1572,14 +1616,31 @@
     border-radius: 0 !important;
     box-shadow: none !important;
   }
+
+  :root[data-skin='animal'] .np-line:not(.np-line-head) {
+    border-width: 1.5px !important;
+    border-style: solid !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  :root[data-skin='animal'] .np-line.is-disabled,
+  :root[data-skin='animal'] .np-line.is-no_probe,
+  :root[data-skin='animal'] .np-line.is-idle {
+    box-shadow: var(--shadow-1) !important;
+  }
+
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-disabled,
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-no_probe,
+  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-idle {
+    --bg-subtle: #ede4d1;
+    --fill-subtle: #ede4d1;
+    --panel-inset: #ede4d1;
+    --line: #dfd2b8;
+    --border-hairline: #dfd2b8;
+  }
 }
 
 @media (max-width: 820px) {
-  :root[data-skin='animal'] .island-backdrop {
-    top: 53px;
-    height: 260px;
-  }
-
   /* 手机端「实例状态 / 最近事件」与电脑端保持一致：透明裸字不套胶囊 */
   :root[data-skin='animal'] .dash-section-head {
     padding: 2px 4px;
@@ -1593,6 +1654,7 @@
 
   /* 恢复手机端拆卡容器透明无框，避免双层套娃与直角白底外露 */
   :root[data-skin='animal'] .card.inst-list,
+  :root[data-skin='animal'] .card.server-table-card,
   :root[data-skin='animal'] .dns-list.dns-table-list,
   :root[data-skin='animal'] .card.cost-table-card:has(.cost-table-list) {
     overflow: visible !important;
@@ -1608,16 +1670,30 @@
     box-shadow: var(--shadow-2) !important;
   }
 
-  :root[data-skin='animal'] .inst-table tbody tr {
+  :root[data-skin='animal'] .inst-table tbody tr,
+  :root[data-skin='animal'] .server-table tbody tr {
     background: var(--icard-stop-bg) !important;
     border-color: var(--icard-stop-bd) !important;
-    box-shadow: var(--shadow-1) !important;
+    border-width: 1.5px !important;
     border-style: solid !important;
+    border-radius: var(--radius-lg) !important;
+    box-shadow: var(--shadow-1) !important;
   }
 
-  :root[data-skin='animal'] .inst-table tbody tr.is-live {
+  :root[data-skin='animal'] .inst-table tbody tr.is-live,
+  :root[data-skin='animal'] .server-table tbody tr.is-live {
     background: var(--icard-run-bg) !important;
     border-color: var(--icard-run-bd) !important;
+    box-shadow: var(--shadow-2) !important;
+  }
+
+  :root[data-skin='animal'] .dns-table-list .dns-row {
+    border-width: 1.5px !important;
+    border-style: solid !important;
+    box-shadow: var(--shadow-1) !important;
+  }
+
+  :root[data-skin='animal'] .dns-table-list .dns-row.is-live {
     box-shadow: var(--shadow-2) !important;
   }
 
@@ -1633,9 +1709,8 @@
     border-top: 1.5px solid var(--border-hairline);
   }
 
-  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-disabled,
-  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-no_probe,
-  :root[data-skin='animal']:not([data-theme='dark']) .np-line.is-idle,
+  :root[data-skin='animal']:not([data-theme='dark']) .inst-table tbody tr:not(.is-live),
+  :root[data-skin='animal']:not([data-theme='dark']) .server-table tbody tr:not(.is-live),
   :root[data-skin='animal']:not([data-theme='dark']) .dns-table-list .dns-row:not(.is-live) {
     --bg-subtle: #ede4d1;
     --fill-subtle: #ede4d1;
@@ -1643,11 +1718,16 @@
     --line: #dfd2b8;
     --border-hairline: #dfd2b8;
   }
+}
 
-  :root[data-skin='animal'] .dns-table-list .dns-row,
-  :root[data-skin='animal'] .np-line.is-disabled,
-  :root[data-skin='animal'] .np-line.is-no_probe,
-  :root[data-skin='animal'] .np-line.is-idle {
-    border-style: solid !important;
+@media (max-width: 768px) {
+  :root[data-skin='animal'] .island-backdrop {
+    top: 53px;
+    height: 260px;
+  }
+
+  :root[data-skin='animal'] .dash-page-head > .dash-head-inline {
+    border-radius: 16px;
+    padding: 6px 12px 6px 10px;
   }
 }

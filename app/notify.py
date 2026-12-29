@@ -81,6 +81,8 @@ _SECRET_KEYS = (
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 _QUERY_SECRET_RE = re.compile(r"(?i)\b(AccessKeyId|Signature|SecurityToken|token|secret)=([^&\s'\"]+)")
+_URL_CRED_RE = re.compile(r"(https?|socks5h?)://([^:@\s/]+):([^@\s/]+)@", re.IGNORECASE)
+_WH_TPL_RE = re.compile(r"\{(title|text|kind)\}")
 
 
 def safe_error(exc: Exception | str, config: dict[str, str] | None = None) -> str:
@@ -95,8 +97,20 @@ def safe_error(exc: Exception | str, config: dict[str, str] | None = None) -> st
         value = str(cfg.get(key) or "").strip()
         if len(value) >= 4:
             text = text.replace(value, "***")
-    # 配置里没带 token（草稿为空、或异常来自别的渠道）时，兜底打码 /bot<token>/ 与签名查询参数
+        # 逐条脱敏 JSON 自定义请求头里的凭据值（如 Authorization: Bearer xxx）
+        if key in ("notify_wh_headers", "ddns_webhook_headers") and value.startswith("{"):
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, dict):
+                    for hv in parsed.values():
+                        sv = str(hv or "").strip()
+                        if len(sv) >= 4:
+                            text = text.replace(sv, "***")
+            except Exception:  # noqa: BLE001
+                pass
+    # 配置里没带 token（草稿为空、或异常来自别的渠道）时，兜底打码 /bot<token>/、代理账密与签名查询参数
     text = _BOT_PATH_RE.sub(r"\1***", text)
+    text = _URL_CRED_RE.sub(r"\1://***:***@", text)
     text = _QUERY_SECRET_RE.sub(r"\1=***", text)
     return text[:300]
 
@@ -216,6 +230,13 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
                 proxies=_proxies(config.get("notify_tg_proxy", "")),
             )
             if response.status_code == 200:
+                try:
+                    data = response.json()
+                except Exception:  # noqa: BLE001
+                    data = {"ok": True}
+                if isinstance(data, dict) and data.get("ok") is False:
+                    last_error = RuntimeError(str(data.get("description") or "Telegram 返回 ok=false"))
+                    break
                 return
             last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
             # 400 一般是 HTML 解析或格式问题：去掉 parse_mode 用纯文本来一次，还失败就不再重试
@@ -261,10 +282,19 @@ def _email_html(message: Message) -> str:
 
 def _send_email(config: dict[str, str], message: Message) -> None:
     host = config.get("notify_mail_host", "")
-    port = int(config.get("notify_mail_port") or 465)
+    try:
+        port = int(str(config.get("notify_mail_port") or 465).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SMTP 端口必须是 1–65535 的数字") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("SMTP 端口必须是 1–65535 的数字")
     username = config.get("notify_mail_username", "")
     password = config.get("notify_mail_password", "")
-    recipient = config.get("notify_mail_to", "")
+    recipient_raw = config.get("notify_mail_to", "")
+    recipients = [r.strip() for r in re.split(r"[,;\s]+", recipient_raw) if r.strip()]
+    if not recipients:
+        raise ValueError("收件人邮箱不能为空")
+    recipient = ", ".join(recipients)
     security = (config.get("notify_mail_security") or "ssl").lower()
 
     mime = MIMEText(_email_html(message), "html", "utf-8")
@@ -291,7 +321,7 @@ def _send_email(config: dict[str, str], message: Message) -> None:
         # 发信信封的 MAIL FROM 也走同一个兜底：有些 SMTP（只填主机 + 收件人、
         # 用服务器匿名转发的场景）留空 SMTP 账号是合法的，而空 from 会被直接拒信。
         # 上面 header 里的 From 早就用 `username or recipient` 兜过一次了，两处要一致。
-        server.sendmail(username or recipient, [recipient], mime.as_string())
+        server.sendmail(username or recipients[0], recipients, mime.as_string())
     finally:
         try:
             server.quit()
@@ -315,8 +345,17 @@ def _json_inner(value: str) -> str:
 
 
 def _send_webhook(config: dict[str, str], message: Message) -> None:
-    url = config.get("notify_wh_url", "")
-    method = (config.get("notify_wh_method") or "POST").upper()
+    url = (config.get("notify_wh_url") or "").strip()
+    try:
+        parsed = urlsplit(url)
+        valid_url = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        raise ValueError("Webhook 地址必须是以 http:// 或 https:// 开头的完整网址")
+    method = (config.get("notify_wh_method") or "POST").strip().upper()
+    if method not in ("GET", "POST", "PUT", "PATCH"):
+        raise ValueError("Webhook 请求方式只支持 GET / POST / PUT / PATCH")
     headers = {"Content-Type": "application/json"}
     raw_headers = config.get("notify_wh_headers", "")
     if raw_headers:
@@ -332,17 +371,26 @@ def _send_webhook(config: dict[str, str], message: Message) -> None:
             ensure_ascii=False,
         )
     else:
-        body = (
-            body.replace("{title}", _json_inner(message.title))
-            .replace("{text}", _json_inner(message.text))
-            .replace("{kind}", _json_inner(message.kind))
-        )
+        # 单趟正则替换：避免标题/正文里含字面量 {text}/{kind} 被二次展开
+        repl = {
+            "title": _json_inner(message.title),
+            "text": _json_inner(message.text),
+            "kind": _json_inner(message.kind),
+        }
+        body = _WH_TPL_RE.sub(lambda m: repl[m.group(1)], body)
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=settings.HTTP_TIMEOUT)
+        response = requests.get(
+            url, headers=headers, timeout=settings.HTTP_TIMEOUT, allow_redirects=False
+        )
     else:
         response = requests.request(
-            method, url, headers=headers, data=body.encode(), timeout=settings.HTTP_TIMEOUT
+            method,
+            url,
+            headers=headers,
+            data=body.encode(),
+            timeout=settings.HTTP_TIMEOUT,
+            allow_redirects=False,
         )
     if response.status_code >= 300:
         raise RuntimeError(f"Webhook 返回 HTTP {response.status_code}")

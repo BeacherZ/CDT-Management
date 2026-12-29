@@ -648,8 +648,10 @@ def _execute_failover(
                 act_note = "该实例正在更换 IP，暂缓组内故障转移"
             else:
                 try:
-                    with eip.shared():
-                        if kind == "group":
+                    with eip.shared() as allowed:
+                        if not allowed:
+                            act_note = "系统正在执行更换 IP，暂缓组内故障转移"
+                        elif kind == "group":
                             engine.failover_switch(gid, server_id, reason="netprobe")
                             ok_act = True
                             act_note = f"已自动触发换班组「{gname}」组内故障转移"
@@ -841,7 +843,8 @@ def _ingest_locked(
     prev_state = str(row.get("state") or "idle")
     prev_checked = int(row.get("checked_at") or 0)
     was_blocked = prev_state == "blocked" or (
-        int(row.get("last_alert_at") or 0) > 0
+        int(row.get("first_fail_at") or 0) > 0
+        and int(row.get("last_alert_at") or 0) >= int(row.get("first_fail_at") or 0)
         and int(row.get("fail_streak") or 0) >= int(cfg["confirm_rounds"])
     )
 
@@ -878,7 +881,10 @@ def _ingest_locked(
     # ---- 分支 B：全部国内节点失败 → 逐级验证防误判 ----
     # 护栏：本机海外基准也不通，说明是 VPS 自身断网/网卡异常，绝不当作被墙
     if not intl_ok:
-        row["checked_at"] = now
+        # 长时间本机断网期间不续命旧的 suspected 连续失败计数，避免恢复外网后单次国内抖动直接误判被墙
+        if prev_state != "blocked" and prev_checked > 0 and now - prev_checked > _STALE_AFTER:
+            row["fail_streak"] = 0
+            row["first_fail_at"] = 0
         row["state"] = "local_down"
         row["last_action_note"] = "海外基准节点同时不通，判定为本机网络异常（非 IP 被墙），不触发处置"
         _save_row(row)
