@@ -172,12 +172,20 @@ export default function CostAuditModal({
               it.account_key === pendingItem.account_key
             ),
         )
+        const nextTotals: Record<string, number> = {}
+        for (const it of nextItems) {
+          if (it.monthly_loss > 0) {
+            const cur = it.currency || 'CNY'
+            nextTotals[cur] = Number(((nextTotals[cur] ?? 0) + it.monthly_loss).toFixed(4))
+          }
+        }
         const nextAudit: CostAuditResult = {
           ...audit,
           items: nextItems,
           total_count: nextItems.length,
           paid_count: nextItems.filter((it) => !(it.free_tier && it.monthly_loss <= 1e-9)).length,
           free_count: nextItems.filter((it) => Boolean(it.free_tier && it.monthly_loss <= 1e-9)).length,
+          totals_by_currency: nextTotals,
         }
         setAudit(nextAudit)
         onAuditChange?.(nextAudit)

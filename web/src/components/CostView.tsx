@@ -223,14 +223,18 @@ function ItemRow({
   const paygProjected =
     item.payg_projected_month ??
     (projected !== null ? Math.max(0, projected - prepaidMtd) : null)
+  const remLines =
+    item.open_hourly !== null
+      ? `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
+        `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}`
+      : `+ 剩余 ${(openLeft + idleLeft).toFixed(1)}h × ${rate(item.idle_hourly, item.currency)}`
   const planTitle = isPurePrepaid
     ? `预测本月 ${amount(item.projected_month, item.currency)}（${boundaryNote}）\n` +
       `= 包年预付 ${amount(prepaidMtd, item.currency)} + 额外按量已出 ${amount(paygMtd, item.currency)}` +
       (mtdBreak ? `\n（${mtdBreak.slice(0, -1)}）` : '')
     : `预测本月 ${amount(item.projected_month, item.currency)}${item.projected_floored_by_live ? '（已按当前最新已出兜底）' : ''}\n` +
       `= ${hasLiveDelta ? '上次分析已出' : '本月已出'} ${amount(baseMtd, item.currency)}（${mtdBreak}${hasPrepaidOrder ? `含包年预付 ${amount(prepaidMtd, item.currency)} + 按量已出 ${amount(paygMtd, item.currency)}，` : ''}${boundaryNote}）\n` +
-      `+ 剩余正常开机 ${openLeft}h × ${rate(item.open_hourly, item.currency)}\n` +
-      `+ 剩余停机 ${idleLeft}h × ${rate(item.idle_hourly, item.currency)}` +
+      remLines +
       (hasLiveDelta
         ? `\n当前最新已出 ${amount(liveMtd, item.currency)}（${
             item.projected_floored_by_live
@@ -250,7 +254,7 @@ function ItemRow({
   const actualCompare =
     item.target_source === 'instance'
       ? paygMtd
-      : (item.account_payg_month_to_date ?? paygMtd)
+      : (item.global_pool_payg_mtd ?? item.account_payg_month_to_date ?? paygMtd)
   const usagePct =
     refLine !== null && refLine > 0 && actualCompare !== null && Number.isFinite(actualCompare)
       ? Math.max(0, Math.min(100, (actualCompare / refLine) * 100))
@@ -924,10 +928,10 @@ export default function CostView({ onChanged }: { onChanged?: () => void } = {})
               <TimeField
                 value={paramTime}
                 onChange={setParamTime}
-                title="每日拉取全套账单重新分析时间"
+                title="每日增量拉取昨日/今日账单并重新分析"
                 ariaLabel="每日重新分析时间"
               />
-              <div className="hint">每天到点自动重新分析（默认 06:00）。</div>
+              <div className="hint">每天到点增量拉取昨日（T+1 修正）与今日最新账单并刷新预测，历史已缓存自动复用（默认 06:00）。</div>
             </div>
           </div>
         </Modal>

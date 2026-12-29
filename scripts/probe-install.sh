@@ -30,10 +30,11 @@
 #     要 40 MB 以上，为了读一个 JSON 不值。
 
 set -eu
+export LC_ALL=C
 
-CDT_BASE="__CDT_BASE__"
-CDT_TOKEN="__CDT_TOKEN__"
-CDT_VERSION="__CDT_VERSION__"
+CDT_BASE='__CDT_BASE__'
+CDT_TOKEN='__CDT_TOKEN__'
+CDT_VERSION='__CDT_VERSION__'
 
 STATE_DIR=/etc/cdt-probe
 LIB_DIR=/usr/local/lib/cdt-probe
@@ -693,7 +694,7 @@ apply_vnstat_tz() {
 Environment=TZ=${tz}
 EOF
       systemctl daemon-reload >/dev/null 2>&1 || true
-      restart_vnstat
+      restart_vnstat || warn "vnstat 重启失败，北京时间翻月将在下次重启生效"
       ;;
     openrc)
       # openrc-run 会无条件 source /etc/conf.d/<服务名>（不管 init 脚本里提没提 conf.d），
@@ -706,7 +707,7 @@ EOF
         touch "$conf" 2>/dev/null || return 0
         grep -q '^export TZ=' "$conf" 2>/dev/null \
           || printf 'export TZ=%s\n' "$tz" >> "$conf"
-        restart_vnstat
+        restart_vnstat || warn "vnstat 重启失败，北京时间翻月将在下次重启生效"
       else
         return 0
       fi
@@ -738,8 +739,7 @@ apply_save_interval() {
     }
     { print }
     END { if (!done) print "SaveInterval " want }
-  ' "$VNCONF" > "$VNCONF.cdt-tmp" 2>/dev/null; then
-    cat "$VNCONF.cdt-tmp" > "$VNCONF"   # 覆盖写回，保留原 inode 与权限
+  ' "$VNCONF" > "$VNCONF.cdt-tmp" 2>/dev/null && cat "$VNCONF.cdt-tmp" > "$VNCONF" 2>/dev/null; then
     rm -f "$VNCONF.cdt-tmp"
     restart_vnstat || warn "vnstat 重启失败，新间隔要等下次重启才生效"
     SAVE_TXT="${cur} → ${want} 分钟"
@@ -1256,7 +1256,7 @@ fi
 case "$OFFSET" in
   ''|*[!0-9.]*|*.*.*|.) die "修正值必须是数字（单位 GB），当前：$OFFSET" ;;
 esac
-if ! awk -v o="$OFFSET" -v q="$QUOTA" 'BEGIN{exit !(o<=q)}'; then
+if awk -v o="$OFFSET" -v q="$QUOTA" 'BEGIN{exit !(q>0 && o>q)}'; then
   die "填的 ${OFFSET} GB 超过配额 ${QUOTA} GB，请填本机${USE_SHORT}"
 fi
 
@@ -1372,8 +1372,14 @@ read_file() { [ -f "$1" ] && cat "$1" || echo ""; }
 # busybox 的 flock 不一定编译进来，这里统一用 mkdir 做锁，并顺手接管
 # 被 kill -9 留下的死锁（目录里的 pid 已经不在了）。
 mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+export LC_ALL=C
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   HOLDER="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")"
+  if [ -z "$HOLDER" ]; then
+    # 防止刚 mkdir 还没来得及写 pid 的毫秒窗口被并发进程误当死锁强拆
+    sleep 1
+    HOLDER="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")"
+  fi
   if [ -n "$HOLDER" ] && kill -0 "$HOLDER" 2>/dev/null; then
     echo "上一次上报还没结束（pid $HOLDER），跳过本轮" >&2
     exit 0
@@ -1441,7 +1447,7 @@ vconf_get() {   # $1 = 纯数字键，取最后一行的值（vnstat 以最后�
 
 vconf_str() {
   [ -f "$VNCONF" ] || return 0
-  sed -n "s/^[[:space:]]*$1[[:space:]][[:space:]]*\([^[:space:];#]*\).*/\1/p" "$VNCONF" 2>/dev/null | tail -1 || true
+  sed -n "s/^[[:space:]]*$1[[:space:]][[:space:]]*[\"']*\([^[:space:];#\"']*\)[\"']*.*/\1/p" "$VNCONF" 2>/dev/null | tail -1 || true
 }
 
 if ! proc_alive vnstatd; then
@@ -1540,18 +1546,18 @@ fi
 tcp_probe_one() {
   _h="$1"; _p="$2"; _to="$3"
   _rc=0
-  _tc="$(curl -4 -sS -o /dev/null --connect-timeout "$_to" --max-time "$_to" \
+  _tc="$(LC_ALL=C curl -4 --noproxy '*' -sS -o /dev/null --connect-timeout "$_to" --max-time "$_to" \
     -w '%{time_connect}' "http://${_h}:${_p}/" 2>/dev/null)" || _rc=$?
   _ok=0
   case "$_rc" in
     6|7) _ok=0 ;;
     *)
       # 即使 HTTP 响应超时(28)或非 HTTP 协议(52/56)，只要 time_connect > 0 即说明 TCP 三次握手已成功
-      if awk -v t="${_tc:-0}" 'BEGIN{exit !(t > 0)}'; then _ok=1; fi
+      if LC_ALL=C awk -v t="${_tc:-0}" 'BEGIN{exit !(t > 0)}'; then _ok=1; fi
       ;;
   esac
   if [ "$_ok" -eq 1 ]; then
-    _ms="$(awk -v t="${_tc:-0}" 'BEGIN{printf "%d", t * 1000 + 0.5}')"
+    _ms="$(LC_ALL=C awk -v t="${_tc:-0}" 'BEGIN{printf "%d", t * 1000 + 0.5}')"
     printf '1 %s\n' "$_ms"
   else
     printf '0 -1\n'
@@ -1560,28 +1566,33 @@ tcp_probe_one() {
 
 probe_targets_pass() {
   _tjson="$1"; _to="$2"; _dir="$3"
-  printf '%s' "$_tjson" | jq -r '.[] | "\(.id // "")\t\(.label // "")\t\(.host)\t\(.port // 80)"' 2>/dev/null | {
-    _idx=0
-    while IFS="$(printf '\t')" read -r _id _lbl _host _port; do
-      [ -n "$_host" ] || continue
-      _idx=$((_idx + 1))
-      (
-        read -r _ok _ms <<EOF
+  _cnt="$(printf '%s' "$_tjson" | jq 'length' 2>/dev/null || echo 0)"
+  case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+  _i=0
+  while [ "$_i" -lt "$_cnt" ]; do
+    _id="$(printf '%s' "$_tjson" | jq -r --argjson i "$_i" '.[$i].id // ""' 2>/dev/null || true)"
+    _lbl="$(printf '%s' "$_tjson" | jq -r --argjson i "$_i" '.[$i].label // ""' 2>/dev/null || true)"
+    _host="$(printf '%s' "$_tjson" | jq -r --argjson i "$_i" '.[$i].host // ""' 2>/dev/null || true)"
+    _port="$(printf '%s' "$_tjson" | jq -r --argjson i "$_i" '.[$i].port // 80' 2>/dev/null || echo 80)"
+    _i=$((_i + 1))
+    [ -n "$_host" ] || continue
+    case "$_port" in ''|*[!0-9]*) _port=80 ;; esac
+    (
+      read -r _ok _ms <<EOF
 $(tcp_probe_one "$_host" "$_port" "$_to")
 EOF
-        if [ "$_ok" = "1" ]; then
-          jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
-            --argjson port "$_port" --argjson rtt "$_ms" \
-            '{id:$id, label:$label, host:$host, port:$port, ok:true, rtt_ms:$rtt}' > "$_dir/$(printf '%02d' "$_idx").json"
-        else
-          jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
-            --argjson port "$_port" \
-            '{id:$id, label:$label, host:$host, port:$port, ok:false, rtt_ms:null}' > "$_dir/$(printf '%02d' "$_idx").json"
-        fi
-      ) &
-    done
-    wait
-  }
+      if [ "$_ok" = "1" ]; then
+        jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
+          --argjson port "$_port" --argjson rtt "$_ms" \
+          '{id:$id, label:$label, host:$host, port:$port, ok:true, rtt_ms:$rtt}' > "$_dir/$(printf '%02d' "$_i").json"
+      else
+        jq -n --arg id "$_id" --arg label "$_lbl" --arg host "$_host" \
+          --argjson port "$_port" \
+          '{id:$id, label:$label, host:$host, port:$port, ok:false, rtt_ms:null}' > "$_dir/$(printf '%02d' "$_i").json"
+      fi
+    ) &
+  done
+  wait
   jq -s '.' "$_dir"/*.json 2>/dev/null || echo '[]'
 }
 
@@ -1764,7 +1775,9 @@ EOF
       printf '%s\n' "$LINE" >> /etc/crontabs/root
       chmod 600 /etc/crontabs/root
     else
-      printf 'SHELL=/bin/sh\n%s\n' "$LINE" > /etc/cron.d/cdt-probe
+      # /etc/cron.d/* 要求 6 字段系统 crontab 格式（第 6 列必须为用户名 root），否则 Vixie cron / cronie 会整条忽略
+      CROND_LINE="*/$MIN * * * * root /bin/sh $LIB_DIR/report.sh >/dev/null 2>&1 $CRON_TAG"
+      printf 'SHELL=/bin/sh\n%s\n' "$CROND_LINE" > /etc/cron.d/cdt-probe
       chmod 644 /etc/cron.d/cdt-probe
     fi
     # crond 没跑的话定时任务等于没装，这里顺手拉起来并设成开机自启

@@ -55,9 +55,15 @@ export default function ProbeCard({
   const probe = server.probe
   const enabled = localEnabled ?? probe?.enabled ?? false
   const remoteState = probe?.state ?? 'disabled'
-  const state = enabled && remoteState === 'disabled' ? 'pending' : remoteState
+  const state = !enabled ? 'disabled' : remoteState === 'disabled' ? 'pending' : remoteState
   const netMode: NetMode = localMode ?? probe?.net_mode ?? 'eip'
   const expanded = openPref ?? false
+
+  // 外部刷新或切换实例时清理本地乐观覆盖态，确保界面与服务端最新状态同步
+  useEffect(() => {
+    setLocalEnabled(null)
+    setLocalMode(null)
+  }, [server.id, probe?.enabled, probe?.net_mode])
 
   useEffect(() => {
     if (!expanded) return

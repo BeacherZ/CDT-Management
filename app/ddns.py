@@ -113,14 +113,23 @@ def resolve_provider(config: dict[str, str], provider: str | None = None) -> str
 def provider_configured(config: dict[str, str], provider: str) -> bool:
     prov = normalize_provider(provider)
     if prov == "cloudflare":
-        mode = (config.get("ddns_cf_auth_mode") or "token").lower()
+        mode = (config.get("ddns_cf_auth_mode") or "token").strip().lower()
         if mode == "global_key":
-            return bool(config.get("ddns_cf_email") and config.get("ddns_cf_key"))
-        return bool(config.get("ddns_cf_token"))
+            return bool(
+                (config.get("ddns_cf_email") or "").strip()
+                and (config.get("ddns_cf_key") or "").strip()
+            )
+        return bool((config.get("ddns_cf_token") or "").strip())
     if prov == "aliyun":
-        return bool(config.get("ddns_ali_access_key_id") and config.get("ddns_ali_access_key_secret"))
+        return bool(
+            (config.get("ddns_ali_access_key_id") or "").strip()
+            and (config.get("ddns_ali_access_key_secret") or "").strip()
+        )
     if prov == "dnspod":
-        return bool(config.get("ddns_dnspod_secret_id") and config.get("ddns_dnspod_secret_key"))
+        return bool(
+            (config.get("ddns_dnspod_secret_id") or "").strip()
+            and (config.get("ddns_dnspod_secret_key") or "").strip()
+        )
     if prov == "webhook":
         return bool((config.get("ddns_webhook_url") or "").strip())
     return False
@@ -180,7 +189,7 @@ def parse_records(config: dict[str, str]) -> list[str] | None:
         parsed = raw.splitlines()
     if not isinstance(parsed, list):
         return None
-    items = [str(item).strip() for item in parsed]
+    items = [str(item).strip().lower().rstrip(".") for item in parsed]
     items = [item for item in items if item]
     if any(not is_valid_record(item) for item in items):
         return None
@@ -198,16 +207,17 @@ def records(config: dict[str, str]) -> list[str]:
         # 读不懂就当没有：展示层退回「未配置」，不把垃圾值当域名去解析
         items = []
     if not items:
-        single = (config.get("ddns_record") or "").strip()
+        single = (config.get("ddns_record") or "").strip().lower().rstrip(".")
         if is_valid_record(single):
             items = [single]
     # 去重但保留顺序
     seen: set[str] = set()
     unique: list[str] = []
     for item in items:
-        if item.lower() not in seen:
-            seen.add(item.lower())
-            unique.append(item)
+        norm = item.strip().lower().rstrip(".")
+        if norm and norm not in seen:
+            seen.add(norm)
+            unique.append(norm)
     return unique
 
 
@@ -272,14 +282,14 @@ def _zone_candidates(record: str) -> list[tuple[str, str]]:
 # --------------------------------------------------------------------------
 
 def _headers(config: dict[str, str]) -> dict[str, str]:
-    mode = (config.get("ddns_cf_auth_mode") or "token").lower()
+    mode = (config.get("ddns_cf_auth_mode") or "token").strip().lower()
     if mode == "global_key":
-        email = config.get("ddns_cf_email", "")
-        key = config.get("ddns_cf_key", "")
+        email = (config.get("ddns_cf_email") or "").strip()
+        key = (config.get("ddns_cf_key") or "").strip()
         if not email or not key:
             raise ValueError("Cloudflare Global API Key 模式需要同时填写邮箱和 Key")
         return {"X-Auth-Email": email, "X-Auth-Key": key, "Content-Type": "application/json"}
-    token = config.get("ddns_cf_token", "")
+    token = (config.get("ddns_cf_token") or "").strip()
     if not token:
         raise ValueError("Cloudflare API Token 未配置")
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -500,9 +510,9 @@ def _cf_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify:
                 continue
             record_id, current = found
 
-            # 关键时刻已核对过真实值：CF 上就是这台机器的 IP，再 PUT 一遍只会
-            # 白白刷新记录的修改时间，事件里还得写「已更新」，属于谎报。
-            if verify and not force and current == ip:
+            # 已查到云端真实值：CF 上就是这台机器的 IP，非强制同步直接跳过 PUT，
+            # 既不白白刷新修改时间，也不会在事件里误报「已更新」。
+            if not force and current == ip:
                 log.info("DDNS 已是最新 %s -> %s，跳过更新", name, ip)
                 return DDNSResult(
                     STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current,
@@ -633,12 +643,31 @@ def _ali_call(config: dict[str, str], action: str, **extra: object) -> dict:
 
 
 def _ali_records(config: dict[str, str], name: str) -> list[dict]:
-    payload = _ali_call(config, "DescribeSubDomainRecords", SubDomain=name, Type="A", PageSize=500)
-    items = ((payload.get("DomainRecords") or {}).get("Record")) or []
-    return [
-        item for item in items
-        if str(item.get("Type") or "A").upper() == "A"
-    ]
+    # 阿里云 DescribeSubDomainRecords 限制 PageSize 上限 100（传 500 会报 InvalidParameter）
+    collected: list[dict] = []
+    page = 1
+    page_size = 100
+    while page <= 20:
+        payload = _ali_call(
+            config,
+            "DescribeSubDomainRecords",
+            SubDomain=name,
+            Type="A",
+            PageNumber=page,
+            PageSize=page_size,
+        )
+        items = ((payload.get("DomainRecords") or {}).get("Record")) or []
+        for item in items:
+            if str(item.get("Type") or "A").upper() == "A":
+                collected.append(item)
+        try:
+            total = int(payload.get("TotalCount") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if not items or len(items) < page_size or (total > 0 and page * page_size >= total):
+            break
+        page += 1
+    return collected
 
 
 def _ali_zone(config: dict[str, str], name: str) -> tuple[str, str]:
@@ -697,6 +726,7 @@ def _ali_move(config: dict[str, str], record: dict[str, str], previous: str, ip:
                     RecordId=record["record_id"],
                     RR=str(found.get("RR") or record.get("rr") or "@"),
                     Type="A", Value=ip, TTL=_ali_ttl_value(found, config),
+                    Line=str(found.get("Line") or "default"),
                 )
                 after = _ali_records(config, record["name"])
                 match = next((item for item in after if str(item.get("RecordId") or "") == record.get("record_id")), None)
@@ -736,7 +766,7 @@ def _ali_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify
                     "zone_id": str(records[0].get("DomainName") or ""),
                     "record_id": str(records[0].get("RecordId") or ""),
                 }
-                if verify and not force and current == ip:
+                if not force and current == ip:
                     return DDNSResult(
                         STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, **meta,
                     )
@@ -746,6 +776,7 @@ def _ali_sync(ip: str, name: str, config: dict[str, str], *, force: bool, verify
                         RecordId=records[0].get("RecordId"),
                         RR=records[0].get("RR") or "@",
                         Type="A", Value=ip, TTL=_ali_ttl_value(records[0], config),
+                        Line=str(records[0].get("Line") or "default"),
                     )
                 except ProviderError as exc:
                     # 阿里云在记录值与 TTL 完全未变化时返回 DomainRecordDuplicate（例如手动 force=True 强制同步）
@@ -988,7 +1019,7 @@ def _dnspod_sync(ip: str, name: str, config: dict[str, str], *, force: bool, ver
                     "zone_id": zone,
                     "record_id": str(records[0].get("RecordId") or ""),
                 }
-                if verify and not force and current == ip:
+                if not force and current == ip:
                     return DDNSResult(
                         STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, **meta,
                     )
@@ -1101,15 +1132,19 @@ def _webhook_request(config: dict[str, str], domain: str, ip: str, old_ip: str, 
     final_url = _webhook_fill(url, values)
     final_headers = {key: _webhook_fill(value, values) for key, value in headers.items()}
     final_body = _webhook_fill(body, values)
-    if method == "GET":
-        response = requests.get(final_url, headers=final_headers, timeout=settings.HTTP_TIMEOUT)
-    else:
-        if not any(key.lower() == "content-type" for key in final_headers):
-            final_headers["Content-Type"] = "application/json"
-        response = requests.request(
-            method, final_url, headers=final_headers, data=final_body.encode("utf-8"),
-            timeout=settings.HTTP_TIMEOUT,
-        )
+    try:
+        if method == "GET":
+            response = requests.get(final_url, headers=final_headers, timeout=settings.HTTP_TIMEOUT)
+        else:
+            if not any(key.lower() == "content-type" for key in final_headers):
+                final_headers["Content-Type"] = "application/json"
+            response = requests.request(
+                method, final_url, headers=final_headers, data=final_body.encode("utf-8"),
+                timeout=settings.HTTP_TIMEOUT,
+            )
+    except requests.RequestException as exc:
+        # requests 异常会携带完整 URL（可能含查询串里的 token/secret），绝不原样外抛
+        raise ProviderError(f"无法连接 Webhook（{exc.__class__.__name__}）", "NetworkError") from exc
     return response.status_code, (response.text or "")[:120]
 
 

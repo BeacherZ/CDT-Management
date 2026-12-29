@@ -671,17 +671,6 @@ body::before,
 }
 
 /* 联合换班「立即换班」按钮：采用换班语义绿，与流量均衡蓝色「立即均衡」清晰区分 */
-.group-head .switch-btn.is-shift {
-  color: var(--green);
-  border-color: color-mix(in srgb, var(--green) 28%, transparent);
-  background: var(--green-soft);
-}
-
-.group-head .switch-btn.is-shift:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--green) 46%, transparent);
-  background: color-mix(in srgb, var(--green) 16%, transparent);
-}
-
 /* 联合换班时间轴：与换班语义绿（⇄ / 正常排班中 / 当班胶囊）统一，与右侧蓝色流量进度条清晰区分 */
 .timeline-seg:not(.is-gap) {
   background: color-mix(in srgb, var(--green) 24%, var(--bg-subtle));

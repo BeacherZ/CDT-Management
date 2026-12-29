@@ -468,7 +468,7 @@ export default function DNSView({
   // 服务商密钥配置弹窗
   const [modal, setModal] = useState<{
     provider: DnsProviderId
-    afterSave?: () => void | Promise<void>
+    afterSave?: { provider: DnsProviderId; run: () => void | Promise<void> }
   } | null>(null)
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, ProviderFields>>({})
   const [testResult, setTestResult] = useState('')
@@ -498,7 +498,10 @@ export default function DNSView({
     }))
   }
 
-  function openProviderModal(provider?: DnsProviderId, afterSave?: () => void | Promise<void>) {
+  function openProviderModal(
+    provider?: DnsProviderId,
+    afterSave?: { provider: DnsProviderId; run: () => void | Promise<void> },
+  ) {
     const target =
       provider ?? DNS_PROVIDERS.find((item) => !configuredSet.has(item)) ?? 'cloudflare'
     setFieldDrafts({ [target]: makeProviderFields(target, providers?.[target]) })
@@ -517,16 +520,46 @@ export default function DNSView({
     )
   }
 
+  function draftHasCreds(provider: DnsProviderId, fields: ProviderFields): boolean {
+    const saved = providers?.[provider]
+    if (provider === 'cloudflare') {
+      const mode = String(fields.auth_mode || saved?.auth_mode || 'token').toLowerCase()
+      if (mode === 'global_key') {
+        const email = String(fields.email ?? '').trim()
+        const key = String(fields.key ?? '').trim() || (saved?.key_configured ? 'saved' : '')
+        return Boolean(email && key)
+      }
+      return Boolean(String(fields.token ?? '').trim() || saved?.token_configured)
+    }
+    if (provider === 'aliyun') {
+      const ak = String(fields.access_key_id ?? '').trim()
+      const sk = String(fields.access_key_secret ?? '').trim() || (saved?.secret_configured ? 'saved' : '')
+      return Boolean(ak && sk)
+    }
+    if (provider === 'dnspod') {
+      const sid = String(fields.secret_id ?? '').trim()
+      const sk = String(fields.secret_key ?? '').trim() || (saved?.secret_key_configured ? 'saved' : '')
+      return Boolean(sid && sk)
+    }
+    if (provider === 'webhook') {
+      return Boolean(String(fields.url ?? '').trim())
+    }
+    return false
+  }
+
   async function saveProvider() {
     if (!modal || providerSaving) return
     const provider = modal.provider
+    const fields = fieldsOf(provider)
     setProviderSaving(true)
-    const ok = await onSaveProvider(provider, fieldsOf(provider))
+    const ok = await onSaveProvider(provider, fields)
     setProviderSaving(false)
     if (!ok) return
     const after = modal.afterSave
     setModal(null)
-    if (after) await after()
+    if (after && after.provider === provider && draftHasCreds(provider, fields)) {
+      await after.run()
+    }
   }
 
   async function testProvider() {
@@ -557,8 +590,11 @@ export default function DNSView({
       return
     }
     // 防呆：选了未配置的服务商不报错，先弹密钥配置弹窗，保存成功后自动把该记录切过去
-    openProviderModal(provider, async () => {
-      await onSetProvider(record, provider)
+    openProviderModal(provider, {
+      provider,
+      run: async () => {
+        await onSetProvider(record, provider)
+      },
     })
   }
 
@@ -584,8 +620,8 @@ export default function DNSView({
       return
     }
     const [moved] = next.splice(from, 1)
-    // 与实例列表同一处偏移：向下拖要减一，否则会插到目标后面。
-    next.splice(from < to ? to - 1 : to, 0, moved)
+    // splice(from, 1) 后，插入到索引 to 即准确落到原目标所在位置（拖到末尾也能落到最后）
+    next.splice(to, 0, moved)
     setDragRecord(null)
     setOverRecord(null)
     onReorder(next)

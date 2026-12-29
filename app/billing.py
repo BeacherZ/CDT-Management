@@ -343,16 +343,24 @@ def refresh_due(now_ts: float | None = None) -> int:
     refreshed = 0
     bill_ttl = _bill_ttl(config)
     current_cycle_name = current_cycle(config)
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(config.get("timezone") or "Asia/Shanghai")
+    except Exception:
+        tz = dt.timezone(dt.timedelta(hours=8))
+    now_local = dt.datetime.fromtimestamp(now, tz)
+    month_start_ts = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     for server in servers:
         if not server.get("secret_configured"):
             continue
         last = float(server.get("billing_updated_at") or 0)
         cycle = str(server.get("billing_cycle") or "")
-        # 跨月立即刷新：上个月的账单数字留着会误导。
-        # cycle 为空表示「最近一次没查成」（refresh_server 失败时不写账期），
-        # 这种情况同样要按 TTL 节流 —— 否则缺 BSS 权限的账号每 60 秒就被重打
-        # 一次账单 + 余额，TTL 形同不存在。
-        if last and now - last < bill_ttl and cycle in ("", current_cycle_name):
+        # 仅当上次刷新早于本月 1 日 0 点（真正跨月且本月还没刷过）时绕过 TTL 立即刷新；
+        # 本月内已尝试过刷新（即便账单接口失败导致 cycle 仍停在上月）一律按 TTL 节流，
+        # 防止跨月且无 BSS 权限或接口异常时每 60 秒高频重打阿里云。
+        need_month_rollover = cycle not in ("", current_cycle_name) and last < month_start_ts
+        if last and now - last < bill_ttl and not need_month_rollover:
             continue
         try:
             if refresh_server(int(server["id"])) is not None:

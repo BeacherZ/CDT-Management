@@ -43,14 +43,21 @@ type Props = {
   onSaved: (message: string) => void
 }
 
+const KEEP_MULTI_DDNS = '__keep_multi__'
+
 export default function BalanceDialog({ group, servers, onClose, onSaved }: Props) {
   const editing = Boolean(group && group.id)
+  const initialRecords = (group?.ddns_record ?? '')
+    .split('、')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  const isMultiBound = initialRecords.length > 1
   const [name, setName] = useState(group?.name ?? '均衡组')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
   const [failover, setFailover] = useState(group?.failover_enabled ?? true)
   const [interval, setIntervalMinutes] = useState(group?.interval_minutes ?? 60)
   const [diff, setDiff] = useState(group?.diff_gb ?? 10)
-  const [record, setRecord] = useState(group?.ddns_record ?? '')
+  const [record, setRecord] = useState(isMultiBound ? KEEP_MULTI_DDNS : (initialRecords[0] ?? ''))
   const [options, setOptions] = useState<string[]>([])
   const [rows, setRows] = useState<Row[]>(() => {
     if (group?.members?.length) {
@@ -132,22 +139,25 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
     }
     setBusy(true)
     try {
+      const payload: Record<string, unknown> = {
+        id: group?.id ?? 0,
+        name,
+        enabled,
+        failover_enabled: failover,
+        interval_minutes: interval,
+        diff_gb: diff,
+        members: filled.map((row) => ({
+          server_id: row.server_id,
+          off_action: row.off_action,
+          enabled: row.enabled,
+        })),
+      }
+      if (record !== KEEP_MULTI_DDNS) {
+        payload.ddns_record = record
+      }
       const result = await post<{ id: number; bootstrap?: { error?: string } }>(
         '/api/v1/balances',
-        {
-          id: group?.id ?? 0,
-          name,
-          enabled,
-          failover_enabled: failover,
-          interval_minutes: interval,
-          diff_gb: diff,
-          ddns_record: record,
-          members: filled.map((row) => ({
-            server_id: row.server_id,
-            off_action: row.off_action,
-            enabled: row.enabled,
-          })),
-        },
+        payload,
         SLOW_TIMEOUT_MS,
       )
       if (editing) {
@@ -329,6 +339,11 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
           value={record}
           onChange={(event) => setRecord(event.target.value)}
         >
+          {isMultiBound && (
+            <option value={KEEP_MULTI_DDNS}>
+              保持当前 {initialRecords.length} 条域名（{initialRecords.join('、')}）
+            </option>
+          )}
           <option value="">不绑定 —— 切换时不改任何域名</option>
           {options.map((item) => (
             <option key={item} value={item}>

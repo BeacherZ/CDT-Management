@@ -774,23 +774,41 @@ export default function App() {
       confirmText: '删除记录',
       failText: '删除失败',
       run: async () => {
-        await del(`/api/v1/dns/records/${encodeURIComponent(record)}`)
-        await loadAll()
-        toast('记录已删除', 'success')
+        try {
+          await del(`/api/v1/dns/records/${encodeURIComponent(record)}`)
+          await loadAll()
+          toast('记录已删除', 'success')
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : '云端删除失败'
+          toast(msg, 'error')
+          setConfirmBox({
+            title: '仅从本地移除？',
+            message: `云端删除「${record}」失败：${msg}`,
+            hint: '如果服务商密钥已失效或记录已迁移，可仅从面板移除本地记录与绑定，不改动云端。',
+            confirmText: '仅移除本地记录',
+            failText: '本地移除失败',
+            run: async () => {
+              await del(`/api/v1/dns/records/${encodeURIComponent(record)}?local_only=1`)
+              await loadAll()
+              toast('已仅从本地移除', 'success')
+            },
+          })
+        }
       },
     })
   }
 
   async function runConfirm() {
-    if (!confirmBox) return
+    const active = confirmBox
+    if (!active) return
     setConfirmBusy(true)
     try {
-      await confirmBox.run()
+      await active.run()
     } catch (error) {
-      toast(error instanceof Error ? error.message : (confirmBox.failText ?? '操作失败'), 'error')
+      toast(error instanceof Error ? error.message : (active.failText ?? '操作失败'), 'error')
     } finally {
       setConfirmBusy(false)
-      setConfirmBox(null)
+      setConfirmBox((current) => (current === active ? null : current))
     }
   }
 

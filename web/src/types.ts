@@ -558,6 +558,7 @@ export type CostItem = {
   payg_projected_month?: number | null
   account_prepaid_month_to_date?: number
   account_payg_month_to_date?: number | null
+  global_pool_payg_mtd?: number | null
   /** 到月底的剩余小时：按当前托管配置推算（显示口径：开机 / 停机） */
   remaining_open_hours: number | null
   remaining_idle_hours: number | null

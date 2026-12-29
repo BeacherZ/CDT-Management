@@ -3418,8 +3418,12 @@ class Engine:
                 for offset in range(1, len(members))
             ]
             next_member = None
+            busy_eip_ids = eip.pending_ids()
             for cand in ordered:
-                srv = repo.get_server(int(cand["server_id"]))
+                cid = int(cand["server_id"])
+                if cid in busy_eip_ids:
+                    continue
+                srv = repo.get_server(cid)
                 if srv is not None and not _over_threshold(srv):
                     next_member = cand
                     break
@@ -3887,17 +3891,19 @@ def _month_key(ts: int) -> str:
 def _resolve_empty_traffic(server: dict[str, Any]) -> float:
     """CDT 接口成功但没返回流量明细时的兜底：返回本轮该用的流量值。
 
-    只有一种情况算「读数不可用」：本计费月里曾经拿到过读数，这次却空了。
-    同月内累计流量只会涨，空读数只能是接口抖动/丢数据 —— 沿用库里旧值继续判定，
-    绝不当成 0：否则一台已经烧到阈值的机器会被判成「没超限」，下一分钟就被开机。
-
-    反过来，新的计费月第一天空明细是正常的（当月还没有流量），按 0 处理，
-    照常启动，不会把机器卡在月初起不来。
+    - 优先沿用真实官方 API 读数 `traffic_api_gb`（退回 `traffic_used`），不让探针误填反污染 API 侧；
+    - 忽略每月 1 日 00:00–00:59 翻月窗口写入的样本：该窗口可能仍带着上月大值，
+      01:00 后 CDT 翻月返回空明细属于正常新月归零，不能把上月大值续写进新月。
     """
     server_id = int(server["id"])
-    known = float(server.get("traffic_used") or 0)
+    raw_api = server.get("traffic_api_gb")
+    known = float(raw_api if raw_api is not None else (server.get("traffic_used") or 0))
     last_ts = repo.last_sample_ts(server_id)
-    if known > 0 and last_ts and _month_key(last_ts) == _month_key(int(time.time())):
+    now_ts = int(time.time())
+    if known > 0 and last_ts and _month_key(last_ts) == _month_key(now_ts):
+        last_bj = dt.datetime.fromtimestamp(last_ts, _BILL_TZ)
+        if last_bj.day == 1 and last_bj.hour < 1:
+            return 0.0
         flag = f"traffic_empty:{server_id}"
         if not repo.get_flag(flag):
             repo.set_flag(flag)
@@ -4445,7 +4451,8 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     repo.update_server_runtime(
         int(server["id"]),
         traffic=traffic,
-        traffic_api=api_traffic,
+        # 空读数时绝不拿兜底值（可能源自探针）反向覆写 traffic_api_gb，以免污染自动补差基准
+        traffic_api=None if empty_reading else api_traffic,
         traffic_probe=probe_gb,
         status=info.status,
         stopped_mode=info.stopped_mode,

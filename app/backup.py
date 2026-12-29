@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any
 
-from . import aliyun, db, probe, repo, security, settings
+from . import aliyun, db, ddns, probe, repo, security, settings
 
 # 这些键属于目标宿主机的登录/会话/内部状态，导出和恢复都跳过
 _SKIP_SETTINGS = {
@@ -388,6 +388,23 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             if not k or k in _SKIP_SETTINGS:
                 continue
             v = "" if raw_val is None else str(raw_val)
+            # 域名配置统一规范为小写去尾点，与下方 dns_records 表主键保持一致，防止恢复后 sync_registry 误删绑定
+            if k == "ddns_records" and v.strip():
+                try:
+                    parsed = json.loads(v)
+                except json.JSONDecodeError:
+                    parsed = v.splitlines()
+                if isinstance(parsed, list):
+                    normed: list[str] = []
+                    seen_rec: set[str] = set()
+                    for rec_item in parsed:
+                        rec_name = str(rec_item or "").strip().lower().rstrip(".")
+                        if rec_name and rec_name not in seen_rec:
+                            seen_rec.add(rec_name)
+                            normed.append(rec_name)
+                    v = json.dumps(normed, ensure_ascii=False)
+            elif k == "ddns_record":
+                v = v.strip().lower().rstrip(".")
             stored = security.encrypt(v) if k in repo.SENSITIVE_SETTINGS else v
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES(?, ?) "
@@ -543,11 +560,11 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
             )
 
         for item in dns_records:
-            rec = str(item.get("record") or "").strip().lower()
+            rec = str(item.get("record") or "").strip().lower().rstrip(".")
             if not rec:
                 continue
             conn.execute(
-                "INSERT INTO dns_records("
+                "INSERT OR REPLACE INTO dns_records("
                 "  record, provider, target_kind, target_id, last_ip, last_status, last_at, "
                 "  updated_at, sort_order, zone_id, cloud_record_id, source, created_at, last_detail"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -661,8 +678,9 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         conn.execute("ROLLBACK")
         raise
 
-    # 清掉进程内余额/账单/口径缓存，避免恢复后短时间读到旧宿主机的内存缓存
+    # 清掉进程内余额/账单/口径/Zone 缓存，避免恢复后短时间读到旧宿主机的内存缓存
     aliyun.clear_caches()
     probe.clear_caches()
+    ddns.clear_zone_cache()
 
     return _summarize(payload, envelope)

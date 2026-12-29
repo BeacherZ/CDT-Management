@@ -700,6 +700,12 @@ def clear_probe(server_id: int) -> None:
         "DELETE FROM traffic_samples WHERE server_id=? AND source='probe'",
         (server_id,),
     )
+    # 同步清理反向探针运行态与旧 script_cap，避免重新生成令牌后继承过期的「待重装」或历史阻断计数
+    db.execute(
+        "UPDATE net_probe_state SET state='idle', fail_streak=0, first_fail_at=0, "
+        "checked_at=0, results_json='[]', script_cap=0, updated_at=? WHERE server_id=?",
+        (int(time.time()), server_id),
+    )
 
 
 def server_by_probe_token(token_hash: str) -> dict[str, Any] | None:

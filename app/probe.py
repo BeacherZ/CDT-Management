@@ -252,24 +252,32 @@ def merge(api_gb: float | None, probe_gb: float | None) -> float | None:
     return max(float(api_gb), float(probe_gb))
 
 
-def api_side(server: dict[str, Any]) -> float | None:
+def api_side(server: dict[str, Any], now: float | None = None) -> float | None:
     """判定时「API 那一侧」的值。
 
-    优先用 `traffic_api_gb`（本轮巡检真正读到的池合计）。老库刚升级上来时
-    这一列还是 NULL，但 `traffic_used` 里存着上一次的 API 值 —— 直接当没有，
-    会让一次探针上报把判定值从 188 拉回到探针读数（比如 10），保护被悄悄放松。
-    所以回退到 `traffic_used`：它只会更高，取大不会因此低估。
+    优先用 `traffic_api_gb`（本轮巡检真正读到的池合计）。跨自然月时（`traffic_checked_at`
+    属于上月）直接返回 None，防止月初首次巡检前把上月大值当本月判定值写回。
     """
+    stamp = now if now is not None else time.time()
+    try:
+        checked_at = int(server.get("traffic_checked_at") or 0)
+    except (TypeError, ValueError):
+        checked_at = 0
+    if checked_at > 0 and cdt_month(checked_at) != cdt_month(stamp):
+        return None
     value = server.get("traffic_api_gb")
     if value is not None:
         try:
-            return float(value)
+            num = float(value)
+            if math.isfinite(num):
+                return num
         except (TypeError, ValueError):
             pass
     legacy = server.get("traffic_used")
     if legacy is not None:
         try:
-            return float(legacy)
+            num = float(legacy)
+            return num if math.isfinite(num) else None
         except (TypeError, ValueError):
             return None
     return None
@@ -317,8 +325,8 @@ def parse_report(payload: dict[str, Any]) -> dict[str, Any]:
         offset = float(payload.get("offset_gb") or 0)
     except (TypeError, ValueError):
         offset = 0.0
-    if offset < 0:
-        offset = 0.0
+    if not math.isfinite(offset) or offset < 0:
+        raise ValueError("offset_gb 必须是合法非负数字")
 
     # 脚本侧的 peak 账本：vnstat 从安装时刻才开始记账，库被删 / 重装系统后
     # 本月值会掉回 0。脚本把「历史最大读数」一并带上来，服务端取大兜住。
@@ -327,8 +335,8 @@ def parse_report(payload: dict[str, Any]) -> dict[str, Any]:
         peak = float(payload.get("peak_gb") or 0)
     except (TypeError, ValueError):
         peak = 0.0
-    if peak < 0:
-        peak = 0.0
+    if not math.isfinite(peak) or peak < 0:
+        raise ValueError("peak_gb 必须是合法非负数字")
 
     month = str(payload.get("month") or "").strip()
     ok = payload.get("vnstat_ok")
@@ -398,7 +406,7 @@ def compute(
         base = peak
 
     probe_gb = base + offset
-    api_value = api_side(server)
+    api_value = api_side(server, stamp)
 
     guarded = guard(probe_gb, api_value, quota)
     if guarded is None:
@@ -461,8 +469,14 @@ def auto_calibrate(
     if checked_at <= 0 or cdt_month(checked_at) != cdt_month(stamp):
         return None
 
+    # 双重避开翻月窗口：当前时刻与 API 读数落库时刻均不得落在每月 1 日 00:00–00:59，
+    # 且当前处于 CDT 空读数兜底状态（traffic_empty）时禁止自动校准，绝不把上月大值写入新月补差。
     now_bj = dt.datetime.fromtimestamp(stamp, CDT_TZ)
-    if now_bj.day == 1 and now_bj.hour < 1:
+    checked_bj = dt.datetime.fromtimestamp(checked_at, CDT_TZ)
+    if (now_bj.day == 1 and now_bj.hour < 1) or (checked_bj.day == 1 and checked_bj.hour < 1):
+        return None
+    server_id = int(server.get("id") or 0)
+    if server_id and repo.get_flag(f"traffic_empty:{server_id}"):
         return None
 
     quota = float(server.get("quota_gb") or 0)
@@ -529,7 +543,7 @@ def apply(
         value = new_value
         synced_offset = new_offset
 
-    api_value = api_side(server)
+    api_value = api_side(server, stamp)
     used = merge(api_value, value)
     if persist:
         repo.record_probe(int(server["id"]), value, stamp, used=used)

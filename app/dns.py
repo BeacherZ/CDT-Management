@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import ddns, messages, repo
+from . import ddns, messages, notify, repo
 
 log = logging.getLogger("cdt-management.dns")
 
@@ -68,8 +69,24 @@ class DDNSReport:
     results: list[ddns.DDNSResult] = field(default_factory=list)
 
 
+# 锁层级约定（严格单向，避免死锁）：_record_lock(name) -> _registry_lock
+_registry_lock = threading.Lock()
+_record_locks_guard = threading.Lock()
+_record_locks: dict[str, threading.Lock] = {}
+
+
+def _record_lock(record: str) -> threading.Lock:
+    key = normalize(record)
+    with _record_locks_guard:
+        lock = _record_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _record_locks[key] = lock
+        return lock
+
+
 def normalize(name: str | None) -> str:
-    return (name or "").strip()
+    return (name or "").strip().lower().rstrip(".")
 
 
 # --------------------------------------------------------------------------
@@ -87,15 +104,16 @@ def sync_registry(config: dict[str, str]) -> None:
             (config.get("ddns_records") or "")[:80],
         )
         return
-    names = ddns.records(config)
-    keep = set(names)
-    for name in names:
-        # 设置里的记录名一律登记为可见记录（manual）。旧库升级时被标成 legacy 的行，
-        # 在这里由 ensure 的 ON CONFLICT 升回 manual，保证老用户的 CF 记录不丢。
-        repo.ensure_dns_record(name)
-    for row in repo.list_dns_records():
-        if row["record"] not in keep:
-            repo.delete_dns_record(row["record"])
+    with _registry_lock:
+        names = ddns.records(config)
+        keep = set(names)
+        for name in names:
+            # 设置里的记录名一律登记为可见记录（manual）。旧库升级时被标成 legacy 的行，
+            # 在这里由 ensure 的 ON CONFLICT 升回 manual，保证老用户的 CF 记录不丢。
+            repo.ensure_dns_record(name)
+        for row in repo.list_dns_records():
+            if row["record"] not in keep:
+                repo.delete_dns_record(row["record"])
 
 
 def adopt_legacy(config: dict[str, str]) -> None:
@@ -149,26 +167,27 @@ def add_record(name: str, config: dict[str, str], provider: str | None = None) -
         if not prov:
             raise ValueError("不支持的服务商")
 
-    names = _editable_records(config)
-    if name.lower() not in {item.lower() for item in names}:
-        names.append(name)
-    repo.set_settings(
-        {
-            "ddns_records": json.dumps(names, ensure_ascii=False),
-            # 老字段留个镜像，仅为了降级回旧版本时还能读
-            "ddns_record": names[0] if names else "",
-        }
-    )
-    repo.ensure_dns_record(name, prov)
+    _editable_records(config)
+    with _registry_lock:
+        fresh = repo.get_settings()
+        base_cfg = fresh if (fresh.get("ddns_records") or fresh.get("ddns_record")) else config
+        names = _editable_records(base_cfg)
+        if name not in {item.lower() for item in names}:
+            names.append(name)
+        repo.set_settings(
+            {
+                "ddns_records": json.dumps(names, ensure_ascii=False),
+                # 老字段留个镜像，仅为了降级回旧版本时还能读
+                "ddns_record": names[0] if names else "",
+            }
+        )
+        repo.ensure_dns_record(name, prov)
     return name
 
 
 def set_provider(record: str, provider: str) -> None:
     """切换某条记录的服务商（空串 = 回落默认服务商）。服务商真变了会清掉旧家的云端标识与缓存状态。"""
     record = normalize(record)
-    row = repo.get_dns_record(record)
-    if row is None:
-        raise ValueError(f"{record} 不在记录名列表里")
     text = str(provider or "").strip()
     if text:
         norm = ddns.normalize_provider(text)
@@ -176,14 +195,18 @@ def set_provider(record: str, provider: str) -> None:
             raise ValueError("不支持的服务商")
     else:
         norm = ""
-    config = repo.get_settings()
-    old_effective = provider_of(row, config)
-    new_effective = ddns.resolve_provider(config, norm)
-    changed = old_effective != new_effective
-    repo.set_dns_provider(record, norm, reset_cloud=changed)
-    if changed:
-        repo.clear_flag(f"dns_retry:{record}")
-        repo.clear_flags_like(f"dns_fail:{record}:")
+    with _record_lock(record):
+        row = repo.get_dns_record(record)
+        if row is None:
+            raise ValueError(f"{record} 不在记录名列表里")
+        config = repo.get_settings()
+        old_effective = provider_of(row, config)
+        new_effective = ddns.resolve_provider(config, norm)
+        changed = old_effective != new_effective
+        repo.set_dns_provider(record, norm, reset_cloud=changed)
+        if changed:
+            repo.clear_flag(f"dns_retry:{record}")
+            repo.clear_flags_like(f"dns_fail:{record}:")
 
 
 def remove_record(name: str, config: dict[str, str], *, local_only: bool = False) -> dict[str, Any]:
@@ -194,32 +217,38 @@ def remove_record(name: str, config: dict[str, str], *, local_only: bool = False
     local_only=True 仅从面板移除。从没同步过且没有云端记录 ID 的本地登记直接移除。
     """
     name = normalize(name)
-    names = [item for item in _editable_records(config) if item.lower() != name.lower()]
-    row = repo.get_dns_record(name) or {}
-    note = ""
-    has_cloud = bool(row.get("last_ip") or row.get("cloud_record_id") or row.get("zone_id"))
-    if local_only:
-        note = "仅移除本地记录（未操作云端）"
-    elif has_cloud:
-        provider = provider_of(row, config)
-        if provider == "webhook":
-            note = "Webhook 无删除接口，仅移除本地记录"
-        else:
-            result = ddns.delete_record(
-                name,
-                config,
-                provider=provider,
-                zone_id=str(row.get("zone_id") or ""),
-                record_id=str(row.get("cloud_record_id") or ""),
+    _editable_records(config)
+    with _record_lock(name):
+        row = repo.get_dns_record(name) or {}
+        note = ""
+        has_cloud = bool(row.get("last_ip") or row.get("cloud_record_id") or row.get("zone_id"))
+        if local_only:
+            note = "仅移除本地记录（未操作云端）"
+        elif has_cloud:
+            provider = provider_of(row, config)
+            if provider == "webhook":
+                note = "Webhook 无删除接口，仅移除本地记录"
+            else:
+                result = ddns.delete_record(
+                    name,
+                    config,
+                    provider=provider,
+                    zone_id=str(row.get("zone_id") or ""),
+                    record_id=str(row.get("cloud_record_id") or ""),
+                )
+                note = result.detail or result.status
+        # 云端删除耗时较长，完成后再加注册表锁并重新读取最新列表，避免吞掉期间并发新增的记录
+        with _registry_lock:
+            fresh = repo.get_settings()
+            base_cfg = fresh if (fresh.get("ddns_records") or fresh.get("ddns_record")) else config
+            names = [item for item in _editable_records(base_cfg) if item.lower() != name]
+            repo.set_settings(
+                {
+                    "ddns_records": json.dumps(names, ensure_ascii=False),
+                    "ddns_record": names[0] if names else "",
+                }
             )
-            note = result.detail or result.status
-    repo.set_settings(
-        {
-            "ddns_records": json.dumps(names, ensure_ascii=False),
-            "ddns_record": names[0] if names else "",
-        }
-    )
-    repo.delete_dns_record(name)
+            repo.delete_dns_record(name)
     return {"record": name, "note": note}
 
 
@@ -374,86 +403,93 @@ def sync_record(
     record = normalize(record)
     if not record:
         return ddns.DDNSResult(STATUS_UNBOUND)
-    row = repo.get_dns_record(record)
-    if row is None:
-        return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 不在记录名列表里")
+    with _record_lock(record):
+        row = repo.get_dns_record(record)
+        if row is None:
+            return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 不在记录名列表里")
 
-    if ip is not None and not ip:
-        # 调用方明确给了空 IP（实例刚起、IP 还没分配）：这一轮不同步，也**不要**
-        # 按失败把 last_status 覆盖成「IP 无效」——上次的「✅ 已同步」还要留着，
-        # 下一轮拿到真实 IP 再改。以前空串会一路走到 ddns.sync，界面开始报假异常。
-        return ddns.DDNSResult(STATUS_NO_IP, "实例还没有可用的公网 IP", ip="")
+        if ip is not None and not ip:
+            # 调用方明确给了空 IP（实例刚起、IP 还没分配）：这一轮不同步，也**不要**
+            # 按失败把 last_status 覆盖成「IP 无效」——上次的「✅ 已同步」还要留着，
+            # 下一轮拿到真实 IP 再改。以前空串会一路走到 ddns.sync，界面开始报假异常。
+            return ddns.DDNSResult(STATUS_NO_IP, "实例还没有可用的公网 IP", ip="")
 
-    if ip is None:
-        target = target_info(row.get("target_kind") or "", int(row.get("target_id") or 0))
-        if target is None:
-            repo.set_dns_state(record, row.get("last_ip") or "", STATUS_UNBOUND)
-            return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 还没绑定", ip="")
-        ip = desired_ip(target)
-        if not ip:
-            status = STATUS_NO_IP if target.get("running") else STATUS_IDLE
-            repo.set_dns_state(record, row.get("last_ip") or "", status)
-            return ddns.DDNSResult(status, f"{target.get('label')} 没有可用的公网 IP", ip="")
+        if ip is None:
+            target = target_info(row.get("target_kind") or "", int(row.get("target_id") or 0))
+            if target is None:
+                repo.set_dns_state(
+                    record, row.get("last_ip") or "", STATUS_UNBOUND, at=int(row.get("last_at") or 0),
+                )
+                return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 还没绑定", ip="")
+            ip = desired_ip(target)
+            if not ip:
+                status = STATUS_NO_IP if target.get("running") else STATUS_IDLE
+                repo.set_dns_state(
+                    record, row.get("last_ip") or "", status, at=int(row.get("last_at") or 0),
+                )
+                return ddns.DDNSResult(status, f"{target.get('label')} 没有可用的公网 IP", ip="")
 
-    # 每条记录自己的「上次同步到哪」，不能借用全局那一个，否则会互相覆盖
-    scoped = {
-        **config,
-        "ddns_last_ip": row.get("last_ip") or "",
-        "ddns_last_status": row.get("last_status") or "",
-    }
-    extra: dict[str, Any] = {}
-    # 记录显式写了服务商才往传：为空时交给 ddns 按默认服务商解析，
-    # 这样老数据（provider=''）走的路径与旧版本完全一致。
-    row_provider = str(row.get("provider") or "").strip()
-    if row_provider:
-        extra["provider"] = row_provider
-    result = ddns.sync(ip, scoped, force=force, record=record, verify=verify, **extra)
-    # 账本回填：云端 Zone / 记录 ID、来源（手动添加 → 面板自动新建 / 云端已有）与结果说明
-    ok = result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED) and not is_failure(result.status)
-    new_source: str | None = None
-    if ok and str(row.get("source") or "manual") in ("manual", ""):
-        if result.created:
-            new_source = "auto"
-        elif result.record_id:
-            new_source = "existing"
-    repo.set_dns_cloud(
-        record,
-        zone_id=result.zone_id or None,
-        record_id=result.record_id or None,
-        source=new_source,
-        detail=result.detail,
-    )
-    if result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
-        # IP 和状态都没变就别写库。last_at 的语义是「上次真正同步的时间」，
-        # 不是「上次检查的时间」：换班引擎每轮结算都会来问一次（IP 未变时
-        # ddns.sync 直接返回 UNCHANGED，一个请求都不发），无条件写库会让界面
-        # 永远显示「刚刚」，看着像解析被每分钟改写一遍，实际啥也没干。
-        # force=True（手动「立即同步」）例外：用户点了按钮，时间戳就得动。
-        unchanged = (row.get("last_ip") or "") == ip and (
-            row.get("last_status") or ""
-        ) == result.status
-        if force or not unchanged:
-            # verify 查完发现 CF 上本来就对：这是「纠正本地缓存」，不是真的写过
-            # Cloudflare，时间戳得留着，否则界面又会跳到「刚刚」，跟事件里
-            # 「IP 未变化」自相矛盾。
-            keep_at = None
-            if verify and not force and not result.changed:
-                keep_at = row.get("last_at") or None
-            repo.set_dns_state(record, ip, result.status, at=keep_at)
-        # 成功后清掉失败去重标记（含手动「立即同步」这条路径），
-        # 否则下一次真失败时会被历史标记压住，界面不再提醒
-        repo.clear_flags_like(f"dns_fail:{record}:")
-    else:
-        # 失败时保留上次成功的 IP **与时间**：「现在解析到哪」「上次真同步是什么
-        # 时候」都得能看出来是旧的。以前不传 at，last_at 被刷成当前时刻，界面显示
-        # 「刚刚」但状态是失败，跟事件里的原因自相矛盾。
-        repo.set_dns_state(
+        # 每条记录自己的「上次同步到哪」，不能借用全局那一个，否则会互相覆盖
+        scoped = {
+            **config,
+            "ddns_last_ip": row.get("last_ip") or "",
+            "ddns_last_status": row.get("last_status") or "",
+        }
+        extra: dict[str, Any] = {}
+        # 记录显式写了服务商才往传：为空时交给 ddns 按默认服务商解析，
+        # 这样老数据（provider=''）走的路径与旧版本完全一致。
+        row_provider = str(row.get("provider") or "").strip()
+        if row_provider:
+            extra["provider"] = row_provider
+        result = ddns.sync(ip, scoped, force=force, record=record, verify=verify, **extra)
+        if result.detail:
+            result.detail = notify.safe_error(result.detail, config)
+        # 账本回填：云端 Zone / 记录 ID、来源（手动添加 → 面板自动新建 / 云端已有）与结果说明
+        ok = result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED) and not is_failure(result.status)
+        new_source: str | None = None
+        if ok and str(row.get("source") or "manual") in ("manual", ""):
+            if result.created:
+                new_source = "auto"
+            elif result.record_id:
+                new_source = "existing"
+        repo.set_dns_cloud(
             record,
-            row.get("last_ip") or "",
-            result.status,
-            at=int(row.get("last_at") or 0),
+            zone_id=result.zone_id or None,
+            record_id=result.record_id or None,
+            source=new_source,
+            detail=result.detail,
         )
-    return result
+        if result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
+            # IP 和状态都没变就别写库。last_at 的语义是「上次真正同步的时间」，
+            # 不是「上次检查的时间」：换班引擎每轮结算都会来问一次（IP 未变时
+            # ddns.sync 直接返回 UNCHANGED，一个请求都不发），无条件写库会让界面
+            # 永远显示「刚刚」，看着像解析被每分钟改写一遍，实际啥也没干。
+            # force=True（手动「立即同步」）例外：用户点了按钮，时间戳就得动。
+            unchanged = (row.get("last_ip") or "") == ip and (
+                row.get("last_status") or ""
+            ) == result.status
+            if force or not unchanged:
+                # verify 查完发现 CF 上本来就对：这是「纠正本地缓存」，不是真的写过
+                # Cloudflare，时间戳得留着，否则界面又会跳到「刚刚」，跟事件里
+                # 「IP 未变化」自相矛盾。
+                keep_at = None
+                if not force and not result.changed:
+                    keep_at = int(row.get("last_at") or 0) or None
+                repo.set_dns_state(record, ip, result.status, at=keep_at)
+            # 成功后清掉失败去重标记（含手动「立即同步」这条路径），
+            # 否则下一次真失败时会被历史标记压住，界面不再提醒
+            repo.clear_flags_like(f"dns_fail:{record}:")
+        else:
+            # 失败时保留上次成功的 IP **与时间**：「现在解析到哪」「上次真同步是什么
+            # 时候」都得能看出来是旧的。以前不传 at，last_at 被刷成当前时刻，界面显示
+            # 「刚刚」但状态是失败，跟事件里的原因自相矛盾。
+            repo.set_dns_state(
+                record,
+                row.get("last_ip") or "",
+                result.status,
+                at=int(row.get("last_at") or 0),
+            )
+        return result
 
 
 def combine_status(statuses: list[str]) -> str:
@@ -591,10 +627,9 @@ def _shift_events(kind: str, target_id: int) -> list[dict[str, Any]]:
         balance_ids = balance.groups_of_server(int(target_id))
     else:
         return []
-    # failover / shift_failover：当班超限或起不来时，事件 kind 会在转移过程中
-    # 被改写成这两个。漏掉它们，转移期间巡检会以为「没在换班」，抢在换班事件
-    # 之前单独把域名指过去，还多记一条 DNS 事件。
-    kinds = ("shift_done", "manual", "group_new", "failover", "shift_failover")
+    # failover / shift_failover / recovery：当班超限、起不来或抢占恢复过程中，
+    # 转移/恢复流程自己会结算 DDNS，巡检让位避免抢在前面改解析并多记一条事件。
+    kinds = ("shift_done", "manual", "group_new", "failover", "shift_failover", "recovery")
     events: list[dict[str, Any]] = []
     for group_id in group_ids:
         events.extend(repo.running_events(group_id, kinds))
@@ -643,6 +678,13 @@ def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any
     sync_registry(config)
     servers = _servers()
     blocked = eip.pending_ids(critical=True)
+    # 正在等待开机确认（手动开机 / 保活拉起）的实例，由确认器在开机到位时统一同步并写事件，
+    # 巡检让位避免抢跑导致确认器误报「IP 未变化」。
+    pending_starting = {
+        int(ev.get("server_id") or 0)
+        for ev in repo.list_pending_events()
+        if str(ev.get("pending_status") or "") == "Running" and int(ev.get("server_id") or 0)
+    }
     now_ts = time.time()
     results: list[dict[str, Any]] = []
 
@@ -651,6 +693,8 @@ def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any
         target_id = int(row.get("target_id") or 0)
         if not kind or eip.target_pending(kind, target_id, blocked):
             # 目标正在换 IP：它的 IP 正在变，这时候同步只会写进中间态
+            continue
+        if not force and kind == TARGET_SERVER and target_id in pending_starting:
             continue
         record = str(row["record"])
         target = target_info(kind, int(row.get("target_id") or 0), servers, now_ts)

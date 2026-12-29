@@ -40,7 +40,21 @@ _REF_DISK_PER_GIB_MONTHLY = {"USD": 0.0485, "CNY": 0.35}
 _REF_SNAPSHOT_PER_GIB_MONTHLY = {"USD": 0.02, "CNY": 0.12}
 
 _audit_lock = threading.Lock()
+_scan_lock = threading.Lock()
+_action_locks_guard = threading.Lock()
+_action_locks: dict[str, threading.Lock] = {}
+_audit_epoch = 0
+_cleaned_during_scan: set[tuple[str, str, str]] = set()
 _last_audit: dict[str, Any] | None = None
+
+
+def _resource_lock(key: str) -> threading.Lock:
+    with _action_locks_guard:
+        lock = _action_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _action_locks[key] = lock
+        return lock
 
 
 def _parse_iso_days_ago(ts_text: str) -> int | None:
@@ -95,11 +109,12 @@ def _is_snapshot_row(row: dict[str, Any]) -> bool:
 
 
 def _bill_daily_avg_by_resource(
-    rows: list[dict[str, Any]], cycle: str
+    rows: list[dict[str, Any]], cycle: str, *, today_s: str = ""
 ) -> tuple[dict[str, float], dict[str, float]]:
     """返回 (resource_id -> 本月真实已出 MTD, resource_id -> 最近有费日均).
 
-    快照账单行单独同时按 `snapshot:<region>` 汇总，避免与同地域 CDT / OSS 账单互相污染。
+    快照账单行单独同时按 `snapshot:<region>` 汇总，避免与同地域 CDT / OSS 账单互相污染；
+    跳过一次性包年/退款调账行与当日未出全部分行，避免虚高估算月损。
     """
     mtd: dict[str, float] = {}
     per_day: dict[str, dict[str, float]] = {}
@@ -114,17 +129,19 @@ def _bill_daily_avg_by_resource(
         keys = [key_id]
         if iid and _is_snapshot_row(row):
             keys.append(f"snapshot:{iid.lower()}")
+        non_recurring = cost.is_non_recurring_row(row)
+        is_partial_today = bool(today_s and day == today_s and float(row.get("service_seconds") or 0.0) < 86340.0)
         for k in keys:
             if day.startswith(cycle):
                 mtd[k] = mtd.get(k, 0.0) + pay
-            if day:
+            if day and not non_recurring and not is_partial_today:
                 per_day.setdefault(k, {})
                 per_day[k][day] = per_day[k].get(day, 0.0) + pay
     avg: dict[str, float] = {}
     for key_id, dmap in per_day.items():
         recent_days = sorted(dmap)[-7:]
         if recent_days:
-            avg[key_id] = sum(dmap[d] for d in recent_days) / len(recent_days)
+            avg[key_id] = max(0.0, sum(dmap[d] for d in recent_days) / len(recent_days))
     return mtd, avg
 
 
@@ -192,10 +209,15 @@ def _scan_region(
     monitored_by_iid: dict[str, dict[str, Any]],
     bill_mtd: dict[str, float],
     bill_avg: dict[str, float],
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """扫描单个 (账号, 地域) 的 4 类实时资源。返回 (发现项列表, 告警列表)。"""
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], set[str], set[str]]:
+    """扫描单个 (账号, 地域) 的 4 类实时资源。
+
+    返回 (发现项列表, 告警列表, 合法在用资源 ID 集合, 已覆盖镜像快照地域集合)。
+    """
     findings: list[dict[str, Any]] = []
     warnings: list[dict[str, str]] = []
+    known_active_ids: set[str] = set()
+    known_image_snap_regions: set[str] = set()
     currency = bucket["currency"]
     site = bucket["site"]
     acct_key = bucket["account_key"]
@@ -275,14 +297,17 @@ def _scan_region(
     except Exception as exc:  # noqa: BLE001
         _warn("闲置 EIP（需 AliyunEIPFullAccess）", exc)
 
-    # 2. 未挂载独立云盘
+    # 2. 未挂载独立云盘（同时收集纳管实例已挂载云盘 ID，防止步骤 5 误报为未纳管孤儿）
     try:
         disks = aliyun.list_region_available_disks(account_cred, region)
         for disk in disks:
+            disk_id = str(disk.get("DiskId") or "").strip()
+            attached_iid = str(disk.get("InstanceId") or "").strip()
+            if disk_id and attached_iid and attached_iid in monitored_by_iid:
+                known_active_ids.add(disk_id)
             if str(disk.get("Status") or "") != "Available":
                 continue
-            disk_id = str(disk.get("DiskId") or "").strip()
-            if not disk_id or str(disk.get("InstanceId") or "").strip():
+            if not disk_id or attached_iid:
                 continue
             size = int(disk.get("Size") or 0)
             cat = str(disk.get("Category") or "cloud_disk")
@@ -345,6 +370,8 @@ def _scan_region(
         snaps = aliyun.list_region_snapshots(account_cred, region)
         if snaps:
             image_snap_ids = aliyun.list_region_self_image_snapshots(account_cred, region)
+            if image_snap_ids or any("image" in str(s.get("Usage") or "").lower() for s in snaps):
+                known_image_snap_regions.add(region.lower())
             orphan_snaps = [
                 s
                 for s in snaps
@@ -422,17 +449,21 @@ def _scan_region(
     except Exception as exc:  # noqa: BLE001
         _warn("孤儿快照（需 AliyunECSFullAccess）", exc)
 
-    # 4. KeepCharging 普通停机仍计费实例
+    # 4. KeepCharging 普通停机仍计费实例（同时收集纳管实例已绑定的 EIP/云盘，防止步骤 5 误报）
     try:
         instances = aliyun.list_region_instances(account_cred, region)
         for inst in instances:
+            iid = str(inst.get("InstanceId") or "").strip()
+            if iid and iid in monitored_by_iid:
+                eip_alloc = str((inst.get("EipAddress") or {}).get("AllocationId") or "").strip()
+                if eip_alloc:
+                    known_active_ids.add(eip_alloc)
             if str(inst.get("Status") or "") != "Stopped":
                 continue
             if str(inst.get("StoppedMode") or "") != "KeepCharging":
                 continue
             if str(inst.get("InstanceChargeType") or "") != "PostPaid":
                 continue
-            iid = str(inst.get("InstanceId") or "").strip()
             if not iid:
                 continue
             monitored = monitored_by_iid.get(iid)
@@ -478,7 +509,7 @@ def _scan_region(
     except Exception as exc:  # noqa: BLE001
         _warn("普通停机实例（需 AliyunECSFullAccess）", exc)
 
-    return findings, warnings
+    return findings, warnings, known_active_ids, known_image_snap_regions
 
 
 def _summarize(
@@ -525,8 +556,18 @@ def last_result() -> dict[str, Any] | None:
 def scan() -> dict[str, Any]:
     """执行一次全账号隐形扣费实时体检，并缓存结果供再次打开弹窗立即回显。"""
     global _last_audit
+    with _scan_lock:
+        return _scan_locked()
+
+
+def _scan_locked() -> dict[str, Any]:
+    global _last_audit
+    with _audit_lock:
+        start_epoch = _audit_epoch
+        _cleaned_during_scan.clear()
     config = repo.get_settings()
     today = cost._today(config)
+    today_s = today.isoformat()
     cycle = billing.current_cycle(config)
     month_days = calendar.monthrange(today.year, today.month)[1]
     days = cost._fetch_days(today)
@@ -556,7 +597,7 @@ def scan() -> dict[str, Any]:
     for bucket in buckets:
         rows = cost._merge_rows([rows_by.get(k, []) for k in bucket["keys"]])
         bucket_rows_map[bucket["account_key"]] = rows
-        bill_mtd, bill_avg = _bill_daily_avg_by_resource(rows, cycle)
+        bill_mtd, bill_avg = _bill_daily_avg_by_resource(rows, cycle, today_s=today_s)
         bucket_mtd_map[bucket["account_key"]] = bill_mtd
         bucket_avg_map[bucket["account_key"]] = bill_avg
 
@@ -586,9 +627,11 @@ def scan() -> dict[str, Any]:
             tasks.append((cred, bucket, region, bill_mtd, bill_avg))
 
     findings: list[dict[str, Any]] = []
+    known_active_resources: set[tuple[str, str]] = set()
+    known_image_snap_regions: set[tuple[str, str]] = set()
     if tasks:
         with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as pool:
-            futs = [
+            futs = {
                 pool.submit(
                     _scan_region,
                     cred,
@@ -599,22 +642,27 @@ def scan() -> dict[str, Any]:
                     monitored_by_iid=monitored_by_iid,
                     bill_mtd=bill_mtd,
                     bill_avg=bill_avg,
-                )
+                ): bucket["account_key"]
                 for cred, bucket, region, bill_mtd, bill_avg in tasks
-            ]
+            }
             for fut in as_completed(futs):
-                part_findings, part_warnings = fut.result()
+                ak_key = futs[fut]
+                part_findings, part_warnings, active_ids, img_snap_regs = fut.result()
                 findings.extend(part_findings)
                 warnings.extend(part_warnings)
+                for rid in active_ids:
+                    known_active_resources.add((ak_key, rid))
+                for reg_low in img_snap_regs:
+                    known_image_snap_regions.add((ak_key, reg_low))
 
     # 5. 兜底（零额外权限，直接从 BSS 账单发现）：识别 OSS 对象存储（常见于上传自定义镜像后残留文件/Bucket）
     #    及其他本月实际产生扣费但未纳管、且未归入前 4 类的云资源（如缺 EIP 权限时的闲置 EIP、NAT、SLB、未纳管 ECS 等）
     reported_ids = {(f["account_key"], f["resource_id"]) for f in findings}
     reported_snapshot_regions = {
-        (f["account_key"], f["region_id"])
+        (f["account_key"], str(f.get("region_id") or "").lower())
         for f in findings
         if f.get("kind") == "orphan_snapshot"
-    }
+    } | known_image_snap_regions
     for bucket in buckets:
         acct_key = bucket["account_key"]
         rows = bucket_rows_map.get(acct_key) or []
@@ -627,17 +675,23 @@ def scan() -> dict[str, Any]:
         prod_per_day: dict[tuple[str, str], dict[str, float]] = {}
         item_desc: dict[tuple[str, str], str] = {}
         prod_name_map: dict[tuple[str, str], str] = {}
+        is_snap_comp: set[tuple[str, str]] = set()
         active_latest: set[tuple[str, str]] = set()
         for row in rows:
-            if cost.is_subscription_row(row):
+            if cost.is_non_recurring_row(row):
                 continue
             iid = str(row.get("instance_id") or "").strip()
             pcode = str(row.get("product_code") or "").strip().lower()
             pname = str(row.get("product_name") or "").strip()
+            # 正常 CDT 流量行与共享带宽包属于纳管实例正常通信费用，不作为未纳管孤儿上报
+            if pcode in ("cdt", "cbwp") or "云数据传输" in pname or "共享带宽" in pname:
+                continue
             key_id = iid or (f"{pcode}-account" if pcode else "")
             if not key_id:
                 continue
             comp = (key_id, pcode)
+            if _is_snapshot_row(row):
+                is_snap_comp.add(comp)
             pay = float(row.get("pretax_amount") or 0.0)
             day = str(row.get("billing_date") or "")
             if day.startswith(cycle):
@@ -659,10 +713,10 @@ def scan() -> dict[str, Any]:
                 continue
             if iid in monitored_by_iid:
                 continue
-            if (acct_key, iid) in reported_ids:
+            if (acct_key, iid) in reported_ids or (acct_key, iid) in known_active_resources:
                 continue
             pname = prod_name_map.get((iid, pcode), "")
-            if pcode == "snapshot" and (acct_key, iid) in reported_snapshot_regions:
+            if (iid, pcode) in is_snap_comp and (acct_key, iid.lower()) in reported_snapshot_regions:
                 continue
             # 只提示仍在最近账单日持续扣费的未纳管项，避免把已释放历史账单当成现存隐患
             if (iid, pcode) not in active_latest:
@@ -751,14 +805,25 @@ def scan() -> dict[str, Any]:
         )
     )
 
-    result = _summarize(
-        findings,
-        warnings,
-        scanned_at=int(time.time()),
-        accounts_scanned=len(buckets),
-        regions_scanned=region_pairs,
-    )
     with _audit_lock:
+        if _audit_epoch != start_epoch and _cleaned_during_scan:
+            findings = [
+                f
+                for f in findings
+                if (
+                    str(f.get("resource_id") or ""),
+                    str(f.get("region_id") or ""),
+                    str(f.get("action") or ""),
+                )
+                not in _cleaned_during_scan
+            ]
+        result = _summarize(
+            findings,
+            warnings,
+            scanned_at=int(time.time()),
+            accounts_scanned=len(buckets),
+            regions_scanned=region_pairs,
+        )
         _last_audit = result
     return result
 
@@ -775,7 +840,7 @@ def _find_cred(account_key: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 def execute_action(payload: dict[str, Any]) -> dict[str, Any]:
     """执行单项隐形扣费清理动作，并从缓存体检结果中移除对应项。"""
-    global _last_audit
+    global _last_audit, _audit_epoch
     action = str(payload.get("action") or "").strip()
     account_key = str(payload.get("account_key") or "").strip()
     region_id = str(payload.get("region_id") or "").strip()
@@ -791,6 +856,19 @@ def execute_action(payload: dict[str, Any]) -> dict[str, Any]:
     if action in ("delete_disk", "delete_snapshot") and confirm_id != resource_id:
         raise ValueError("请输入完整的资源 ID 以确认不可逆删除操作")
 
+    lock = _resource_lock(f"{account_key}:{region_id}:{resource_id}")
+    if not lock.acquire(blocking=False):
+        raise ValueError("该资源正在执行清理操作，请勿重复提交")
+    try:
+        return _execute_action_locked(action, account_key, region_id, resource_id)
+    finally:
+        lock.release()
+
+
+def _execute_action_locked(
+    action: str, account_key: str, region_id: str, resource_id: str
+) -> dict[str, Any]:
+    global _last_audit, _audit_epoch
     cred, bucket = _find_cred(account_key)
     message = ""
     if action == "release_eip":
@@ -819,7 +897,20 @@ def execute_action(payload: dict[str, Any]) -> dict[str, Any]:
         ev_title = messages.ev("删除孤儿快照", messages.obj_server(bucket["account_label"]))
         ev_lead = "已删除"
     else:
+        # 切换省钱停机前检查是否正处于换 IP 任务中，避免与换 IP 流程冲突
+        active_eip_row = db.query_one(
+            "SELECT r.event_id FROM eip_replacements r JOIN servers s ON s.id = r.server_id "
+            "WHERE s.instance_id=? AND r.stage<>'finished' LIMIT 1",
+            (resource_id,),
+        )
+        if active_eip_row is not None:
+            raise ValueError("该实例正在执行更换 IP 任务，请待换 IP 完成后再切换停机模式")
         message = aliyun.switch_instance_stop_charging(cred, region_id, resource_id)
+        # 同步刷新本地实例表的 stopped_mode 与 stop_mode，避免下次调度停机退回普通停机
+        db.execute(
+            "UPDATE servers SET stopped_mode='StopCharging', stop_mode='StopCharging' WHERE instance_id=?",
+            (resource_id,),
+        )
         ev_title = messages.ev("切换节省停机", messages.obj_server(bucket["account_label"]))
         ev_lead = "已切换"
 
@@ -833,6 +924,8 @@ def execute_action(payload: dict[str, Any]) -> dict[str, Any]:
     repo.finish_event(ev_id, "done")
 
     with _audit_lock:
+        _audit_epoch += 1
+        _cleaned_during_scan.add((resource_id, region_id, action))
         if _last_audit is not None:
             remaining = [
                 item

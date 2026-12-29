@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import math
+import re
 import threading
 import time
 from functools import wraps
@@ -263,6 +264,13 @@ def _merge_provider_draft(cfg: dict[str, str], provider: str, data: dict[str, An
         if value is not None:
             cfg[key] = str(value)
 
+    def put_secret(key: str, value: Any) -> None:
+        if value is None:
+            return
+        text = str(value).strip()
+        if text:
+            cfg[key] = text
+
     if prov == "cloudflare":
         put("ddns_cf_auth_mode", data.get("auth_mode"))
         put("ddns_cf_email", data.get("email"))
@@ -270,25 +278,20 @@ def _merge_provider_draft(cfg: dict[str, str], provider: str, data: dict[str, An
         put("ddns_ttl", data.get("ttl"))
         if data.get("proxied") is not None:
             cfg["ddns_proxied"] = "1" if data["proxied"] else "0"
-        if data.get("token"):
-            cfg["ddns_cf_token"] = str(data["token"])
-        if data.get("key"):
-            cfg["ddns_cf_key"] = str(data["key"])
+        put_secret("ddns_cf_token", data.get("token"))
+        put_secret("ddns_cf_key", data.get("key"))
     elif prov == "aliyun":
         put("ddns_ali_access_key_id", data.get("access_key_id"))
-        if data.get("access_key_secret"):
-            cfg["ddns_ali_access_key_secret"] = str(data["access_key_secret"])
+        put_secret("ddns_ali_access_key_secret", data.get("access_key_secret"))
         put("ddns_ali_ttl", data.get("ttl"))
     elif prov == "dnspod":
         put("ddns_dnspod_secret_id", data.get("secret_id"))
-        if data.get("secret_key"):
-            cfg["ddns_dnspod_secret_key"] = str(data["secret_key"])
+        put_secret("ddns_dnspod_secret_key", data.get("secret_key"))
         put("ddns_dnspod_ttl", data.get("ttl"))
     elif prov == "webhook":
         put("ddns_webhook_url", data.get("url"))
         put("ddns_webhook_method", data.get("method"))
-        if data.get("headers"):
-            cfg["ddns_webhook_headers"] = str(data["headers"])
+        put_secret("ddns_webhook_headers", data.get("headers"))
         put("ddns_webhook_body", data.get("body"))
         put("ddns_webhook_ttl", data.get("ttl"))
 
@@ -347,6 +350,13 @@ def _ddns_provider_updates(updates: dict[str, str], prov: str, data: dict[str, A
             raise ValueError("TTL 应在 1–86400 秒之间")
         updates[key] = str(ttl)
 
+    def put_secret(key: str, value: Any) -> None:
+        if value is None:
+            return
+        text = str(value).strip()
+        if text:
+            updates[key] = text
+
     if prov == "cloudflare":
         put_str("ddns_cf_auth_mode", data.get("auth_mode"))
         put_str("ddns_cf_email", data.get("email"))
@@ -354,19 +364,15 @@ def _ddns_provider_updates(updates: dict[str, str], prov: str, data: dict[str, A
         put_ttl("ddns_ttl", data.get("ttl"))
         if data.get("proxied") is not None:
             updates["ddns_proxied"] = "1" if data["proxied"] else "0"
-        if data.get("token"):
-            updates["ddns_cf_token"] = str(data["token"])
-        if data.get("key"):
-            updates["ddns_cf_key"] = str(data["key"])
+        put_secret("ddns_cf_token", data.get("token"))
+        put_secret("ddns_cf_key", data.get("key"))
     elif prov == "aliyun":
         put_str("ddns_ali_access_key_id", data.get("access_key_id"))
-        if data.get("access_key_secret"):
-            updates["ddns_ali_access_key_secret"] = str(data["access_key_secret"])
+        put_secret("ddns_ali_access_key_secret", data.get("access_key_secret"))
         put_ttl("ddns_ali_ttl", data.get("ttl"))
     elif prov == "dnspod":
         put_str("ddns_dnspod_secret_id", data.get("secret_id"))
-        if data.get("secret_key"):
-            updates["ddns_dnspod_secret_key"] = str(data["secret_key"])
+        put_secret("ddns_dnspod_secret_key", data.get("secret_key"))
         put_ttl("ddns_dnspod_ttl", data.get("ttl"))
     elif prov == "webhook":
         put_str("ddns_webhook_url", data.get("url"))
@@ -376,8 +382,7 @@ def _ddns_provider_updates(updates: dict[str, str], prov: str, data: dict[str, A
             if text not in ("GET", "POST", "PUT"):
                 raise ValueError("Webhook 请求方法只能是 GET / POST / PUT")
             updates["ddns_webhook_method"] = text
-        if data.get("headers"):
-            updates["ddns_webhook_headers"] = str(data["headers"])
+        put_secret("ddns_webhook_headers", data.get("headers"))
         put_str("ddns_webhook_body", data.get("body"))
         put_ttl("ddns_webhook_ttl", data.get("ttl"))
 
@@ -582,30 +587,68 @@ def _probe_auth(request: Request) -> dict[str, Any]:
     return server
 
 
+_SAFE_HOST_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?)(?::\d{1,5})?$"
+)
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f\"'`$\\;|&<>(){}]")
+
+
+def _validate_public_url(raw: str) -> str:
+    """严格校验面板对外根地址，防止反代头或手工输入夹带 Shell 元字符注入安装脚本。"""
+    from urllib.parse import urlparse
+
+    url = str(raw or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if len(url) > 200:
+        raise ValueError("对外访问地址过长")
+    if _UNSAFE_URL_CHARS_RE.search(url):
+        raise ValueError("对外访问地址包含非法字符（不允许空格、引号或特殊控制符）")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("对外访问地址要以 http:// 或 https:// 开头并包含合法主机名")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("对外访问地址只填写协议、域名与可选子路径，不要带凭据或查询参数")
+    if not _SAFE_HOST_RE.match(parsed.netloc):
+        raise ValueError("对外访问地址的主机名或端口格式不合法")
+    return url
+
+
+def _sh_single_escape(value: str) -> str:
+    return str(value or "").replace("'", "'\\''")
+
+
 def _probe_base(request: Request) -> str:
     """面板对外的根地址，用来拼一键命令和脚本里的上报地址。
 
-    优先用「设置 → 对外访问地址」：反代挂在子路径（`/cdt/`）时，
-    `proxy_pass` 会把前缀剥掉，只靠 Host 头拼出来的地址会少一段，
-    脚本上报全部 404。没有配置时按反代传来的协议和 Host 兜底。
+    优先用「设置 → 对外访问地址」；回退请求头时严格白名单校验协议与主机名，
+    彻底杜绝恶意 Host / X-Forwarded-Proto 注入到安装脚本。
     """
     configured = str(repo.get_setting("public_url", "") or "").strip()
     if configured:
-        return configured.rstrip("/")
-    proto = (request.headers.get("x-forwarded-proto") or "http").split(",")[0].strip()
+        try:
+            return _validate_public_url(configured)
+        except ValueError:
+            return ""
+    proto = (request.headers.get("x-forwarded-proto") or "http").split(",")[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "http"
     host = (request.headers.get("host") or "").strip()
-    if not host:
+    if not host or not _SAFE_HOST_RE.match(host):
         return ""
-    return f"{proto or 'http'}://{host}"
+    return f"{proto}://{host}"
 
 
 def _probe_command(request: Request, token: str, uninstall: bool = False) -> str:
     """给用户复制的一行命令。令牌放请求头：反代 access log 默认记 URL 不记 header。"""
+    import shlex
+
     base = _probe_base(request)
     if not base:
         return ""
     tail = " | sudo sh -s -- --uninstall" if uninstall else " | sudo sh"
-    return f'curl -fsSL -H "Authorization: Bearer {token}" {base}/api/v1/probe/install.sh{tail}'
+    url_arg = shlex.quote(f"{base}/api/v1/probe/install.sh")
+    return f'curl -fsSL -H "Authorization: Bearer {token}" {url_arg}{tail}'
 
 
 def _error(status: int, code: str, message: str) -> JSONResponse:
@@ -1730,8 +1773,8 @@ def register(app: FastAPI) -> None:
         走独立令牌鉴权，不走登录态 —— 脚本在别人的 VPS 上，没有 cookie。
         """
         server = _probe_auth(request)
-        # 安装脚本拉配置时强制核对一次阿里云真实口径，确保初始口径准确
-        effective_mode = probe.sync_net_mode(int(server["id"]), force=True, record_event=False)
+        # 复用 5 分钟 TTL 核对公网口径（生成令牌时已强制核对一次），避免脚本接口被反复打阿里云 API
+        effective_mode = probe.sync_net_mode(int(server["id"]), force=False, record_event=False)
         region = str(server.get("region_id") or "")
         # 官方接口最近一次读到的值，给安装脚本的「流量修正」交互当参考。
         # 原样给出、不四舍五入：接口给几位小数就显示几位。同时给一份字符串
@@ -1846,10 +1889,13 @@ def register(app: FastAPI) -> None:
         path = PROBE_SCRIPT
         if not path.is_file():
             raise HTTPException(status_code=500, detail="安装脚本缺失，请重新构建镜像")
+        base_url = _probe_base(request)
+        if not base_url:
+            raise HTTPException(status_code=400, detail="面板对外访问地址不合法，请先在设置中配置有效的对外访问地址")
         body = path.read_text(encoding="utf-8")
-        body = body.replace("__CDT_BASE__", _probe_base(request))
-        body = body.replace("__CDT_TOKEN__", _probe_token(request))
-        body = body.replace("__CDT_VERSION__", settings.VERSION)
+        body = body.replace("__CDT_BASE__", _sh_single_escape(base_url))
+        body = body.replace("__CDT_TOKEN__", _sh_single_escape(_probe_token(request)))
+        body = body.replace("__CDT_VERSION__", _sh_single_escape(settings.VERSION))
         return PlainTextResponse(
             body,
             media_type="text/x-shellscript; charset=utf-8",
@@ -2064,10 +2110,13 @@ def register(app: FastAPI) -> None:
         ]
         # 一台实例只能归一个流程：已在保活或均衡组里的机器不许再进换班组
         owners.ensure_free(member_ids, owners.SHIFT, group_id, _server_labels())
-        _check_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+        has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
+        if has_ddns:
+            _check_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
         is_new = not group_id
         group_id = repo.upsert_group(payload)
-        _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+        if has_ddns:
+            _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
         if not is_new:
             return {"id": group_id}
         # 新建后立刻按排班表对一次组员状态：该当班的开机、该休班的节省停机，
@@ -2109,10 +2158,13 @@ def register(app: FastAPI) -> None:
             if int(item.get("server_id") or 0)
         ]
         owners.ensure_free(member_ids, owners.BALANCE, group_id, _server_labels())
-        _check_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
+        has_ddns = "ddns_record" in payload and payload.get("ddns_record") != "__keep_multi__"
+        if has_ddns:
+            _check_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
         is_new = not group_id
         group_id = repo.upsert_balance_group(payload)
-        _bind_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
+        if has_ddns:
+            _bind_ddns(dns.TARGET_BALANCE, group_id, payload.get("ddns_record"))
         result: dict[str, Any] = {}
         if is_new:
             # 新建后立刻指一次：选流量最少的，在跑就直接切换，没跑就等它开机
@@ -2199,6 +2251,8 @@ def register(app: FastAPI) -> None:
             raise ValueError("不支持的服务商")
         fields = (payload or {}).get("fields") if isinstance(payload, dict) else None
         config = _config_from_draft({"ddns": {"providers": {prov: fields or {}}}})
+        if prov == "cloudflare":
+            ddns.clear_zone_cache()
         result = ddns.test(config, provider=prov, names=[])
         return {
             "ok": result.status.startswith("✅"),
@@ -2246,7 +2300,12 @@ def register(app: FastAPI) -> None:
         if config.get("ddns_enabled", "1") != "1":
             raise HTTPException(status_code=400, detail="DDNS 未启用，请先在解析页打开")
         result = dns.sync_record(record, config, force=True)
-        return {"record": record, "status": result.status, "detail": result.detail, "ip": result.ip}
+        return {
+            "record": record,
+            "status": result.status,
+            "detail": notify.safe_error(result.detail, config),
+            "ip": result.ip,
+        }
 
     @app.post("/api/v1/dns/sync")
     def sync_all_dns(request: Request, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -2393,14 +2452,7 @@ def register(app: FastAPI) -> None:
                 raise ValueError("巡检起始秒应在 0–59 之间")
             updates["reconcile_offset"] = str(offset)
         if payload.get("public_url") is not None:
-            url = str(payload["public_url"]).strip().rstrip("/")
-            if url:
-                if not url.startswith(("http://", "https://")):
-                    raise ValueError("对外访问地址要以 http:// 或 https:// 开头")
-                # 只做格式校验，不做连通性检查：填错了顶多是探针命令连不上，
-                # 不该因此拦住整张设置表单保存。
-                if len(url) > 200:
-                    raise ValueError("对外访问地址过长")
+            url = _validate_public_url(str(payload["public_url"]))
             updates["public_url"] = url
 
         put_bool("billing_enabled", payload.get("billing_enabled"))
@@ -2452,8 +2504,8 @@ def register(app: FastAPI) -> None:
                 cleaned: list[str] = []
                 seen: set[str] = set()
                 for item in records_payload:
-                    name = str(item or "").strip()
-                    if not name or name.lower() in seen:
+                    name = dns.normalize(str(item or ""))
+                    if not name or name in seen:
                         continue
                     # 和解析层用同一把尺子：不带点的值存进去，ddns.records() 会当它
                     # 不存在，界面显示「未配置」、DDNS 也静默不动，只在日志里留一句。
@@ -2461,19 +2513,20 @@ def register(app: FastAPI) -> None:
                         raise ValueError(
                             f"DDNS 记录名要是完整域名（至少一层点、不带空格）：{name}"
                         )
-                    seen.add(name.lower())
+                    seen.add(name)
                     cleaned.append(name)
                 updates["ddns_records"] = json.dumps(cleaned, ensure_ascii=False)
                 # 兼容单记录时代的字段：默认域名永远等于第一条
                 updates["ddns_record"] = cleaned[0] if cleaned else ""
             else:
-                put_str("ddns_record", ddns_payload.get("record"))
+                if ddns_payload.get("record") is not None:
+                    updates["ddns_record"] = dns.normalize(str(ddns_payload.get("record") or ""))
             put_str("ddns_ttl", ddns_payload.get("ttl"))
             put_bool("ddns_proxied", ddns_payload.get("proxied"))
-            if ddns_payload.get("cf_token"):
-                updates["ddns_cf_token"] = str(ddns_payload["cf_token"])
-            if ddns_payload.get("cf_key"):
-                updates["ddns_cf_key"] = str(ddns_payload["cf_key"])
+            if str(ddns_payload.get("cf_token") or "").strip():
+                updates["ddns_cf_token"] = str(ddns_payload["cf_token"]).strip()
+            if str(ddns_payload.get("cf_key") or "").strip():
+                updates["ddns_cf_key"] = str(ddns_payload["cf_key"]).strip()
 
             providers_payload = ddns_payload.get("providers")
             if isinstance(providers_payload, dict):
@@ -2563,6 +2616,8 @@ def register(app: FastAPI) -> None:
                 if str(before.get(key, "")) != str(value) and key not in SETTING_LABELS_SKIP
             ]
             repo.set_settings(updates)
+            if any(k.startswith("ddns_cf_") or k == "ddns_zone_id" for k in updates):
+                ddns.clear_zone_cache()
             if "ddns_records" in updates:
                 # 记录名列表变了，把表里的行同步一遍（增的补上、删的连绑定一起清掉）
                 dns.sync_registry(repo.get_settings())

@@ -238,8 +238,15 @@ export default function GroupDialog({
     return [emptyRow(), emptyRow()]
   })
   const [picking, setPicking] = useState<number | null>(null)
-  // 组绑定的记录改在这里选：一条域名只归一个组，选项只列还没被占用的
-  const [record, setRecord] = useState(group?.ddns_record?.split('、')[0] ?? '')
+  // 组绑定的记录改在这里选：一条域名只归一个组，选项只列还没被占用的；
+  // 若该组已在 DNS 页绑定了多条域名，默认保持全部绑定不动，避免保存时误解绑其余域名。
+  const KEEP_MULTI_DDNS = '__keep_multi__'
+  const initialRecords = (group?.ddns_record ?? '')
+    .split('、')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  const isMultiBound = initialRecords.length > 1
+  const [record, setRecord] = useState(isMultiBound ? KEEP_MULTI_DDNS : (initialRecords[0] ?? ''))
   const [recordOptions, setRecordOptions] = useState<string[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -706,32 +713,35 @@ export default function GroupDialog({
     }
     setBusy(true)
     try {
+      const payload: Record<string, unknown> = {
+        id: group?.id ?? 0,
+        name,
+        enabled,
+        failover_enabled: failover,
+        cycle,
+        // 组级运行窗口：每天几点开机到几点停机。24:00 是「到午夜」的自然写法，
+        // 库里和接口只认 00:00；终点早于起点表示跨午夜。
+        window_start: cycle === 'month' ? (windowStart === '24:00' ? '00:00' : windowStart || '00:00') : '00:00',
+        window_end: cycle === 'month' ? (windowEnd === '24:00' ? '00:00' : windowEnd || '00:00') : '00:00',
+        members: rows.map((row) => ({
+          server_id: row.server_id,
+          hours: row.hours,
+          // 月模式提交起止日：位置就是用户填的那几天，不再由天数推算，
+          // 所以月中空档才存得住、读回来还是原样
+          start_day: cycle === 'month' ? row.start_day : 0,
+          end_day: cycle === 'month' ? row.end_day : 0,
+          enabled: row.enabled,
+          slot_name: row.slot_name,
+          start_time: cycle === 'month' ? '' : row.start_time,
+          end_time: cycle === 'month' ? '' : row.end_time,
+        })),
+      }
+      if (record !== KEEP_MULTI_DDNS) {
+        payload.ddns_record = record
+      }
       const result = await post<{ id: number; bootstrap?: { error?: string } }>(
         '/api/v1/groups',
-        {
-          id: group?.id ?? 0,
-          name,
-          enabled,
-          failover_enabled: failover,
-          cycle,
-          // 组级运行窗口：每天几点开机到几点停机。24:00 是「到午夜」的自然写法，
-          // 库里和接口只认 00:00；终点早于起点表示跨午夜。
-          window_start: cycle === 'month' ? (windowStart === '24:00' ? '00:00' : windowStart || '00:00') : '00:00',
-          window_end: cycle === 'month' ? (windowEnd === '24:00' ? '00:00' : windowEnd || '00:00') : '00:00',
-          ddns_record: record,
-          members: rows.map((row) => ({
-            server_id: row.server_id,
-            hours: row.hours,
-            // 月模式提交起止日：位置就是用户填的那几天，不再由天数推算，
-            // 所以月中空档才存得住、读回来还是原样
-            start_day: cycle === 'month' ? row.start_day : 0,
-            end_day: cycle === 'month' ? row.end_day : 0,
-            enabled: row.enabled,
-            slot_name: row.slot_name,
-            start_time: cycle === 'month' ? '' : row.start_time,
-            end_time: cycle === 'month' ? '' : row.end_time,
-          })),
-        },
+        payload,
         // 新建组会立刻按排班表整队（等引擎锁 + 开机 + 停待机），普通 20 秒不够
         SLOW_TIMEOUT_MS,
       )
@@ -1383,6 +1393,11 @@ export default function GroupDialog({
           value={record}
           onChange={(event) => setRecord(event.target.value)}
         >
+          {isMultiBound && (
+            <option value={KEEP_MULTI_DDNS}>
+              保持当前 {initialRecords.length} 条域名（{initialRecords.join('、')}）
+            </option>
+          )}
           <option value="">不绑定 —— 换班时不改任何域名</option>
           {recordOptions.map((item) => (
             <option key={item} value={item}>

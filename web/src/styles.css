@@ -3267,15 +3267,6 @@ input[type='number']::-webkit-inner-spin-button {
    但仍用色调而不是实心块，避免和页面顶部的「新建换班组」抢注意力 */
 .group-head .switch-btn {
   margin-right: 5px;
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
-  background: var(--accent-soft);
-  box-shadow: none;
-}
-
-.group-head .switch-btn:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
 /* 距下次换班：挂在状态胶囊后面。秒数每秒跳一次，数字走等宽 + 表格数字，

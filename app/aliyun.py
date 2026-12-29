@@ -1669,18 +1669,21 @@ def switch_instance_stop_charging(account: dict, region: str, instance_id: str) 
     stopped_mode = str(inst.get("StoppedMode") or "")
     if status == "Stopped" and stopped_mode == "StopCharging":
         return "实例已处于节省停机状态，无需操作"
-    if status == "Stopped":
-        start_instance(scoped)
-        deadline = time.time() + 55.0
-        while time.time() < deadline:
-            time.sleep(3.0)
-            info = get_instance(scoped)
-            if info.status == "Running":
-                break
-        else:
-            raise AliyunError("等待实例开机超时（已下发开机指令，请稍后手动执行节省停机）")
-    elif status != "Running":
-        raise AliyunError(f"实例当前状态为 {status}，请待状态稳定后再试")
+    if status == "Running":
+        raise AliyunError("实例当前已处于运行中（Running），已拒绝切换以防误关线上实例")
+    if status != "Stopped":
+        raise AliyunError(f"实例当前状态为 {status}，仅支持对已普通停机的实例执行切换")
+    if stopped_mode != "KeepCharging":
+        raise AliyunError(f"实例当前停机模式为 {stopped_mode or '未知'}，无需切换")
+    start_instance(scoped)
+    deadline = time.time() + 55.0
+    while time.time() < deadline:
+        time.sleep(3.0)
+        info = get_instance(scoped)
+        if info.status == "Running":
+            break
+    else:
+        raise AliyunError("等待实例开机超时（已下发开机指令，请稍后手动执行节省停机）")
     stop_instance(scoped, mode="StopCharging", fallback=False)
     deadline = time.time() + 30.0
     while time.time() < deadline:

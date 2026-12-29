@@ -1790,7 +1790,7 @@ def failover_switch(
                     "均衡故障转移读流量失败 group=%s server=%s: %s", group_id, row.get("id"), exc
                 )
                 row["traffic_used"] = None
-        pick = _least(rows, exclude={int(server_id)})
+        pick = _least(rows, exclude={int(server_id)} | eip.pending_ids())
         if pick is None:
             raise ValueError("组内无其他未超限的可用成员")
         repo.upsert_balance_state(group_id, last_switch_at=0)

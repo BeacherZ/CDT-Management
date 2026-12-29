@@ -29,7 +29,23 @@ from zoneinfo import ZoneInfo
 from . import db, eip, messages, notify, owners, probe, repo, settings
 
 log = logging.getLogger("cdt-management.netprobe")
-_ingest_lock = threading.Lock()
+_locks_guard = threading.Lock()
+_server_locks: dict[int, threading.Lock] = {}
+
+
+def _server_lock(server_id: int) -> threading.Lock:
+    sid = int(server_id)
+    with _locks_guard:
+        lock = _server_locks.get(sid)
+        if lock is None:
+            lock = threading.Lock()
+            _server_locks[sid] = lock
+        return lock
+
+
+def _clean_label(raw: Any, fallback: str) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f\t\r\n]+", " ", str(raw or "")).strip()
+    return (text or fallback)[:24]
 
 DEFAULT_TARGETS: list[dict[str, Any]] = [
     {"id": "sh-ct", "label": "上海电信", "host": "sh-ct-v4.ip.zstaticcdn.com", "port": 80},
@@ -117,10 +133,10 @@ def parse_targets(raw: Any) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
-        label = str(item.get("label") or "").strip() or f"节点 {idx + 1}"
+        label = _clean_label(item.get("label"), f"节点 {idx + 1}")
         tid = str(item.get("id") or f"t{idx + 1}").strip()
         tid = re.sub(r"[^A-Za-z0-9_\-]", "", tid) or f"t{idx + 1}"
-        out.append({"id": tid[:24], "label": label[:24], "host": host, "port": port})
+        out.append({"id": tid[:24], "label": label, "host": host, "port": port})
         if len(out) >= 8:
             break
     return out if out else [dict(item) for item in DEFAULT_TARGETS]
@@ -137,7 +153,7 @@ def validate_targets(items: Any) -> list[dict[str, Any]]:
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError("节点配置格式错误")
-        label = str(item.get("label") or "").strip()
+        label = _clean_label(item.get("label"), f"节点 {idx + 1}")
         host = str(item.get("host") or "").strip()
         port_raw = item.get("port")
         # 也支持用户把 "host:port" 整串贴到 host 框里
@@ -160,7 +176,7 @@ def validate_targets(items: Any) -> list[dict[str, Any]]:
         out.append(
             {
                 "id": tid[:24],
-                "label": (label or f"节点 {idx + 1}")[:24],
+                "label": label,
                 "host": host,
                 "port": port,
             }
@@ -235,7 +251,16 @@ def save_config(payload: dict[str, Any]) -> dict[str, Any]:
         updates["netprobe_keep_old_eip"] = "1" if payload.get("keep_old_eip") else "0"
 
     if updates:
+        prev_targets = repo.get_setting("netprobe_targets", "") or ""
         repo.set_settings(updates)
+        # 更换探活目标后重置各实例的连续失败计数，避免基于已作废目标继续累加误触发处置
+        if "netprobe_targets" in updates and updates["netprobe_targets"] != prev_targets:
+            db.execute(
+                "UPDATE net_probe_state SET fail_streak=0, first_fail_at=0, "
+                "state=CASE WHEN state IN ('suspected','blocked') THEN 'idle' ELSE state END, "
+                "updated_at=?",
+                (int(time.time()),),
+            )
     return config_view()
 
 
@@ -321,6 +346,13 @@ def _save_row(row: dict[str, Any]) -> None:
     )
 
 
+def _ensure_row(server_id: int, now: int) -> None:
+    db.execute(
+        "INSERT OR IGNORE INTO net_probe_state(server_id, updated_at) VALUES (?, ?)",
+        (int(server_id), int(now)),
+    )
+
+
 def note_heartbeat(
     server_id: int,
     *,
@@ -329,56 +361,70 @@ def note_heartbeat(
 ) -> None:
     """记录该实例上报探针脚本是否具备反向探针能力（1=新版支持，-1=旧版仅上报流量）。
 
-    在每次 /api/v1/probe/report 心跳调用，只在能力值变化时写库，既零开销又能
-    100% 精准区分「老脚本待重装」与「新脚本刚开开关、正在等下一次 60 秒心跳」。
+    只更新 script_cap 单列并受按实例分片锁保护，绝不覆写 daily_eip_count / last_action_at。
     """
     target = 1 if capable else -1
-    row = _get_row(server_id)
-    if int(row.get("script_cap") or 0) == target:
-        return
-    row["script_cap"] = target
-    row["updated_at"] = int(now_ts if now_ts is not None else time.time())
-    _save_row(row)
+    now = int(now_ts if now_ts is not None else time.time())
+    with _server_lock(server_id):
+        row = _get_row(server_id)
+        if int(row.get("script_cap") or 0) == target:
+            return
+        _ensure_row(server_id, now)
+        db.execute(
+            "UPDATE net_probe_state SET script_cap=?, updated_at=? WHERE server_id=?",
+            (target, now, int(server_id)),
+        )
 
 
 def set_server_enabled(server_id: int, enabled: bool) -> dict[str, Any]:
     """切换单台实例是否开启反向探针（默认关闭，需逐台开启）。"""
     if repo.get_server(server_id) is None:
         raise ValueError("实例不存在")
-    row = _get_row(server_id)
-    row["enabled"] = 1 if enabled else 0
-    if not enabled:
-        row["state"] = "idle"
-        row["fail_streak"] = 0
-        row["first_fail_at"] = 0
-    row["updated_at"] = int(time.time())
-    _save_row(row)
-    return {"server_id": int(server_id), "server_enabled": bool(row["enabled"])}
+    now = int(time.time())
+    with _server_lock(server_id):
+        _ensure_row(server_id, now)
+        if enabled:
+            # 重新开启时清零旧 checked_at/results_json，让运行中实例自然进入「等待上报」而非误显已停机/超时
+            db.execute(
+                "UPDATE net_probe_state SET enabled=1, state='idle', fail_streak=0, first_fail_at=0, "
+                "checked_at=0, results_json='[]', updated_at=? WHERE server_id=?",
+                (now, int(server_id)),
+            )
+        else:
+            db.execute(
+                "UPDATE net_probe_state SET enabled=0, state='idle', fail_streak=0, first_fail_at=0, "
+                "updated_at=? WHERE server_id=?",
+                (now, int(server_id)),
+            )
+    return {"server_id": int(server_id), "server_enabled": bool(enabled)}
 
 
 def set_server_auto_heal(server_id: int, enabled: bool) -> dict[str, Any]:
     if repo.get_server(server_id) is None:
         raise ValueError("实例不存在")
-    row = _get_row(server_id)
-    row["auto_heal"] = 1 if enabled else 0
-    row["updated_at"] = int(time.time())
-    _save_row(row)
-    return {"server_id": int(server_id), "auto_heal": bool(row["auto_heal"])}
+    now = int(time.time())
+    with _server_lock(server_id):
+        _ensure_row(server_id, now)
+        db.execute(
+            "UPDATE net_probe_state SET auto_heal=?, updated_at=? WHERE server_id=?",
+            (1 if enabled else 0, now, int(server_id)),
+        )
+    return {"server_id": int(server_id), "auto_heal": bool(enabled)}
 
 
 def reset_server_state(server_id: int) -> dict[str, Any]:
-    """手动清零该实例的连续阻断计数与冷却状态。"""
+    """手动清零该实例的连续阻断计数与冷却状态（保留 daily_eip_count 防绕过熔断，清 checked_at 使其自然等下次上报）。"""
     if repo.get_server(server_id) is None:
         raise ValueError("实例不存在")
-    row = _get_row(server_id)
-    row["state"] = "idle"
-    row["fail_streak"] = 0
-    row["first_fail_at"] = 0
-    row["last_alert_at"] = 0
-    row["last_action_at"] = 0
-    row["last_action_note"] = "已手动重置状态"
-    row["updated_at"] = int(time.time())
-    _save_row(row)
+    now = int(time.time())
+    with _server_lock(server_id):
+        _ensure_row(server_id, now)
+        db.execute(
+            "UPDATE net_probe_state SET state='idle', fail_streak=0, first_fail_at=0, "
+            "checked_at=0, results_json='[]', last_alert_at=0, last_action_at=0, "
+            "last_action_note='已手动重置状态', updated_at=? WHERE server_id=?",
+            (now, int(server_id)),
+        )
     return {"ok": True}
 
 
@@ -537,101 +583,162 @@ def _notify_block(
     repo.finish_event(event_id, "done")
 
 
-def _try_failover(server_id: int) -> tuple[bool, str]:
-    """尝试对所在换班组/均衡组执行一次组内故障转移。
+def _dispatch_notify(
+    cfg_raw: dict[str, str],
+    server: dict[str, Any],
+    targets: list[dict[str, Any]],
+    *,
+    title: str,
+    summary: str,
+    action_note: str = "",
+    streak: int = 0,
+    recovered: bool = False,
+    level: str = "warning",
+) -> None:
+    """在锁外发送事件与通知；生产环境放到后台线程避免外部 HTTP/SMTP 超时阻塞 60s 心跳。"""
+    if settings.DRY_RUN:
+        _notify_block(
+            cfg_raw, server, targets,
+            title=title, summary=summary, action_note=action_note,
+            streak=streak, recovered=recovered, level=level,
+        )
+        return
+    threading.Thread(
+        target=_notify_block,
+        args=(cfg_raw, server, targets),
+        kwargs={
+            "title": title,
+            "summary": summary,
+            "action_note": action_note,
+            "streak": streak,
+            "recovered": recovered,
+            "level": level,
+        },
+        name=f"netprobe-notify-{server.get('id')}",
+        daemon=True,
+    ).start()
 
-    实际切换放到后台线程执行（DRY_RUN 下同步以便测试），避免阻塞 /api/v1/probe/report
-    导致探针脚本 25 秒 curl 超时。
-    """
+
+def _execute_failover(
+    cfg_raw: dict[str, str],
+    server: dict[str, Any],
+    targets: list[dict[str, Any]],
+    *,
+    detail_prefix: str,
+    streak: int,
+) -> None:
+    """实际执行组内故障转移，并按真实成败落盘 note 与发送通知（绝不先报成功、后台静默失败）。"""
     from . import balance
     from .shift import engine
 
-    owner = owners.managed_map().get(server_id)
-    if not owner or not owner.get("active"):
-        return False, "实例未加入启用的换班组或均衡组，已退回仅告警"
-    kind = str(owner.get("kind") or "")
-    gid = int(owner.get("group_id") or 0)
-    gname = str(owner.get("name") or f"#{gid}")
-    if kind == "group" and gid:
-        if server_id in eip.pending_ids():
-            return False, "该实例正在更换 IP，暂缓组内故障转移"
-        if settings.DRY_RUN:
-            try:
-                engine.failover_switch(gid, server_id, reason="netprobe")
-                return True, f"已自动触发换班组「{gname}」组内故障转移"
-            except Exception as exc:  # noqa: BLE001
-                return False, f"组内故障转移失败（{exc}），已退回仅告警"
-
-        def _run_shift_failover() -> None:
-            try:
-                engine.failover_switch(gid, server_id, reason="netprobe")
-            except Exception as exc:  # noqa: BLE001
-                log.warning("反向探针后台触发换班组故障转移失败 group=%s: %s", gid, exc)
-
-        threading.Thread(
-            target=_run_shift_failover,
-            name=f"netprobe-failover-g{gid}",
-            daemon=True,
-        ).start()
-        return True, f"已自动触发换班组「{gname}」组内故障转移"
-    if kind == "balance" and gid:
-        if not owner.get("duty"):
-            return False, "实例当前非当班，无需故障转移"
-        if server_id in eip.pending_ids():
-            return False, "该实例正在更换 IP，暂缓组内故障转移"
-        if settings.DRY_RUN:
-            try:
-                balance.failover_switch(gid, server_id, reason="netprobe")
-                return True, f"已自动触发均衡组「{gname}」组内故障转移"
-            except Exception as exc:  # noqa: BLE001
-                return False, f"组内故障转移失败（{exc}），已退回仅告警"
-
-        def _run_bal_failover() -> None:
-            try:
-                balance.failover_switch(gid, server_id, reason="netprobe")
-            except Exception as exc:  # noqa: BLE001
-                log.warning("反向探针后台触发均衡组故障转移失败 group=%s: %s", gid, exc)
-
-        threading.Thread(
-            target=_run_bal_failover,
-            name=f"netprobe-failover-b{gid}",
-            daemon=True,
-        ).start()
-        return True, f"已自动触发均衡组「{gname}」组内故障转移"
-    return False, "单机保活无备用机可切，已退回仅告警"
-
-
-def _try_replace_eip(
-    server: dict[str, Any], cfg: dict[str, Any], row: dict[str, Any], today: str
-) -> tuple[bool, str]:
-    """慎重触发 4 步无损换 IP：执行全部 5 道安全护栏后再入队。"""
     server_id = int(server["id"])
-    # 护栏 1：每日熔断上限
-    used_today = int(row.get("daily_eip_count") or 0) if row.get("daily_eip_day") == today else 0
-    cap = int(cfg["daily_eip_cap"])
-    if used_today >= cap:
-        return False, f"已达单机每日自动换 IP 上限（{used_today}/{cap} 次），今日熔断改为仅告警"
-    # 护栏 2：检查换 IP 队列与未释放旧 IP
-    if server_id in eip.pending_ids():
-        return False, "该实例已有换 IP 任务在执行中，跳过重复触发"
-    preview = eip.preview(server_id, force=True)
-    if preview.get("problem") or not preview.get("confirmation") or not preview.get("old_ip"):
-        reason = str(preview.get("problem") or "无法确认当前 EIP 配置")
-        return False, f"换 IP 预检未通过（{reason}），已退回仅告警"
-    try:
-        eip.enqueue(
-            server_id,
-            uuid.uuid4().hex,
-            str(preview["old_ip"]),
-            str(preview["confirmation"]),
-            keep_old=bool(cfg["keep_old_eip"]),
-        )
-    except Exception as exc:  # noqa: BLE001
-        return False, f"自动换 IP 入队失败（{exc}），已退回仅告警"
+    owner = owners.managed_map().get(server_id)
+    ok_act = False
+    act_note = "单机保活无备用机可切，已退回仅告警"
+    if not owner or not owner.get("active"):
+        act_note = "实例未加入启用的换班组或均衡组，已退回仅告警"
+    else:
+        kind = str(owner.get("kind") or "")
+        gid = int(owner.get("group_id") or 0)
+        gname = str(owner.get("name") or f"#{gid}")
+        if kind in ("group", "balance") and gid:
+            if not owner.get("duty"):
+                act_note = "实例当前非当班，无需故障转移"
+            elif server_id in eip.pending_ids():
+                act_note = "该实例正在更换 IP，暂缓组内故障转移"
+            else:
+                try:
+                    with eip.shared():
+                        if kind == "group":
+                            engine.failover_switch(gid, server_id, reason="netprobe")
+                            ok_act = True
+                            act_note = f"已自动触发换班组「{gname}」组内故障转移"
+                        else:
+                            balance.failover_switch(gid, server_id, reason="netprobe")
+                            ok_act = True
+                            act_note = f"已自动触发均衡组「{gname}」组内故障转移"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("反向探针触发组内故障转移失败 kind=%s group=%s: %s", kind, gid, exc)
+                    act_note = f"组内故障转移失败（{exc}），已退回仅告警"
 
-    row["daily_eip_day"] = today
-    row["daily_eip_count"] = used_today + 1
-    return True, f"已自动触发无损换 IP（旧 IP {preview['old_ip']}，今日第 {used_today + 1}/{cap} 次）"
+    note = f"{detail_prefix}；{act_note}"
+    with _server_lock(server_id):
+        db.execute(
+            "UPDATE net_probe_state SET last_action_note=?, updated_at=? WHERE server_id=?",
+            (note, int(time.time()), server_id),
+        )
+    _notify_block(
+        cfg_raw,
+        server,
+        targets,
+        title="三网阻断，已故障转移" if ok_act else "三网阻断（故障转移失败，仅告警）",
+        summary=note,
+        action_note=act_note,
+        streak=streak,
+        level="warning" if ok_act else "error",
+    )
+
+
+def _execute_replace_eip(
+    cfg_raw: dict[str, str],
+    cfg: dict[str, Any],
+    server: dict[str, Any],
+    targets: list[dict[str, Any]],
+    *,
+    today: str,
+    used_before: int,
+    cap: int,
+    detail_prefix: str,
+    streak: int,
+) -> None:
+    """在锁外执行 eip.preview + eip.enqueue；失败时回退预占的 daily_eip_count 并推送准确告警。"""
+    server_id = int(server["id"])
+    ok_act = False
+    try:
+        if server_id in eip.pending_ids():
+            act_note = "该实例已有换 IP 任务在执行中，跳过重复触发"
+        else:
+            preview = eip.preview(server_id, force=True)
+            if preview.get("problem") or not preview.get("confirmation") or not preview.get("old_ip"):
+                reason = str(preview.get("problem") or "无法确认当前 EIP 配置")
+                act_note = f"换 IP 预检未通过（{reason}），已退回仅告警"
+            else:
+                eip.enqueue(
+                    server_id,
+                    uuid.uuid4().hex,
+                    str(preview["old_ip"]),
+                    str(preview["confirmation"]),
+                    keep_old=bool(cfg["keep_old_eip"]),
+                )
+                ok_act = True
+                act_note = f"已自动触发无损换 IP（旧 IP {preview['old_ip']}，今日第 {used_before + 1}/{cap} 次）"
+    except Exception as exc:  # noqa: BLE001
+        act_note = f"自动换 IP 入队失败（{exc}），已退回仅告警"
+
+    note = f"{detail_prefix}；{act_note}"
+    with _server_lock(server_id):
+        if ok_act:
+            db.execute(
+                "UPDATE net_probe_state SET last_action_note=?, updated_at=? WHERE server_id=?",
+                (note, int(time.time()), server_id),
+            )
+        else:
+            # 预检/入队未成功，回退刚才预占的每日次数
+            db.execute(
+                "UPDATE net_probe_state SET daily_eip_count=CASE WHEN daily_eip_day=? AND daily_eip_count>0 "
+                "THEN daily_eip_count-1 ELSE daily_eip_count END, last_action_note=?, updated_at=? WHERE server_id=?",
+                (today, note, int(time.time()), server_id),
+            )
+    _notify_block(
+        cfg_raw,
+        server,
+        targets,
+        title="三网阻断，已自动换 IP" if ok_act else "三网阻断（未换 IP）",
+        summary=note,
+        action_note=act_note,
+        streak=streak,
+        level="warning" if ok_act else "error",
+    )
 
 
 def ingest(
@@ -640,7 +747,11 @@ def ingest(
     config: dict[str, str] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """接收探针脚本上报的 TCP 三网探测结果，推进逐级确认状态机。"""
+    """接收探针脚本上报的 TCP 三网探测结果，推进逐级确认状态机。
+
+    锁粒度按 server_id 分片，且所有外部 RPC（eip.preview/failover）与通知均在锁外执行，
+    避免任一实例触发阻断时拖慢全服 vnstat 流量心跳。
+    """
     cfg_raw = config if config is not None else repo.get_settings()
     cfg = config_view(cfg_raw)
     if not cfg["enabled"] or not isinstance(net_data, dict):
@@ -650,10 +761,69 @@ def ingest(
     if not targets:
         return {"accepted": False}
 
+    # 若脚本刚切换过目标、上报内容与当前配置的目标集完全无交集，忽略旧目标结果并让回执带回新目标
+    configured_pairs = {(str(t["host"]).lower(), int(t["port"])) for t in cfg["targets"]}
+    reported_pairs = {(str(t["host"]).lower(), int(t["port"])) for t in targets}
+    if configured_pairs and reported_pairs.isdisjoint(configured_pairs):
+        return {"accepted": False, "reason": "stale_targets"}
+
     now = int(now_ts if now_ts is not None else time.time())
     server_id = int(server["id"])
-    with _ingest_lock:
-        return _ingest_locked(server, net_data, cfg_raw, cfg, targets, now, server_id)
+    with _server_lock(server_id):
+        result, deferred = _ingest_locked(server, net_data, cfg_raw, cfg, targets, now, server_id)
+
+    if deferred is not None:
+        kind = deferred["kind"]
+        if kind == "notify":
+            _dispatch_notify(
+                cfg_raw, server, targets,
+                title=deferred["title"],
+                summary=deferred["summary"],
+                action_note=deferred.get("action_note", ""),
+                streak=deferred.get("streak", 0),
+                recovered=deferred.get("recovered", False),
+                level=deferred.get("level", "warning"),
+            )
+        elif kind == "failover":
+            if settings.DRY_RUN:
+                _execute_failover(
+                    cfg_raw, server, targets,
+                    detail_prefix=deferred["detail_prefix"],
+                    streak=deferred["streak"],
+                )
+            else:
+                threading.Thread(
+                    target=_execute_failover,
+                    args=(cfg_raw, server, targets),
+                    kwargs={"detail_prefix": deferred["detail_prefix"], "streak": deferred["streak"]},
+                    name=f"netprobe-failover-{server_id}",
+                    daemon=True,
+                ).start()
+        elif kind == "replace_eip":
+            if settings.DRY_RUN:
+                _execute_replace_eip(
+                    cfg_raw, cfg, server, targets,
+                    today=deferred["today"],
+                    used_before=deferred["used_before"],
+                    cap=deferred["cap"],
+                    detail_prefix=deferred["detail_prefix"],
+                    streak=deferred["streak"],
+                )
+            else:
+                threading.Thread(
+                    target=_execute_replace_eip,
+                    args=(cfg_raw, cfg, server, targets),
+                    kwargs={
+                        "today": deferred["today"],
+                        "used_before": deferred["used_before"],
+                        "cap": deferred["cap"],
+                        "detail_prefix": deferred["detail_prefix"],
+                        "streak": deferred["streak"],
+                    },
+                    name=f"netprobe-eip-{server_id}",
+                    daemon=True,
+                ).start()
+    return result
 
 
 def _ingest_locked(
@@ -664,15 +834,14 @@ def _ingest_locked(
     targets: list[dict[str, Any]],
     now: int,
     server_id: int,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     row = _get_row(server_id)
     if not bool(row.get("enabled", 0)):
-        return {"accepted": False}
+        return {"accepted": False}, None
     prev_state = str(row.get("state") or "idle")
     prev_checked = int(row.get("checked_at") or 0)
     was_blocked = prev_state == "blocked" or (
-        prev_state == "local_down"
-        and int(row.get("last_alert_at") or 0) > 0
+        int(row.get("last_alert_at") or 0) > 0
         and int(row.get("fail_streak") or 0) >= int(cfg["confirm_rounds"])
     )
 
@@ -694,18 +863,17 @@ def _ingest_locked(
         row["fail_streak"] = 0
         row["first_fail_at"] = 0
         _save_row(row)
+        deferred = None
         if was_blocked:
             ok_names = "、".join(t["label"] for t in targets if t["ok"])
-            _notify_block(
-                cfg_raw,
-                server,
-                targets,
-                title="反向探针已恢复",
-                summary=f"国内节点已恢复联通（{ok_names}）",
-                recovered=True,
-                level="info",
-            )
-        return {"accepted": True, "state": new_state, "fail_streak": 0}
+            deferred = {
+                "kind": "notify",
+                "title": "反向探针已恢复",
+                "summary": f"国内节点已恢复联通（{ok_names}）",
+                "recovered": True,
+                "level": "info",
+            }
+        return {"accepted": True, "state": new_state, "fail_streak": 0}, deferred
 
     # ---- 分支 B：全部国内节点失败 → 逐级验证防误判 ----
     # 护栏：本机海外基准也不通，说明是 VPS 自身断网/网卡异常，绝不当作被墙
@@ -714,28 +882,31 @@ def _ingest_locked(
         row["state"] = "local_down"
         row["last_action_note"] = "海外基准节点同时不通，判定为本机网络异常（非 IP 被墙），不触发处置"
         _save_row(row)
-        return {"accepted": True, "state": "local_down", "fail_streak": int(row["fail_streak"])}
+        return {"accepted": True, "state": "local_down", "fail_streak": int(row["fail_streak"])}, None
 
-    # 实例不在 Running 或没有公网 IP 或正在换 IP：不累积阻断计数
+    # 实例不在 Running 或没有公网 IP：不累积阻断计数
     if str(server.get("instance_status") or "") not in ("Running", "") or not str(server.get("public_ip") or "").strip():
         row["checked_at"] = now
         row["state"] = "idle"
         row["fail_streak"] = 0
         row["first_fail_at"] = 0
         _save_row(row)
-        return {"accepted": True, "state": "idle", "fail_streak": 0}
+        return {"accepted": True, "state": "idle", "fail_streak": 0}, None
 
     if server_id in eip.pending_ids():
         row["checked_at"] = now
-        row["state"] = "suspected"
+        # 换 IP 期间保留原有 blocked 状态（不降级为 suspected），确保新 IP 联通后正常发出恢复通知
+        row["state"] = "blocked" if prev_state == "blocked" else "suspected"
         row["last_action_note"] = "正在更换公网 IP，暂缓阻断计数"
         _save_row(row)
-        return {"accepted": True, "state": "suspected", "fail_streak": int(row["fail_streak"])}
+        return {"accepted": True, "state": row["state"], "fail_streak": int(row["fail_streak"])}, None
 
-    # 跨轮间隔保护：距上次有效失败不足 40 秒不叠加轮数，也不前推 checked_at（免得把下一轮 60s 正常上报挤进 40s 窗）
+    # 跨轮间隔保护：
+    # - 距上次有效失败超过 _STALE_AFTER（5 分钟）说明是孤立新故障，重置 streak=1 防止跨天残留凑满确认；
+    # - 距上次不足 _MIN_ROUND_GAP_SEC（40 秒）不叠加轮数，也不前推 checked_at。
     streak = int(row.get("fail_streak") or 0)
     first_fail = int(row.get("first_fail_at") or 0)
-    if streak == 0:
+    if streak == 0 or (prev_checked > 0 and now - prev_checked > _STALE_AFTER):
         streak = 1
         first_fail = now
         row["checked_at"] = now
@@ -753,7 +924,7 @@ def _ingest_locked(
         row["state"] = "suspected"
         row["last_action_note"] = f"全部 {total_count} 个国内节点不通，逐级复核中（第 {streak}/{need_rounds} 轮）"
         _save_row(row)
-        return {"accepted": True, "state": "suspected", "fail_streak": streak}
+        return {"accepted": True, "state": "suspected", "fail_streak": streak}, None
 
     # ---- 已通过全部多级验证：升级为 blocked ----
     row["state"] = "blocked"
@@ -765,7 +936,7 @@ def _ingest_locked(
         left_min = max(1, (cooldown_sec - (now - last_action) + 59) // 60)
         row["last_action_note"] = f"确认三网全断（第 {streak} 轮），处于冷却期（约 {left_min} 分钟后可再次处置）"
         _save_row(row)
-        return {"accepted": True, "state": "blocked", "fail_streak": streak}
+        return {"accepted": True, "state": "blocked", "fail_streak": streak}, None
 
     action = cfg["action"]
     auto_heal_allowed = bool(row.get("auto_heal", 1))
@@ -773,6 +944,8 @@ def _ingest_locked(
     detail_prefix = f"连续 {streak} 轮全部 {total_count} 个国内节点 TCP 不可达（海外基准正常）"
 
     if action == "replace_eip" and auto_heal_allowed:
+        used_today = int(row.get("daily_eip_count") or 0) if row.get("daily_eip_day") == today else 0
+        cap = int(cfg["daily_eip_cap"])
         if total_count < 2:
             act_note = "配置的目标不足 2 个，为防误判已禁止自动换 IP，改为仅告警"
             note = f"{detail_prefix}；{act_note}"
@@ -780,35 +953,54 @@ def _ingest_locked(
             row["last_action_at"] = now
             row["last_action_note"] = note
             _save_row(row)
-            _notify_block(
-                cfg_raw, server, targets,
-                title="三网阻断（仅告警）", summary=note, action_note=act_note, streak=streak, level="warning",
-            )
-        else:
-            ok_act, act_note = _try_replace_eip(server, cfg, row, today)
+            return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
+                "kind": "notify",
+                "title": "三网阻断（仅告警）",
+                "summary": note,
+                "action_note": act_note,
+                "streak": streak,
+                "level": "warning",
+            }
+        if used_today >= cap:
+            act_note = f"已达单机每日自动换 IP 上限（{used_today}/{cap} 次），今日熔断改为仅告警"
             note = f"{detail_prefix}；{act_note}"
             row["last_alert_at"] = now
             row["last_action_at"] = now
             row["last_action_note"] = note
             _save_row(row)
-            _notify_block(
-                cfg_raw, server, targets,
-                title="三网阻断，已自动换 IP" if ok_act else "三网阻断（未换 IP）",
-                summary=note, action_note=act_note, streak=streak,
-                level="error" if not ok_act else "warning",
-            )
-    elif action == "failover" and auto_heal_allowed:
-        ok_act, act_note = _try_failover(server_id)
-        note = f"{detail_prefix}；{act_note}"
+            return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
+                "kind": "notify",
+                "title": "三网阻断（未换 IP）",
+                "summary": note,
+                "action_note": act_note,
+                "streak": streak,
+                "level": "error",
+            }
+        # 锁内先预占冷却与当日次数，避免并发请求穿透熔断；真正 RPC 放锁外执行，失败自动回退计数
+        row["daily_eip_day"] = today
+        row["daily_eip_count"] = used_today + 1
         row["last_alert_at"] = now
         row["last_action_at"] = now
-        row["last_action_note"] = note
+        row["last_action_note"] = f"{detail_prefix}；正在执行换 IP 预检…"
         _save_row(row)
-        _notify_block(
-            cfg_raw, server, targets,
-            title="三网阻断，已故障转移" if ok_act else "三网阻断（仅告警）",
-            summary=note, action_note=act_note, streak=streak, level="warning",
-        )
+        return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
+            "kind": "replace_eip",
+            "today": today,
+            "used_before": used_today,
+            "cap": cap,
+            "detail_prefix": detail_prefix,
+            "streak": streak,
+        }
+    elif action == "failover" and auto_heal_allowed:
+        row["last_alert_at"] = now
+        row["last_action_at"] = now
+        row["last_action_note"] = f"{detail_prefix}；正在尝试组内故障转移…"
+        _save_row(row)
+        return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
+            "kind": "failover",
+            "detail_prefix": detail_prefix,
+            "streak": streak,
+        }
     else:
         act_note = "未开启本机自动处置，仅推送告警" if (action != "alert" and not auto_heal_allowed) else "当前策略为仅告警，请视情况手动换 IP 或切班"
         note = f"{detail_prefix}；{act_note}"
@@ -816,12 +1008,14 @@ def _ingest_locked(
         row["last_action_at"] = now
         row["last_action_note"] = note
         _save_row(row)
-        _notify_block(
-            cfg_raw, server, targets,
-            title="三网阻断（仅告警）", summary=note, action_note=act_note, streak=streak, level="warning",
-        )
-
-    return {"accepted": True, "state": "blocked", "fail_streak": streak}
+        return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
+            "kind": "notify",
+            "title": "三网阻断（仅告警）",
+            "summary": note,
+            "action_note": act_note,
+            "streak": streak,
+            "level": "warning",
+        }
 
 
 def describe_server(
