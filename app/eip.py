@@ -100,8 +100,40 @@ def _public(job: dict[str, Any]) -> dict[str, Any]:
         "old_kept": kept,
         "can_rollback": kept and bool(data.get("new_id")),
         "can_release_old": kept and bool(data.get("old_id")),
+        "awaiting_netprobe": bool(data.get("awaiting_netprobe")),
         "stage": job["stage"],
     }
+
+
+def _is_eip_running(event: dict[str, Any] | None) -> bool:
+    """事件是否仍处于换/退/释主流程中（排除已切入反向探针复核等待的事件）。"""
+    return bool(
+        event
+        and event.get("status") == "running"
+        and event.get("pending_kind") != "eip_netprobe"
+    )
+
+
+def _should_await_netprobe(job: dict[str, Any], config: dict[str, str], success: bool) -> bool:
+    """仅在「换 IP / 回退 IP 成功」且该运行中实例已启用反向探针时，事件继续转圈等首次心跳。"""
+    if not success:
+        return False
+    data = job["data"]
+    if str(data.get("action") or "") == "release":
+        return False
+    from . import netprobe
+
+    return netprobe.is_enabled_for_server(int(job["server_id"]), config)
+
+
+def _close_waiting_netprobe_events(server_id: int) -> None:
+    from . import netprobe
+
+    netprobe.close_pending_eip_events(
+        int(server_id),
+        reason="已发起新的 IP 操作，结束本次反向探针复核等待",
+        detail_tag="",
+    )
 
 
 def status(server_id: int, event_id: int = 0) -> dict[str, Any] | None:
@@ -222,6 +254,7 @@ def enqueue(
                 char not in "0123456789abcdef" for char in confirmation
             ):
                 raise ValueError("请刷新页面，从「更换 IP」查询并确认当前 IP 配置")
+            _close_waiting_netprobe_events(server_id)
             event_id = repo.add_event(
                 KIND, messages.ev("更换 IP 进行中", messages.obj_server(server["label"])),
                 "等待执行", server_id=server_id, status="running",
@@ -273,7 +306,7 @@ def _too_many_failures(job: dict[str, Any], config: dict[str, str], warning: str
     事件已经在第一次失败时收尾（如换 IP 成功但旧 IP 释放迟迟失败），不再改标题、
     不再推送，只把任务置 finished 并留一条告警，让用户去控制台手动收尾。
     """
-    if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+    if _is_eip_running(repo.get_event(job["event_id"])):
         _save(job, reason=warning)
         _step(job, warning)
         _finish(job, config, success=False)
@@ -295,7 +328,7 @@ def _too_many_failures(job: dict[str, Any], config: dict[str, str], warning: str
 
 def _step(job: dict[str, Any], detail: str) -> None:
     repo.add_event_progress(job["event_id"], detail)
-    if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+    if _is_eip_running(repo.get_event(job["event_id"])):
         repo.update_event(job["event_id"], detail=detail)
 
 
@@ -462,21 +495,27 @@ def _finish(job: dict[str, Any], config: dict[str, str], *, success: bool, stage
     data = job["data"]
     # 事件可能已经被别处收尾（重启后补跑、重试与正常流程撞上）：那时只把任务落库，
     # 不再改标题、不再推送。否则同一件事会收到两条报告，后到的那条还带着旧结论。
-    if (repo.get_event(job["event_id"]) or {}).get("status") != "running":
+    if not _is_eip_running(repo.get_event(job["event_id"])):
         _save(job, stage)
         return
     title = _event_title(job, success)
     warning = _warnings(data)
     # DDNS 结果同时进事件概览：光写在进度里，事件列表那行看不出解析到底改没改
     detail = _detail(data, success)
+    await_probe = _should_await_netprobe(job, config, success)
     conn = db.connect()
     conn.execute("BEGIN IMMEDIATE")
     try:
         repo.update_event(
             job["event_id"], title=messages.ev(title, messages.obj_server(data["label"])),
             level="warning" if warning else "info" if success else "error",
+            detail=f"{detail} / 反向探针复核中" if (await_probe and detail) else ("反向探针复核中" if await_probe else None),
         )
-        repo.finish_event(job["event_id"], "done" if success else "error", detail)
+        if await_probe:
+            # 保持事件 running 转圈等反向探针首次心跳，但不阻塞 eip_replacements 置 finished
+            repo.retarget_event(job["event_id"], "", "eip_netprobe")
+        else:
+            repo.finish_event(job["event_id"], "done" if success else "error", detail)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -489,7 +528,17 @@ def _finish(job: dict[str, Any], config: dict[str, str], *, success: bool, stage
         _notify(job, title, detail, config, success=success)
     except Exception:  # noqa: BLE001 - 通知出岔子不能把已经换完的 IP 判成失败
         log.exception("EIP 通知发送异常 event=%s", job["event_id"])
-    _save(job, stage, retry_at=int(time.time()) + 300 if stage != "finished" else 0)
+    if await_probe:
+        repo.add_event_progress(
+            job["event_id"],
+            "已切换 IP，等待新 IP 绑定后的下次反向探针心跳复核连通性（约 1 分钟内）",
+        )
+    _save(
+        job,
+        stage,
+        retry_at=int(time.time()) + 300 if stage != "finished" else 0,
+        awaiting_netprobe=await_probe,
+    )
 
 
 def _error(exc: Exception, config: dict[str, str]) -> str:
@@ -1011,8 +1060,8 @@ def _switch(job: dict[str, Any], account: dict) -> None:
         if not _bound(current_new, account) or current_new.get("BandwidthPackageId") != package_id:
             raise ValueError("新 IP 已不在原共享带宽包，停止切换")
         _bandwidth_package(account, current_new)
-    # 新 IP 已确认。重启后继续更新 DDNS 和清理旧 IP。
-    _save(job, "sync_dns", warning="")
+    # 新 IP 已确认。重启后继续更新 DDNS 和清理旧 IP；记录 bound_at 供反向探针识别绑定后的真实心跳。
+    _save(job, "sync_dns", warning="", bound_at=int(time.time()))
 
 
 def _release(account: dict, allocation_id: str) -> None:
@@ -1149,7 +1198,7 @@ def _cleanup(job: dict[str, Any], account: dict, config: dict[str, str]) -> None
         # 它仍挂在原共享带宽包里（未绑定不占带宽），回退时直接绑回去即可。
         _step(job, f"旧 IP {data.get('old_ip')} 已保留（未释放），可在实例上回退或手动释放")
         _save(job, old_kept=True, warning="", summary=f"{data['old_ip']} → {data['new_ip']}（旧 IP 保留未释放）")
-        if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+        if _is_eip_running(repo.get_event(job["event_id"])):
             _finish(job, config, success=True)
         else:
             _save(job, "finished")
@@ -1169,14 +1218,16 @@ def _cleanup(job: dict[str, Any], account: dict, config: dict[str, str]) -> None
             return
         _save(job, retry_at=int(time.time()) + 300, warning=warning)
         _step(job, warning)
-        if event.get("status") == "running":
+        if _is_eip_running(event):
             _finish(job, config, success=success, stage=job["stage"])
         return
     _save(job, warning="", released=allocation_id)
-    if event.get("status") == "running":
+    if _is_eip_running(event):
         _finish(job, config, success=success)
     else:
         detail = " / ".join(filter(None, (_detail(data, success), f"{label}已自动释放")))
+        if event.get("status") == "running" and event.get("pending_kind") == "eip_netprobe":
+            detail = f"{detail} / 反向探针复核中" if detail else "反向探针复核中"
         level = "warning" if _warnings(data) else "info" if success else "error"
         repo.update_event(job["event_id"], level=level, detail=detail)
         _save(job, "finished")
@@ -1217,6 +1268,7 @@ def _start_action(server_id: int, stage: str, title: str) -> dict[str, Any]:
     conn = db.connect()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        _close_waiting_netprobe_events(server_id)
         event_id = repo.add_event(
             KIND, messages.ev(title, messages.obj_server(server["label"])), "等待执行",
             server_id=server_id, status="running",
@@ -1281,7 +1333,7 @@ def _rollback_kept(job: dict[str, Any], account: dict, config: dict[str, str]) -
     # 不继承上一次更换时那份（那批是「改到新 IP」的结果，跟这次方向相反）。
     # dns_changed 同理要清空，否则概览会拿上一轮「改到新 IP」的记录说「已更新」。
     outcomes: dict[str, str] = {}
-    _save(job, dns_changed=[])
+    _save(job, dns_changed=[], bound_at=int(time.time()))
     for record in data.get("records", []):
         if record["name"] not in data.get("attempted", []):
             continue
@@ -1318,11 +1370,11 @@ def _rollback_cleanup(job: dict[str, Any], account: dict, config: dict[str, str]
                 return
             _save(job, retry_at=int(time.time()) + 300, warning=warning, old_kept=False)
             _step(job, warning)
-            if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+            if _is_eip_running(repo.get_event(job["event_id"])):
                 _finish(job, config, success=True, stage=job["stage"])
             return
     _save(job, warning="", old_kept=False, released=new_id)
-    if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+    if _is_eip_running(repo.get_event(job["event_id"])):
         _finish(job, config, success=True)
     else:
         _save(job, "finished")
@@ -1343,7 +1395,7 @@ def _release_kept(job: dict[str, Any], account: dict, config: dict[str, str]) ->
         _release(account, old_id)
         _step(job, f"旧 IP 已释放（{old_id}），本次更换已结束")
     _save(job, warning="", old_kept=False, released=old_id, summary=f"已释放旧 IP {old_ip}")
-    if (repo.get_event(job["event_id"]) or {}).get("status") == "running":
+    if _is_eip_running(repo.get_event(job["event_id"])):
         _finish(job, config, success=True)
     else:
         _save(job, "finished")

@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { APIError, SLOW_TIMEOUT_MS, api, del, post } from './api'
+import { syncRegions } from './regions'
 import type {
   BalanceGroup,
   InitStatus,
@@ -214,6 +215,7 @@ export default function App() {
       throw error
     }
     if (seq >= overviewSeq.current) {
+      syncRegions(overviewResult.value.regions)
       setOverview(overviewResult.value)
     }
 
@@ -344,6 +346,7 @@ export default function App() {
       void api<Overview>('/api/v1/overview')
         .then((next) => {
           if (seq === overviewSeq.current) {
+            syncRegions(next.regions)
             setOverview(next)
           }
           failedRounds.current = 0

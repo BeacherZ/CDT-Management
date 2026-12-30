@@ -161,6 +161,11 @@ export default function EipActionDialog({ server, action, onClose, onDone }: Pro
             )}
           </div>
         )}
+        {done && !failed && operation.awaiting_netprobe && (
+          <div className="hint">
+            已开启反向探针：事件正在等待首次心跳复核恢复后的 IP 连通性（约 1 分钟内），可前往「模块 → 事件报告」或「模块 → 反向探针」查看。
+          </div>
+        )}
         {operation.warning && (
           <div className="auth-error">
             <TriangleAlert size={14} />

@@ -1,16 +1,11 @@
-import type { SiteType } from './types'
+import type { RegionCatalog, SiteType } from './types'
 
 /**
- * 地域候选。group 只用来在 <select> 里分组显示。
+ * 地域候选与中文翻译表：内置基线 + 后端 DescribeRegions 动态同步热更新。
  *
  * sites 决定这个地域在哪个站点下可选：中国大陆地域只有中国站账号能开，
- * 国际站（alibabacloud.com 注册的账号）选不到。这是两个站点最实际的差别之一。
- *
- * 卡片、列表都从这里取中文名——不要再把 ap-northeast-1 这种 API 代码直接摆给用户看。
- *
- * 这里是「能买到的地域」，用于新建服务器下拉；后端通知的翻译全表见
- * app/messages.py 的 REGION_LABELS，那张表还包含已关停 / 本地地域（只用于翻译老机器）。
- * 新增能买的地域时两处都要加，否则通知和卡片会一个中文一个代码。
+ * 国际站（alibabacloud.com 注册的账号）选不到。
+ * 卡片、列表、下拉均只展示中文名，地域代码仅在鼠标悬停（title）时提示。
  */
 export type RegionOption = {
   value: string
@@ -19,7 +14,7 @@ export type RegionOption = {
   sites: SiteType[]
 }
 
-export const REGIONS: RegionOption[] = [
+const BASELINE_REGIONS: RegionOption[] = [
   { value: 'cn-hangzhou', label: '华东 1（杭州）', group: '中国大陆', sites: ['china'] },
   { value: 'cn-shanghai', label: '华东 2（上海）', group: '中国大陆', sites: ['china'] },
   { value: 'cn-beijing', label: '华北 2（北京）', group: '中国大陆', sites: ['china'] },
@@ -31,28 +26,40 @@ export const REGIONS: RegionOption[] = [
   { value: 'cn-heyuan', label: '华南 2（河源）', group: '中国大陆', sites: ['china'] },
   { value: 'cn-guangzhou', label: '华南 3（广州）', group: '中国大陆', sites: ['china'] },
   { value: 'cn-chengdu', label: '西南 1（成都）', group: '中国大陆', sites: ['china'] },
+  { value: 'cn-zhongwei', label: '西北 2（中卫）', group: '中国大陆', sites: ['china'] },
   { value: 'cn-hongkong', label: '中国香港', group: '港澳与海外', sites: ['china', 'international'] },
   { value: 'ap-southeast-1', label: '新加坡', group: '亚太', sites: ['china', 'international'] },
-  { value: 'ap-southeast-2', label: '澳大利亚（悉尼）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-southeast-3', label: '马来西亚（吉隆坡）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-southeast-5', label: '印度尼西亚（雅加达）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-southeast-6', label: '菲律宾（马尼拉）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-southeast-7', label: '泰国（曼谷）', group: '亚太', sites: ['china', 'international'] },
-  { value: 'ap-southeast-8', label: '马来西亚（柔佛）', group: '亚太', sites: ['international'] },
+  { value: 'ap-southeast-8', label: '马来西亚（柔佛）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-northeast-1', label: '日本（东京）', group: '亚太', sites: ['china', 'international'] },
   { value: 'ap-northeast-2', label: '韩国（首尔）', group: '亚太', sites: ['china', 'international'] },
-  { value: 'ap-south-1', label: '印度（孟买）', group: '亚太', sites: ['china', 'international'] },
   { value: 'us-west-1', label: '美国（硅谷）', group: '北美', sites: ['china', 'international'] },
   { value: 'us-east-1', label: '美国（弗吉尼亚）', group: '北美', sites: ['china', 'international'] },
-  { value: 'na-south-1', label: '墨西哥', group: '北美', sites: ['international'] },
-  { value: 'sa-east-1', label: '巴西（圣保罗）', group: '南美', sites: ['international'] },
+  { value: 'na-south-1', label: '墨西哥', group: '北美', sites: ['china', 'international'] },
+  { value: 'sa-east-1', label: '巴西（圣保罗）', group: '南美', sites: ['china', 'international'] },
   { value: 'eu-west-1', label: '英国（伦敦）', group: '欧洲', sites: ['china', 'international'] },
+  { value: 'eu-west-2', label: '法国（巴黎）', group: '欧洲', sites: ['china', 'international'] },
+  { value: 'eu-west-3', label: '荷兰（阿姆斯特丹）', group: '欧洲', sites: ['china', 'international'] },
   { value: 'eu-central-1', label: '德国（法兰克福）', group: '欧洲', sites: ['china', 'international'] },
   { value: 'me-east-1', label: '阿联酋（迪拜）', group: '中东', sites: ['china', 'international'] },
   { value: 'me-central-1', label: '沙特阿拉伯（利雅得）', group: '中东', sites: ['international'] },
 ]
 
-export const GROUP_ORDER = ['中国大陆', '港澳与海外', '亚太', '北美', '南美', '欧洲', '中东']
+const LEGACY_LABELS: Record<string, string> = {
+  'cn-nanjing': '华东 5（南京-本地地域）',
+  'cn-fuzhou': '华东 6（福州-本地地域）',
+  'cn-wuhan-lr': '华中 1（武汉-本地地域）',
+  'cn-macau': '中国澳门',
+  'ap-southeast-2': '澳大利亚（悉尼）',
+  'ap-south-1': '印度（孟买）',
+}
+
+export let REGIONS: RegionOption[] = [...BASELINE_REGIONS]
+
+export const GROUP_ORDER = ['中国大陆', '港澳与海外', '亚太', '北美', '南美', '欧洲', '中东', '其他海外']
 
 /**
  * 阿里云 CDT 公网流量的免费额度按账号分两个池：中国内地、非中国内地（含中国香港）。
@@ -96,7 +103,36 @@ export function poolName(regionId?: string | null): string {
   return poolOf(regionId).key === 'china' ? '国内包' : '海外包'
 }
 
-const LABELS = new Map(REGIONS.map((region) => [region.value, region.label]))
+let LABELS = new Map<string, string>([
+  ...Object.entries(LEGACY_LABELS),
+  ...BASELINE_REGIONS.map((region) => [region.value, region.label] as const),
+])
+
+/** 同步后端下发的动态地域目录与中文翻译表（随 /api/v1/overview 热更新）。 */
+export function syncRegions(catalog?: RegionCatalog | null): void {
+  if (!catalog) return
+  if (Array.isArray(catalog.items) && catalog.items.length > 0) {
+    REGIONS = catalog.items.map((item) => ({
+      value: item.value,
+      label: item.label,
+      group: item.group,
+      sites: item.sites,
+    }))
+  }
+  const nextLabels = new Map<string, string>([
+    ...Object.entries(LEGACY_LABELS),
+    ...BASELINE_REGIONS.map((region) => [region.value, region.label] as const),
+  ])
+  if (catalog.labels && typeof catalog.labels === 'object') {
+    for (const [k, v] of Object.entries(catalog.labels)) {
+      if (k && v) nextLabels.set(k, v)
+    }
+  }
+  for (const region of REGIONS) {
+    if (region.value && region.label) nextLabels.set(region.value, region.label)
+  }
+  LABELS = nextLabels
+}
 
 /** 地域代码 → 中文名。清单外的代码原样返回，不做猜测。 */
 export function regionLabel(regionId?: string | null): string {

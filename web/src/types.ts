@@ -133,7 +133,7 @@ export type Server = {
     probe_gb: number | null
     last_at: number
   }
-  /** 反向三网探活状态摘要（复用 vnstat 探针心跳） */
+  /** 反向探针状态摘要（复用 vnstat 探针心跳） */
   net_probe?: NetProbeServerSummary
   instance_status: string
   /** 实例设置里选的停机模式：StopCharging 节省停机 / Stop 普通停机 */
@@ -199,6 +199,8 @@ export type EipOperation = {
   old_kept: boolean
   can_rollback: boolean
   can_release_old: boolean
+  /** 换 IP 成功后事件正在等待反向探针首次心跳复核新 IP 联通性 */
+  awaiting_netprobe?: boolean
   stage: string
 }
 
@@ -345,6 +347,19 @@ export type EventItem = {
   finished_at: number
 }
 
+export type RegionCatalogOption = {
+  value: string
+  label: string
+  group: string
+  sites: SiteType[]
+}
+
+export type RegionCatalog = {
+  items: RegionCatalogOption[]
+  labels: Record<string, string>
+  updated_at: number
+}
+
 export type Overview = {
   now: string
   now_ts: number
@@ -354,6 +369,10 @@ export type Overview = {
   today: string
   /** 今天所在月份的天数：一月一轮的平摊、"本月 N 天" 都读它 */
   month_days: number
+  /** 阿里云 CDT 账期本月 1 号 0 点（北京时间 UTC+8）Unix 秒，用于跨月过滤停机实例残留的上月旧流量 */
+  bill_month_start_ts?: number
+  /** 阿里云动态地域目录与中文翻译表（基线 + DescribeRegions 动态同步） */
+  regions?: RegionCatalog
   timezone: string
   version: string
   /** 构建渠道：正式版为空串，dev 镜像为 'dev' */
@@ -623,6 +642,7 @@ export type CostAccount = {
   payg_month_to_date?: number | null
   projected_month: number | null
   waiver_threshold?: number | null
+  payg_waived?: boolean
   projected_payable?: number | null
   /** 跟随全局目标的成员 + 账号其他费用 的合计预测（全局目标按账号级判定） */
   global_pool_projected: number | null
@@ -640,6 +660,8 @@ export type CostDailyCurvePoint = {
   date: string
   is_forecast: boolean
   by_currency: Record<string, number>
+  /** 扣除国际站免单账号按量部分后的实付累计（按币种） */
+  payable_by_currency?: Record<string, number>
 }
 
 export type CostSnapshot = {
@@ -680,6 +702,8 @@ export type TrafficSummary = {
   has_history?: boolean
   period_total_gb?: number
   labels: string[]
+  days?: number[]
+  today_day?: number
   series: {
     server_id: number
     label: string

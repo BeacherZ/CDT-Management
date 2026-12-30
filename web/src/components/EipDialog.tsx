@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { api, post } from '../api'
 import { useMask } from '../privacy'
+import { regionLabel } from '../regions'
 import { clockText } from '../time'
 import type { EipOperation, EipPreview, Server } from '../types'
 import { Modal } from './ui'
@@ -198,6 +199,11 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
             在实例卡片上可以「回退」或「释放」。
           </div>
         )}
+        {done && !failed && operation.awaiting_netprobe && (
+          <div className="hint">
+            已开启反向探针：事件正在等待首次心跳复核新 IP 连通性（约 1 分钟内），可前往「模块 → 事件报告」或「模块 → 反向探针」查看。
+          </div>
+        )}
         {operation.warning && (
           <div className="auth-error">
             <TriangleAlert size={14} />
@@ -314,11 +320,13 @@ export default function EipDialog({ server, onClose, onDone }: Props) {
         <>
           <div className="eip-kv">
             {fields.map(([key, value]) => {
-              const shown = mask.text(value)
+              const isRegion = key === '地域'
+              const shown = isRegion ? regionLabel(value) : mask.text(value)
+              const tip = isRegion ? value : shown
               return (
                 <div className="eip-kv-row" key={key}>
                   <span className="eip-kv-key">{key}</span>
-                  <span className="eip-kv-value" title={shown}>
+                  <span className="eip-kv-value" title={tip}>
                     {shown}
                   </span>
                 </div>

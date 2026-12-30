@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import calendar
+from collections import defaultdict
 import datetime as dt
 import json
 import logging
@@ -97,6 +98,34 @@ def _protected_eip_ids() -> set[str]:
             if val:
                 protected.add(val)
     return protected
+
+
+def _released_resource_ids(protected: set[str]) -> set[str]:
+    """已被面板换 IP / 回退 / 释放旧 IP 或费用排雷明确释放掉的资源 ID，防止当日最后一笔 1 小时尾单被误报。"""
+    active_ips = {
+        str(r["public_ip"] or "").strip()
+        for r in db.query("SELECT public_ip FROM servers WHERE public_ip <> ''")
+    }
+    released: set[str] = set()
+    for row in db.query("SELECT data FROM eip_replacements WHERE stage = 'finished'"):
+        try:
+            data = json.loads(row["data"] or "{}")
+        except Exception:
+            continue
+        old_id = str(data.get("old_id") or "").strip()
+        new_id = str(data.get("new_id") or "").strip()
+        old_ip = str(data.get("old_ip") or "").strip()
+        new_ip = str(data.get("new_ip") or "").strip()
+        if old_id and old_id not in protected and not data.get("old_kept") and old_ip not in active_ips:
+            released.add(old_id)
+        if new_id and new_id not in protected and new_ip not in active_ips:
+            released.add(new_id)
+    prefix = "cost_audit_released:"
+    for row in db.query("SELECT key FROM flags WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)):
+        rid = str(row["key"])[len(prefix):].strip()
+        if rid and rid not in protected:
+            released.add(rid)
+    return released
 
 
 def _extract_bill_regions(rows: list[dict[str, Any]]) -> set[str]:
@@ -631,6 +660,7 @@ def _scan_locked() -> dict[str, Any]:
     all_keys = {k for b in buckets for k in b["keys"]}
     rows_by = cost._window_rows(all_keys, days)
     protected_eips = _protected_eip_ids()
+    released_resources = _released_resource_ids(protected_eips)
     all_servers = repo.list_servers()
     monitored_by_iid = {
         str(s.get("instance_id") or ""): s for s in all_servers if s.get("instance_id")
@@ -707,6 +737,20 @@ def _scan_locked() -> dict[str, Any]:
 
     # 5. 兜底（零额外权限，直接从 BSS 账单发现）：识别 OSS 对象存储（常见于上传自定义镜像后残留文件/Bucket）
     #    及其他本月实际产生扣费但未纳管、且未归入前 4 类的云资源（如缺 EIP 权限时的闲置 EIP、NAT、SLB、未纳管 ECS 等）
+    scanned_regions_by_acct: dict[str, set[str]] = defaultdict(set)
+    for _cred, bkt, reg, _bm, _ba in tasks:
+        scanned_regions_by_acct[bkt["account_key"]].add(reg.lower())
+    failed_checks_by_acct: dict[str, set[str]] = defaultdict(set)
+    for w in warnings:
+        ak = str(w.get("account_key") or "")
+        sc = str(w.get("scope") or "")
+        if "EIP" in sc:
+            failed_checks_by_acct[ak].add("eip")
+        if "云盘" in sc:
+            failed_checks_by_acct[ak].add("disk")
+        if "停机实例" in sc:
+            failed_checks_by_acct[ak].add("ecs")
+
     reported_ids = {(f["account_key"], f["resource_id"]) for f in findings}
     reported_snapshot_regions = {
         (f["account_key"], str(f.get("region_id") or "").lower())
@@ -734,8 +778,17 @@ def _scan_locked() -> dict[str, Any]:
             iid = str(row.get("instance_id") or "").strip()
             pcode = str(row.get("product_code") or "").strip().lower()
             pname = str(row.get("product_name") or "").strip()
-            # 正常 CDT 流量行与共享带宽包属于纳管实例正常通信费用，不作为未纳管孤儿上报
-            if pcode in ("cdt", "cbwp") or "云数据传输" in pname or "共享带宽" in pname:
+            pname_low = pname.lower()
+            # 正常 CDT 流量行与共享带宽包属于纳管实例正常通信费用（兼容国内中文与国际站英文账单），不作为未纳管孤儿上报
+            if (
+                pcode in ("cdt", "cbwp", "cdt_intl", "cbwp_intl")
+                or iid.lower().startswith("cbwp-")
+                or "云数据传输" in pname
+                or "cloud data transfer" in pname_low
+                or "共享带宽" in pname
+                or "shared bandwidth" in pname_low
+                or "bandwidth package" in pname_low
+            ):
                 continue
             key_id = iid or (f"{pcode}-account" if pcode else "")
             if not key_id:
@@ -769,7 +822,8 @@ def _scan_locked() -> dict[str, Any]:
                 continue
             if (acct_key, iid) in reported_ids or (acct_key, iid) in known_active_resources:
                 continue
-            pname = prod_name_map.get((iid, pcode), "")
+            if iid in released_resources:
+                continue
             if (iid, pcode) in is_snap_comp and (acct_key, iid.lower()) in reported_snapshot_regions:
                 continue
             # 只提示仍在最近账单日持续扣费的未纳管项，避免把已释放历史账单当成现存隐患
@@ -781,6 +835,18 @@ def _scan_locked() -> dict[str, Any]:
                 d for d in sorted(dmap)
                 if not (d == today_s and (iid, pcode) in partial_today_comps)
             ]
+            # 实时 EIP / 云盘扫描无报错且仅存在今日零星小时尾单（无完整日账单）→ 已在控制台释放的当日尾单，跳过防误报；
+            # 跨多天持续扣费的异地未纳管 EIP / 云盘，以及运行中未纳管 ECS（i-），一律保留兜底上报。
+            acct_regs = scanned_regions_by_acct.get(acct_key) or set()
+            acct_failed = failed_checks_by_acct.get(acct_key) or set()
+            iid_low = iid.lower()
+            pname = prod_name_map.get((iid, pcode), "")
+            pname_low = pname.lower()
+            if acct_regs and not full_days:
+                if (iid_low.startswith("eip-") or "eip" in pcode or "elastic ip" in pname_low) and "eip" not in acct_failed:
+                    continue
+                if iid_low.startswith("d-") and "disk" not in acct_failed:
+                    continue
             rec_days = (full_days or sorted(dmap))[-7:]
             daily = (sum(dmap[d] for d in rec_days) / len(rec_days)) if rec_days else 0.0
             monthly = round(daily * month_days, 4)
@@ -792,6 +858,7 @@ def _scan_locked() -> dict[str, Any]:
                 or "对象存储" in pname
                 or "object storage" in pname.lower()
             )
+            mtd_str = f"{mtd_val:.3f}" if bucket["currency"] == "USD" else f"{mtd_val:.2f}"
             if is_oss:
                 findings.append(
                     {
@@ -806,7 +873,7 @@ def _scan_locked() -> dict[str, Any]:
                         "title": f"OSS 对象存储 · {item_desc.get((iid, pcode)) or '存储/请求费用'}",
                         "subtitle": iid,
                         "detail": (
-                            f"本月账单已实付 {mtd_val:.2f} {bucket['currency']} 且仍在持续扣费；"
+                            f"本月账单已实付 {mtd_str} {bucket['currency']} 且仍在持续扣费；"
                             "常见于上传自定义镜像后遗留的 OSS 文件/Bucket（面板未申请 OSS 权限，请前往阿里云 OSS 控制台核查清理）"
                         ),
                         "monthly_loss": monthly,
@@ -834,7 +901,7 @@ def _scan_locked() -> dict[str, Any]:
                         "resource_id": iid,
                         "title": f"账单未纳管扣费 · {prod_label}（{item_desc.get((iid, pcode)) or '按量计费'}）",
                         "subtitle": iid,
-                        "detail": f"本月账单已实付 {mtd_val:.2f} {bucket['currency']} 且最近账单日仍在持续扣费，未在面板纳管",
+                        "detail": f"本月账单已实付 {mtd_str} {bucket['currency']} 且最近账单日仍在持续扣费，未在面板纳管",
                         "monthly_loss": monthly,
                         "cost_source": "bill",
                         "free_tier": False,
@@ -964,6 +1031,7 @@ def _execute_action_locked(
                         raise ValueError(f"已发起移出共享带宽包 {pkg_id}，等待生效超时，请稍后重新排雷再释放")
                     removed_pkg = pkg_id
         aliyun.release_eip(scoped, resource_id)
+        repo.set_flag(f"cost_audit_released:{resource_id}")
         if removed_pkg:
             message = f"已移出共享带宽包 {removed_pkg} 并安全释放闲置 EIP {resource_id}"
         else:
@@ -972,6 +1040,7 @@ def _execute_action_locked(
         ev_lead = "已释放"
     elif action == "delete_disk":
         aliyun.delete_disk(cred, region_id, resource_id)
+        repo.set_flag(f"cost_audit_released:{resource_id}")
         message = f"已安全删除未挂载云盘 {resource_id}"
         ev_title = messages.ev("删除未挂载云盘", messages.obj_server(bucket["account_label"]))
         ev_lead = "已删除"

@@ -1,8 +1,8 @@
-"""反向三网探活与多级阻断确认（复用 60 秒 vnstat 探针心跳，零额外端口）。
+"""反向探针与多级阻断确认（复用 60 秒 vnstat 探针心跳，零额外端口）。
 
 核心设计（防误判、慎重换 EIP）：
-1. 每次上报并发探测全部配置目标（默认上海电信 / 联通 / 移动 3 个 Zstatic CDN 节点），
-   既能实时展示三网延迟，也能区分「单网抖动（degraded）」与「三网全断」；
+1. 每次上报并发探测全部配置目标（默认上海电信 / 联通 / 移动 3 个 Zstatic CDN 节点，支持任意自定义），
+   既能实时展示各节点延迟，也能区分「部分异常（degraded）」与「全部节点不通」；
 2. 四级确认机制：
    - Stage 0 正常巡检：任一国内目标 TCP 握手成功即清零连续失败计数，绝不判被墙；
    - Stage 1 探针端当轮复核：当轮全部国内目标失败时，探针脚本等待 5 秒后立刻做二次全量复核，
@@ -27,6 +27,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import db, eip, messages, notify, owners, probe, repo, settings
+
+EIP_VERIFY_PENDING_KIND = "eip_netprobe"
+EIP_VERIFY_WAIT_TAG = "反向探针复核中"
+EIP_VERIFY_TIMEOUT = 180
 
 log = logging.getLogger("cdt-management.netprobe")
 _locks_guard = threading.Lock()
@@ -101,7 +105,7 @@ def _parse_host_port(text: str) -> tuple[str, int]:
 
 
 def parse_targets(raw: Any) -> list[dict[str, Any]]:
-    """解析目标列表（兼容 JSON 字符串或列表）；损坏/为空时回退默认上海三网节点。"""
+    """解析目标列表（兼容 JSON 字符串或列表）；损坏/为空时回退默认探活节点。"""
     if isinstance(raw, str):
         text = raw.strip()
         if not text:
@@ -145,7 +149,7 @@ def parse_targets(raw: Any) -> list[dict[str, Any]]:
 def validate_targets(items: Any) -> list[dict[str, Any]]:
     """保存配置时的严格校验。"""
     if not isinstance(items, list) or not items:
-        raise ValueError("至少需要配置 1 个国内探活节点（推荐保留 3 个三网节点）")
+        raise ValueError("至少需要配置 1 个探活节点（推荐保留 3 个不同线路节点）")
     if len(items) > 8:
         raise ValueError("最多支持配置 8 个探活节点")
     out: list[dict[str, Any]] = []
@@ -260,6 +264,11 @@ def save_config(payload: dict[str, Any]) -> dict[str, Any]:
                 "state=CASE WHEN state IN ('suspected','blocked') THEN 'idle' ELSE state END, "
                 "updated_at=?",
                 (int(time.time()),),
+            )
+        if updates.get("netprobe_enabled") == "0":
+            close_pending_eip_events(
+                reason="反向探针总开关已关闭，已结束新 IP 复核等待",
+                detail_tag="反向探针已关闭",
             )
     return config_view()
 
@@ -396,6 +405,12 @@ def set_server_enabled(server_id: int, enabled: bool) -> dict[str, Any]:
                 "updated_at=? WHERE server_id=?",
                 (now, int(server_id)),
             )
+    if not enabled:
+        close_pending_eip_events(
+            int(server_id),
+            reason="该实例反向探针已关闭，已结束新 IP 复核等待",
+            detail_tag="反向探针已关闭",
+        )
     return {"server_id": int(server_id), "server_enabled": bool(enabled)}
 
 
@@ -412,6 +427,218 @@ def set_server_auto_heal(server_id: int, enabled: bool) -> dict[str, Any]:
     return {"server_id": int(server_id), "auto_heal": bool(enabled)}
 
 
+EIP_VERIFY_PROBE_ACTIVE_WINDOW = 24 * 3600
+
+
+def is_enabled_for_server(
+    server_id: int,
+    config: dict[str, str] | None = None,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """判断该实例当前是否具备接收反向探针首次心跳的条件（用于换 IP 后决定事件是否等待复核）。"""
+    if not config_view(config)["enabled"]:
+        return False
+    row = _get_row(server_id)
+    if not bool(row.get("enabled", 0)):
+        return False
+    # 明确识别为旧版仅上报流量脚本（script_cap == -1）的实例不会上报反向探针数据，无需干等
+    if int(row.get("script_cap") or 0) == -1:
+        return False
+    server = repo.get_server(server_id)
+    if server is None:
+        return False
+    if not str(server.get("probe_token_hash") or "").strip():
+        return False
+    if str(server.get("instance_status") or "") != "Running":
+        return False
+    # 仅生成过令牌但从未在 VPS 装过脚本（last_seen==0），或脚本已长期失联（>24h）→ 不空等 180 秒；
+    # 放宽到 24 小时而非 5 分钟，避免国内面板在旧 IP 被阻断失联数十分钟后换 IP 时误跳过复核。
+    last_seen = max(int(server.get("probe_last_at") or 0), int(row.get("checked_at") or 0))
+    if last_seen <= 0:
+        return False
+    now = int(now_ts if now_ts is not None else time.time())
+    return (now - last_seen) <= EIP_VERIFY_PROBE_ACTIVE_WINDOW
+
+
+def _replace_wait_tag(detail: str, replacement: str) -> str:
+    text = str(detail or "").strip()
+    parts = [p.strip() for p in text.split(" / ") if p.strip() and p.strip() != EIP_VERIFY_WAIT_TAG]
+    if replacement:
+        parts.append(replacement)
+    return " / ".join(parts)
+
+
+def _format_probe_brief(targets: list[dict[str, Any]]) -> str:
+    return " · ".join(
+        f"{t['label']} {t['rtt_ms']}ms" if (t.get("ok") and t.get("rtt_ms") is not None)
+        else (f"{t['label']} ✓" if t.get("ok") else f"{t['label']} ✗")
+        for t in targets
+    )
+
+
+def close_pending_eip_events(
+    server_id: int | None = None,
+    *,
+    reason: str = "",
+    detail_tag: str = "",
+) -> int:
+    """收尾指定实例（或全服）正在等待反向探针复核的换 IP 事件，避免永久转圈。"""
+    if server_id is None:
+        rows = db.query(
+            "SELECT id, detail FROM events WHERE status='running' AND pending_kind=?",
+            (EIP_VERIFY_PENDING_KIND,),
+        )
+    else:
+        rows = db.query(
+            "SELECT id, detail FROM events WHERE server_id=? AND status='running' AND pending_kind=?",
+            (int(server_id), EIP_VERIFY_PENDING_KIND),
+        )
+    closed = 0
+    for row in rows:
+        eid = int(row["id"])
+        if reason:
+            repo.add_event_progress(eid, reason)
+        new_detail = _replace_wait_tag(str(row["detail"] or ""), detail_tag)
+        repo.finish_event(eid, "done", new_detail)
+        closed += 1
+    return closed
+
+
+def _eip_bound_at(event_id: int) -> int:
+    """查出对应换 IP / 回退任务确认新 IP 绑定到 ECS 的时间戳，确保只认绑定后发起的新心跳。"""
+    row = db.query_one("SELECT data FROM eip_replacements WHERE event_id=?", (int(event_id),))
+    if row is None:
+        return 0
+    try:
+        data = json.loads(row["data"] or "{}")
+    except (TypeError, ValueError):
+        return 0
+    try:
+        return max(0, int(data.get("bound_at") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _settle_eip_verify_events(
+    server_id: int,
+    targets: list[dict[str, Any]],
+    intl_ok: bool,
+    now: int,
+    *,
+    timeout_sec: int = 3,
+    rechecked: bool = False,
+) -> int:
+    """收到新 IP 绑定后的首次反向探针真实心跳时立即收尾事件（绝不等满 3 轮确认）。
+
+    探针脚本单轮耗时上界：
+    - 正常（单轮并发探测）：timeout_sec + HTTP 开销（保守留 +4s）；
+    - 全不通（Stage-1：首轮 timeout + sleep 5 + 二次复核 timeout + 海外基准 timeout）：3 * timeout_sec + 8s。
+    只有当心跳抵达时刻严格晚于事件进入等待（now > finish_ts）且距新 IP 绑定（bound_at）已超过该上界，
+    才能数学保证本轮探测是在新 IP 绑上实例之后才发起的真实结果；否则跳过，继续等下一轮心跳。
+    """
+    rows = db.query(
+        "SELECT id, detail, pending_ts, ts FROM events "
+        "WHERE server_id=? AND status='running' AND pending_kind=? ORDER BY id",
+        (int(server_id), EIP_VERIFY_PENDING_KIND),
+    )
+    if not rows:
+        return 0
+    ok_count = sum(1 for t in targets if t["ok"])
+    total_count = len(targets)
+    to = max(2, min(8, int(timeout_sec or 3)))
+    need_after_bound = (3 * to + 8) if (rechecked or ok_count == 0) else (to + 4)
+    probe_line = _format_probe_brief(targets)
+    settled = 0
+    for row in rows:
+        eid = int(row["id"])
+        finish_ts = int(row["pending_ts"] or row["ts"] or 0)
+        if finish_ts > 0 and now <= finish_ts:
+            continue
+        bound_at = _eip_bound_at(eid) or finish_ts
+        if bound_at > 0 and now - bound_at < need_after_bound:
+            # 该心跳可能是在新 IP 绑定之前（旧 IP 时期）就已发起的在途探测，跳过等下一次真实心跳
+            continue
+        old_detail = str(row["detail"] or "")
+        if ok_count > 0:
+            if ok_count == total_count:
+                tag = "反向探针：连通正常"
+                step = f"反向探针复核：连通正常（{probe_line}）" if probe_line else "反向探针复核：连通正常"
+            else:
+                tag = "反向探针：部分异常"
+                step = f"反向探针复核：部分异常（{probe_line}）" if probe_line else "反向探针复核：部分异常"
+            repo.add_event_progress(eid, step)
+            repo.finish_event(eid, "done", _replace_wait_tag(old_detail, tag))
+        elif not intl_ok:
+            tag = "反向探针：本机外网异常"
+            repo.add_event_progress(
+                eid,
+                "反向探针复核：本机外网异常（海外基准暂不通），暂无法判定新 IP 连通性，请稍后在反向探针页确认",
+            )
+            repo.update_event(eid, level="warning")
+            repo.finish_event(eid, "done", _replace_wait_tag(old_detail, tag))
+        else:
+            tag = "反向探针：全部探活节点不通"
+            step = (
+                f"反向探针复核：全部探活节点不通（海外基准正常，{probe_line}），建议观察或回退"
+                if probe_line
+                else "反向探针复核：全部探活节点不通（海外基准正常），建议观察或回退"
+            )
+            repo.add_event_progress(eid, step)
+            repo.update_event(eid, level="warning")
+            repo.finish_event(eid, "done", _replace_wait_tag(old_detail, tag))
+        settled += 1
+    return settled
+
+
+def expire_pending_eip_events(
+    now_ts: float | None = None,
+    *,
+    timeout: int = EIP_VERIFY_TIMEOUT,
+) -> int:
+    """定时兜底：换 IP 事件等反向探针心跳超时（或实例停机/关闭探针）后自动收尾。"""
+    rows = db.query(
+        "SELECT id, server_id, detail, pending_ts, ts FROM events "
+        "WHERE status='running' AND pending_kind=?",
+        (EIP_VERIFY_PENDING_KIND,),
+    )
+    if not rows:
+        return 0
+    now = int(now_ts if now_ts is not None else time.time())
+    cfg = repo.get_settings()
+    closed = 0
+    for row in rows:
+        eid = int(row["id"])
+        sid = int(row["server_id"] or 0)
+
+        def _expire_one() -> int:
+            cur = db.query_one(
+                "SELECT id, detail, pending_ts, ts FROM events "
+                "WHERE id=? AND status='running' AND pending_kind=?",
+                (eid, EIP_VERIFY_PENDING_KIND),
+            )
+            if cur is None:
+                return 0
+            old_detail = str(cur["detail"] or "")
+            base = int(cur["pending_ts"] or cur["ts"] or now)
+            if not sid or not is_enabled_for_server(sid, cfg, now_ts=now):
+                repo.add_event_progress(eid, "实例已停机或反向探针已关闭，已结束新 IP 复核等待")
+                repo.finish_event(eid, "done", _replace_wait_tag(old_detail, ""))
+                return 1
+            if now - base >= int(timeout):
+                repo.add_event_progress(eid, "超时未收到反向探针心跳，已结束等待（可稍后在反向探针页查看）")
+                repo.finish_event(eid, "done", _replace_wait_tag(old_detail, "反向探针：上报超时"))
+                return 1
+            return 0
+
+        if sid > 0:
+            with _server_lock(sid):
+                closed += _expire_one()
+        else:
+            closed += _expire_one()
+    return closed
+
+
 def reset_server_state(server_id: int) -> dict[str, Any]:
     """手动清零该实例的连续阻断计数与冷却状态（保留 daily_eip_count 防绕过熔断，清 checked_at 使其自然等下次上报）。"""
     if repo.get_server(server_id) is None:
@@ -422,7 +649,7 @@ def reset_server_state(server_id: int) -> dict[str, Any]:
         db.execute(
             "UPDATE net_probe_state SET state='idle', fail_streak=0, first_fail_at=0, "
             "checked_at=0, results_json='[]', last_alert_at=0, last_action_at=0, "
-            "last_action_note='已手动重置状态', updated_at=? WHERE server_id=?",
+            "last_action_note='', updated_at=? WHERE server_id=?",
             (now, int(server_id)),
         )
     return {"ok": True}
@@ -465,7 +692,7 @@ def _parse_report_targets(raw_targets: Any) -> list[dict[str, Any]]:
 
 
 def _scope_for(server_id: int) -> tuple[str, str]:
-    """返回 (scope, group_name)，让三网探活通知标题括号与超限停机完全一致。"""
+    """返回 (scope, group_name)，让反向探针通知标题括号与超限停机完全一致。"""
     owner = owners.managed_map().get(server_id)
     if not owner:
         return messages.SCOPE_IDLE, ""
@@ -547,11 +774,11 @@ def _notify_block(
         f"实例 {iid} · IP {ip} · 已用 {used:.2f} / {quota:.0f} GB（阈值 {threshold:.0f} GB）",
     )
     if probe_line:
-        repo.add_event_progress(event_id, f"三网探测：{probe_line}")
+        repo.add_event_progress(event_id, f"探活节点：{probe_line}")
     if action_note and not recovered:
         repo.add_event_progress(event_id, f"处置：{action_note}")
     elif recovered:
-        repo.add_event_progress(event_id, "国内三网已恢复联通，连续阻断计数已清零")
+        repo.add_event_progress(event_id, "探活节点已恢复连通，连续阻断计数已清零")
     if config.get("notify_enabled", "1") == "1" and (
         config.get("notify_on_limit_stop", "1") == "1" or config.get("notify_on_error", "1") == "1"
     ):
@@ -673,7 +900,7 @@ def _execute_failover(
         cfg_raw,
         server,
         targets,
-        title="三网阻断，已故障转移" if ok_act else "三网阻断（故障转移失败，仅告警）",
+        title="反向探针确认阻断，已故障转移" if ok_act else "反向探针确认阻断（故障转移失败，仅告警）",
         summary=note,
         action_note=act_note,
         streak=streak,
@@ -735,7 +962,7 @@ def _execute_replace_eip(
         cfg_raw,
         server,
         targets,
-        title="三网阻断，已自动换 IP" if ok_act else "三网阻断（未换 IP）",
+        title="反向探针确认阻断，已自动换 IP" if ok_act else "反向探针确认阻断（未换 IP）",
         summary=note,
         action_note=act_note,
         streak=streak,
@@ -749,7 +976,7 @@ def ingest(
     config: dict[str, str] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """接收探针脚本上报的 TCP 三网探测结果，推进逐级确认状态机。
+    """接收探针脚本上报的反向 TCP 探测结果，推进逐级确认状态机。
 
     锁粒度按 server_id 分片，且所有外部 RPC（eip.preview/failover）与通知均在锁外执行，
     避免任一实例触发阻断时拖慢全服 vnstat 流量心跳。
@@ -852,42 +1079,51 @@ def _ingest_locked(
     total_count = len(targets)
     intl_ok_raw = net_data.get("intl_ok")
     intl_ok = True if intl_ok_raw is None else bool(intl_ok_raw)
+    rechecked = bool(net_data.get("rechecked"))
+    probe_timeout = int(cfg.get("timeout") or 3)
 
     row["results_json"] = json.dumps(targets, ensure_ascii=False)
     row["intl_ok"] = 1 if intl_ok else 0
     row["script_cap"] = 1
     row["updated_at"] = now
 
-    # ---- 分支 A：至少 1 个国内节点联通 → 绝不判被墙，立即清零连续失败 ----
+    # ---- 分支 A：至少 1 个探活节点联通 → 绝不判阻断，立即清零连续失败 ----
     if ok_count > 0:
         row["checked_at"] = now
         new_state = "ok" if ok_count == total_count else "degraded"
         row["state"] = new_state
         row["fail_streak"] = 0
         row["first_fail_at"] = 0
+        row["last_action_note"] = ""
         _save_row(row)
+        _settle_eip_verify_events(
+            server_id, targets, intl_ok, now, timeout_sec=probe_timeout, rechecked=rechecked,
+        )
         deferred = None
         if was_blocked:
             ok_names = "、".join(t["label"] for t in targets if t["ok"])
             deferred = {
                 "kind": "notify",
                 "title": "反向探针已恢复",
-                "summary": f"国内节点已恢复联通（{ok_names}）",
+                "summary": f"探活节点已恢复连通（{ok_names}）",
                 "recovered": True,
                 "level": "info",
             }
         return {"accepted": True, "state": new_state, "fail_streak": 0}, deferred
 
-    # ---- 分支 B：全部国内节点失败 → 逐级验证防误判 ----
-    # 护栏：本机海外基准也不通，说明是 VPS 自身断网/网卡异常，绝不当作被墙
+    # ---- 分支 B：全部探活节点失败 → 逐级验证防误判 ----
+    # 护栏：本机海外基准也不通，说明是 VPS 自身断网/网卡异常，绝不当作 IP 阻断
     if not intl_ok:
-        # 长时间本机断网期间不续命旧的 suspected 连续失败计数，避免恢复外网后单次国内抖动直接误判被墙
+        # 长时间本机断网期间不续命旧的 suspected 连续失败计数，避免恢复外网后单次抖动直接误判阻断
         if prev_state != "blocked" and prev_checked > 0 and now - prev_checked > _STALE_AFTER:
             row["fail_streak"] = 0
             row["first_fail_at"] = 0
         row["state"] = "local_down"
-        row["last_action_note"] = "海外基准节点同时不通，判定为本机网络异常（非 IP 被墙），不触发处置"
+        row["last_action_note"] = "海外基准节点同时不通，判定为本机外网异常（非 IP 阻断），不触发处置"
         _save_row(row)
+        _settle_eip_verify_events(
+            server_id, targets, False, now, timeout_sec=probe_timeout, rechecked=True,
+        )
         return {"accepted": True, "state": "local_down", "fail_streak": int(row["fail_streak"])}, None
 
     # 实例不在 Running 或没有公网 IP：不累积阻断计数
@@ -906,6 +1142,11 @@ def _ingest_locked(
         row["last_action_note"] = "正在更换公网 IP，暂缓阻断计数"
         _save_row(row)
         return {"accepted": True, "state": row["state"], "fail_streak": int(row["fail_streak"])}, None
+
+    # 换 IP 成功后的首次真实心跳：不等满 3 轮，立刻把「全部探活节点不通」回写给正在等待的换 IP 事件
+    _settle_eip_verify_events(
+        server_id, targets, True, now, timeout_sec=probe_timeout, rechecked=True,
+    )
 
     # 跨轮间隔保护：
     # - 距上次有效失败超过 _STALE_AFTER（5 分钟）说明是孤立新故障，重置 streak=1 防止跨天残留凑满确认；
@@ -928,7 +1169,7 @@ def _ingest_locked(
 
     if not confirmed:
         row["state"] = "suspected"
-        row["last_action_note"] = f"全部 {total_count} 个国内节点不通，逐级复核中（第 {streak}/{need_rounds} 轮）"
+        row["last_action_note"] = f"全部 {total_count} 个探活节点不通，逐级复核中（第 {streak}/{need_rounds} 轮）"
         _save_row(row)
         return {"accepted": True, "state": "suspected", "fail_streak": streak}, None
 
@@ -940,14 +1181,14 @@ def _ingest_locked(
 
     if in_cooldown:
         left_min = max(1, (cooldown_sec - (now - last_action) + 59) // 60)
-        row["last_action_note"] = f"确认三网全断（第 {streak} 轮），处于冷却期（约 {left_min} 分钟后可再次处置）"
+        row["last_action_note"] = f"确认阻断（第 {streak} 轮），处于冷却期（约 {left_min} 分钟后可再次处置）"
         _save_row(row)
         return {"accepted": True, "state": "blocked", "fail_streak": streak}, None
 
     action = cfg["action"]
     auto_heal_allowed = bool(row.get("auto_heal", 1))
     today = _today_str(cfg_raw, now)
-    detail_prefix = f"连续 {streak} 轮全部 {total_count} 个国内节点 TCP 不可达（海外基准正常）"
+    detail_prefix = f"连续 {streak} 轮全部 {total_count} 个探活节点 TCP 不可达（海外基准正常）"
 
     if action == "replace_eip" and auto_heal_allowed:
         used_today = int(row.get("daily_eip_count") or 0) if row.get("daily_eip_day") == today else 0
@@ -961,7 +1202,7 @@ def _ingest_locked(
             _save_row(row)
             return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
                 "kind": "notify",
-                "title": "三网阻断（仅告警）",
+                "title": "反向探针确认阻断（仅告警）",
                 "summary": note,
                 "action_note": act_note,
                 "streak": streak,
@@ -976,7 +1217,7 @@ def _ingest_locked(
             _save_row(row)
             return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
                 "kind": "notify",
-                "title": "三网阻断（未换 IP）",
+                "title": "反向探针确认阻断（未换 IP）",
                 "summary": note,
                 "action_note": act_note,
                 "streak": streak,
@@ -1016,7 +1257,7 @@ def _ingest_locked(
         _save_row(row)
         return {"accepted": True, "state": "blocked", "fail_streak": streak}, {
             "kind": "notify",
-            "title": "三网阻断（仅告警）",
+            "title": "反向探针确认阻断（仅告警）",
             "summary": note,
             "action_note": act_note,
             "streak": streak,
@@ -1030,7 +1271,7 @@ def describe_server(
     config: dict[str, str] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """单台实例的三网探活状态摘要（供 NodeDetailModal 与 NetProbeView 共用）。"""
+    """单台实例的反向探针状态摘要（供 NodeDetailModal 与 NetProbeView 共用）。"""
     cfg = config_view(config)
     now = int(now_ts if now_ts is not None else time.time())
     today = _today_str(config if config is not None else repo.get_settings(), now)
@@ -1092,6 +1333,10 @@ def describe_server(
         effective_state = raw_state
 
     daily_used = int(st.get("daily_eip_count") or 0) if st.get("daily_eip_day") == today else 0
+    action_note = str(st.get("last_action_note") or "")
+    # 兼容老版本残留：此前手动重置会在库里留下「已手动重置状态」且恢复/停机也不清，升级后直接隐藏
+    if action_note == "已手动重置状态":
+        action_note = ""
     return {
         "enabled": cfg["enabled"],
         "server_enabled": server_enabled,
@@ -1103,7 +1348,7 @@ def describe_server(
         "targets": targets,
         "checked_at": checked_at,
         "last_action_at": int(st.get("last_action_at") or 0),
-        "last_action_note": str(st.get("last_action_note") or ""),
+        "last_action_note": action_note,
         "daily_eip_count": daily_used,
         "daily_eip_cap": cfg["daily_eip_cap"],
         "upgrade_needed": upgrade_needed,
@@ -1111,7 +1356,7 @@ def describe_server(
 
 
 def snapshot(config: dict[str, str] | None = None, now_ts: float | None = None) -> dict[str, Any]:
-    """三网探活模块页完整快照。"""
+    """反向探针模块页完整快照。"""
     cfg_raw = config if config is not None else repo.get_settings()
     cfg = config_view(cfg_raw)
     now = int(now_ts if now_ts is not None else time.time())

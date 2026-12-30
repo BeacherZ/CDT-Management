@@ -902,18 +902,18 @@
   background-color: var(--bg-elevated);
 }
 
-/* 分段控件（圆润奶油药丸槽 + 薄荷青绿选中药丸，辨识度清晰且切换无抖动） */
+/* 分段控件（圆润奶油药丸槽 + 薄荷青绿选中药丸：同心圆角 20px / 17px，单行呈全胶囊，手机端折行时内胶囊严丝合缝不溢出） */
 :root[data-skin='animal'] .segmented,
 :root[data-skin='animal'] .deck-seg {
   background: var(--bg-subtle);
   border: 1.5px solid var(--border-hairline);
-  border-radius: 50px;
+  border-radius: 20px;
   padding: 3px;
 }
 
 :root[data-skin='animal'] .segmented button,
 :root[data-skin='animal'] .deck-seg-btn {
-  border-radius: 50px;
+  border-radius: 17px;
   border: 1.5px solid transparent;
   font-weight: 700;
   color: var(--muted);
@@ -1390,8 +1390,7 @@
 
 :root[data-skin='animal'] .notify-row,
 :root[data-skin='animal'] .notify-group + .notify-group {
-  border-color: var(--border-dashed);
-  border-style: dashed;
+  border-top: 1px dashed var(--border-dashed);
 }
 
 :root[data-skin='animal']:not([data-theme='dark']) .overlay {

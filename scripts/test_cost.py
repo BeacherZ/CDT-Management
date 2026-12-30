@@ -966,14 +966,14 @@ class CostTest(unittest.TestCase):
             self.skipTest("月初无法构造足够的已出账单差异")
         a = _server("FULL", "international", "i-full", ak="LTAI5tMidFull")
         b = _server("LATE", "international", "i-late", ak="LTAI5tMidLate")
-        # 本月 1 号到昨天每天 12h 计算 0.014 + 盘 0.001
+        # 本月 1 号到昨天每天 12h 计算 0.0152 + 盘 0.001
         full_rows: list[dict] = []
         d = TODAY.replace(day=1)
         while d < TODAY:
             ds = d.isoformat()
             full_rows.extend(
                 [
-                    _raw(ds, "i-full", "云服务器配置", 12 * 3600, 0.014),
+                    _raw(ds, "i-full", "云服务器配置", 12 * 3600, 0.0152),
                     _raw(ds, "i-full", "系统盘大小", 86400, 0.001),
                 ]
             )
@@ -981,7 +981,7 @@ class CostTest(unittest.TestCase):
         _seed_account(repo.get_server(a), full_rows, site="international", currency="USD")
         yday = (TODAY - dt.timedelta(days=1)).isoformat()
         late_rows = [
-            _raw(yday, "i-late", "云服务器配置", 12 * 3600, 0.014),
+            _raw(yday, "i-late", "云服务器配置", 12 * 3600, 0.0152),
             _raw(yday, "i-late", "系统盘大小", 86400, 0.001),
         ]
         _seed_account(repo.get_server(b), late_rows, site="international", currency="USD")
@@ -992,8 +992,8 @@ class CostTest(unittest.TestCase):
         late_acct = [acct for acct in rec["accounts"] if acct["key"] == cost.account_key(repo.get_server(b))][0]
 
         # 已出账单（含今天账本）+ 到月底剩余保底 → 剩余可用于开机的预算
-        self.assertAlmostEqual(full_acct["month_to_date"], 0.015 * (TODAY.day - 1), places=5)
-        self.assertAlmostEqual(late_acct["month_to_date"], 0.015, places=5)
+        self.assertAlmostEqual(full_acct["month_to_date"], 0.0162 * (TODAY.day - 1), places=5)
+        self.assertAlmostEqual(late_acct["month_to_date"], 0.0162, places=5)
         for acct in (full_acct, late_acct):
             rem_days = acct["future_days"] + acct["remaining_today_hours"] / 24.0
             self.assertAlmostEqual(acct["base_monthly"], 0.001 * rem_days, places=5)

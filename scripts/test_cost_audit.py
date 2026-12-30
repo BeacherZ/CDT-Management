@@ -260,6 +260,66 @@ class CostAuditTest(unittest.TestCase):
         finally:
             settings.DRY_RUN = orig_dry
 
+    def test_released_eip_trailing_bill_is_not_reported_as_billed_orphan(self) -> None:
+        from unittest.mock import patch
+        from app import aliyun, settings
+
+        sid = self._add_server("INTL-PM", "international", "cn-hongkong", "i-pm-1", "LTAI5tAuditRel")
+        srv = repo.get_server(sid)
+        today_s = dt.date.today().isoformat()
+        yday_s = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+        rows_today = cost._normalize_rows(
+            [
+                {
+                    "BillingDate": today_s,
+                    "InstanceID": "eip-released-vtf",
+                    "ProductCode": "eip",
+                    "ProductName": "Elastic IP Address",
+                    "BillingItem": "Public IP Retention Fee",
+                    "Item": "PayAsYouGoBill",
+                    "ServicePeriod": 3600,
+                    "PretaxAmount": 0.005,
+                    "Currency": "USD",
+                    "SubscriptionType": "PayAsYouGo",
+                }
+            ]
+        )
+        rows_yday = cost._normalize_rows(
+            [
+                {
+                    "BillingDate": yday_s,
+                    "InstanceID": "i-unmanaged-running",
+                    "ProductCode": "ecs",
+                    "ProductName": "Elastic Compute Service",
+                    "BillingItem": "InstanceType",
+                    "Item": "PayAsYouGoBill",
+                    "ServicePeriod": 86400,
+                    "PretaxAmount": 0.12,
+                    "Currency": "USD",
+                    "SubscriptionType": "PayAsYouGo",
+                }
+            ]
+        )
+        cost._store_day(cost.account_key(srv), today_s, rows_today, int(dt.datetime.now().timestamp()))
+        cost._store_day(cost.account_key(srv), yday_s, rows_yday, int(dt.datetime.now().timestamp()))
+        orig_dry = settings.DRY_RUN
+        settings.DRY_RUN = False
+        try:
+            # 1) 实时 EIP 扫描成功且为空：已释放的 eip-released-vtf 当日零星尾单不应误报；
+            # 2) 但未纳管的运行中 ECS（i-unmanaged-running）仍必须被兜底揪出。
+            with (
+                patch.object(aliyun, "list_region_available_eips", return_value=[]),
+                patch.object(aliyun, "list_region_available_disks", return_value=[]),
+                patch.object(aliyun, "list_region_snapshots", return_value=[]),
+                patch.object(aliyun, "list_region_instances", return_value=[]),
+            ):
+                res = cost_audit.scan()
+                ids = [it["resource_id"] for it in res["items"]]
+                self.assertNotIn("eip-released-vtf", ids)
+                self.assertIn("i-unmanaged-running", ids)
+        finally:
+            settings.DRY_RUN = orig_dry
+
 
 def tearDownModule() -> None:
     shutil.rmtree(_TMP, ignore_errors=True)

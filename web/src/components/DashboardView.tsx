@@ -202,9 +202,40 @@ export default function DashboardView({
   const activeKeepalives = overview.keepalives.filter((k) => k.enabled).length
   const recentEvents = overview.events.slice(0, RECENT_EVENT_LIMIT)
 
-  // ---- 流量全景数据（真实实例聚合，Top 4 + 其余聚合） ----
-  const totalTraffic = servers.reduce((s, srv) => s + (srv.traffic_used ?? 0), 0)
-  const totalQuota = servers.reduce((s, srv) => s + (srv.quota_gb || poolOf(srv.region_id).quota), 0)
+  // ---- 流量全景数据（跨月过滤停机实例上月旧值 + 同账号同 CDT 池去重汇总额度/已用） ----
+  const billMonthStart = overview.bill_month_start_ts ?? 0
+  const effectiveTraffic = (srv: Overview['servers'][number]): number => {
+    if (srv.traffic_used === null || srv.traffic_used === undefined) return 0
+    if (billMonthStart > 0 && srv.traffic_checked_at > 0 && srv.traffic_checked_at < billMonthStart) {
+      return 0
+    }
+    return srv.traffic_used
+  }
+
+  const { totalTraffic, totalQuota } = useMemo(() => {
+    const pools = new Map<string, { quota: number; used: number }>()
+    for (const srv of servers) {
+      const poolKey = `${srv.site || 'china'}:${srv.access_key_id_masked || srv.id}:${poolOf(srv.region_id).key}`
+      const q = srv.quota_gb || poolOf(srv.region_id).quota
+      const u = effectiveTraffic(srv)
+      const cur = pools.get(poolKey)
+      if (!cur) {
+        pools.set(poolKey, { quota: q, used: u })
+      } else {
+        cur.quota = Math.max(cur.quota, q)
+        cur.used = Math.max(cur.used, u)
+      }
+    }
+    let used = 0
+    let quota = 0
+    for (const p of pools.values()) {
+      // 按与实例卡片 gb() 相同的 2 位舍入后再相加，避免各台展示值之和与顶部大数字差 0.01 GB
+      used += Math.round(p.used * 100) / 100
+      quota += p.quota
+    }
+    return { totalTraffic: Math.round(used * 100) / 100, totalQuota: quota }
+  }, [servers, billMonthStart])
+
   const totalPctNum = totalQuota > 0 ? (totalTraffic / totalQuota) * 100 : 0
   const totalPct = totalPctNum.toFixed(1)
   const trafficNumColor =
@@ -212,10 +243,10 @@ export default function DashboardView({
 
   const peakServer = useMemo(() => {
     if (servers.length === 0) return null
-    return [...servers].sort((a, b) => (b.traffic_used ?? 0) - (a.traffic_used ?? 0))[0]
-  }, [servers])
+    return [...servers].sort((a, b) => effectiveTraffic(b) - effectiveTraffic(a))[0]
+  }, [servers, billMonthStart])
 
-  const peakUsed = peakServer?.traffic_used ?? 0
+  const peakUsed = peakServer ? effectiveTraffic(peakServer) : 0
   const peakThreshold = peakServer?.threshold_gb || 188
   const peakBuffer = peakThreshold - peakUsed
   const peakTone = peakBuffer <= 0 ? 'var(--red)' : peakBuffer < 20 ? 'var(--amber)' : 'var(--green)'
@@ -237,7 +268,11 @@ export default function DashboardView({
         ? TOP_COLORS_DARK
         : TOP_COLORS_LIGHT
     const restColor = isAnimal ? (isDark ? '#8EA3AC' : '#A99680') : isDark ? '#71717A' : '#94A3B8'
-    const nowDt = new Date()
+    const nowDt = overview.now_ts ? new Date(overview.now_ts * 1000) : new Date()
+    const [srvY, srvM, srvD] = (overview.today || '').split('-').map((v) => parseInt(v, 10))
+    const refDay = Number.isFinite(srvD) && srvD >= 1 ? srvD : nowDt.getDate()
+    const refYear = Number.isFinite(srvY) && srvY >= 2000 ? srvY : nowDt.getFullYear()
+    const refMonth = Number.isFinite(srvM) && srvM >= 1 ? srvM : nowDt.getMonth() + 1
     const pad2 = (v: number) => String(v).padStart(2, '0')
     const fallbackLabels =
       chartRange === '24h'
@@ -248,11 +283,11 @@ export default function DashboardView({
         : chartRange === '7d'
           ? Array.from({ length: 7 }, (_, i) => {
               if (i === 6) return '今日'
-              const t = new Date(nowDt.getFullYear(), nowDt.getMonth(), nowDt.getDate() - (6 - i))
+              const t = new Date(refYear, refMonth - 1, refDay - (6 - i))
               return `${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`
             })
           : (() => {
-              const span = Math.max(1, nowDt.getDate())
+              const span = Math.max(1, refDay)
               if (span === 1) return ['00:00', '今日']
               const days =
                 span <= 5
@@ -266,17 +301,44 @@ export default function DashboardView({
     const labels = matchedSummary?.labels?.length ? matchedSummary.labels : fallbackLabels
     const n = labels.length
     const isDelta = matchedSummary?.mode === 'delta' || chartRange !== 'month'
+    const rawDays =
+      !isDelta && matchedSummary?.days?.length === n
+        ? matchedSummary.days
+        : !isDelta
+          ? labels.map((lb, idx) => {
+              if (lb === '00:00') return 0
+              if (lb === '今日') return Math.max(1, matchedSummary?.today_day ?? nowDt.getDate())
+              const parsed = parseInt(lb, 10)
+              return Number.isFinite(parsed) ? parsed : idx + 1
+            })
+          : []
+    const todayDayNum =
+      matchedSummary?.today_day ?? (rawDays.length ? rawDays[rawDays.length - 1] : nowDt.getDate())
+    // 本月横坐标刻度：保留 1 日与 5 日断点，当天若非 5 的倍数且紧贴最近断点（< 3 天），不打印「今日」刻度以防重叠，但曲线照常画到今日点
+    const showTick = labels.map((lb, idx) => {
+      if (isDelta || rawDays.length !== n) return true
+      if (todayDayNum <= 5) return true
+      const d = rawDays[idx]
+      if (idx === n - 1 && lb === '今日') {
+        const last5 = Math.floor((todayDayNum - 1) / 5) * 5
+        return todayDayNum % 5 === 0 || todayDayNum - last5 >= 3
+      }
+      return d === 1 || d % 5 === 0
+    })
     const rawSeries =
       matchedSummary?.series?.length
         ? matchedSummary.series
-        : servers.map((s) => ({
-            server_id: s.id,
-            label: s.label,
-            used_gb: s.traffic_used ?? 0,
-            values: Array.from({ length: n }, (_, i) =>
-              !isDelta && i === n - 1 ? Number((s.traffic_used ?? 0).toFixed(3)) : 0,
-            ),
-          }))
+        : servers.map((s) => {
+            const eff = effectiveTraffic(s)
+            return {
+              server_id: s.id,
+              label: s.label,
+              used_gb: eff,
+              values: Array.from({ length: n }, (_, i) =>
+                !isDelta && i === n - 1 ? Number(eff.toFixed(3)) : 0,
+              ),
+            }
+          })
     const sorted = [...rawSeries].sort((a, b) => {
       if (isDelta) {
         const sumA = a.values.reduce((acc, v) => acc + v, 0)
@@ -298,7 +360,11 @@ export default function DashboardView({
       )
       const rest = sorted.slice(4)
       const restData = new Array(n).fill(0)
-      rest.forEach((s) => s.values.slice(0, n).forEach((v, i) => (restData[i] += v)))
+      rest.forEach((s) =>
+        s.values.slice(0, n).forEach((v, i) => {
+          restData[i] = Math.round((restData[i] + Math.round(v * 100) / 100) * 100) / 100
+        }),
+      )
       layers.push({ name: `其余 ${rest.length} 台汇总`, color: restColor, data: restData })
     }
     let rawMax = 0
@@ -313,8 +379,19 @@ export default function DashboardView({
         ? matchedSummary.period_total_gb
         : layers.reduce((acc, l) => acc + l.data.reduce((s, v) => s + v, 0), 0)
     const hasHistory = matchedSummary ? matchedSummary.has_history !== false : true
-    return { labels, n, layers, maxVal, aggregated: sorted.length > 4, isDelta, periodTotal, hasHistory }
-  }, [trafficSummary, servers, chartRange, isDark, isAnimal])
+    return {
+      labels,
+      days: rawDays,
+      showTick,
+      n,
+      layers,
+      maxVal,
+      aggregated: sorted.length > 4,
+      isDelta,
+      periodTotal,
+      hasHistory,
+    }
+  }, [trafficSummary, servers, chartRange, isDark, isAnimal, billMonthStart, overview.now_ts, overview.today])
 
   // ---- 费用全景数据（严格遵循国际站 < $0.50 账号级免单逻辑） ----
   const costData = useMemo(() => {
@@ -348,11 +425,15 @@ export default function DashboardView({
           const waived =
             acc.waiver_threshold !== null &&
             acc.waiver_threshold !== undefined &&
-            acc.projected_payable === 0 &&
-            pred > 0
-          if (waived) {
+            (acc.projected_payable === 0 || Boolean(acc.payg_waived))
+          if (waived && (acc.projected_payable === 0 || prepaid <= 1e-4)) {
             waivedAccounts += 1
             waivedUsdSaved += pred
+          } else if (waived) {
+            // 含包年预付 + 按量部分免单：实付仅计预付部分
+            waivedAccounts += 1
+            waivedUsdSaved += Math.max(0, pred - prepaid)
+            usdPayable += acc.projected_payable ?? prepaid
           } else {
             usdPayable += acc.projected_payable ?? pred
           }
@@ -370,12 +451,14 @@ export default function DashboardView({
         const acctKey = `${s.site || 'china'}:${s.access_key_id_masked || s.id}`
         if (seenAcct.has(acctKey)) continue
         seenAcct.add(acctKey)
-        const m = s.billing.monthly_cost ?? 0
-        if (s.billing.currency === 'USD') {
+        const m = s.billing.stale ? 0 : (s.billing.monthly_cost ?? 0)
+        const isUsd =
+          s.billing.currency === 'USD' || (!s.billing.currency && s.site === 'international')
+        if (isUsd) {
           hasUSD = true
           usdActual += m
           usdPred += m
-          if (m > 0 && m < 0.5) {
+          if (m < 0.5) {
             waivedAccounts += 1
             waivedUsdSaved += m
           } else {
@@ -404,11 +487,14 @@ export default function DashboardView({
 
     const totalPayableCNY = cnyPred + usdPayable * usdToCny
     const nowFallback = new Date()
-    const fallbackDay = Math.max(1, nowFallback.getDate())
+    const [ovY, ovM, ovD] = (overview.today || '').split('-').map((v) => parseInt(v, 10))
+    const fallbackYear = Number.isFinite(ovY) && ovY >= 2000 ? ovY : nowFallback.getFullYear()
+    const fallbackMonth = Number.isFinite(ovM) && ovM >= 1 ? ovM : nowFallback.getMonth() + 1
+    const fallbackDay = Math.max(1, Number.isFinite(ovD) && ovD >= 1 ? ovD : nowFallback.getDate())
     const monthDays =
       costSnap?.month_days ??
       overview.month_days ??
-      new Date(nowFallback.getFullYear(), nowFallback.getMonth() + 1, 0).getDate()
+      new Date(fallbackYear, fallbackMonth, 0).getDate()
     const rawCurve = costSnap?.daily_curve ?? []
     const todayDay =
       costSnap?.today_day ??
@@ -416,19 +502,20 @@ export default function DashboardView({
     const remainDays = Math.max(0, monthDays - todayDay)
     const monthPrefix =
       rawCurve[0]?.date?.slice(0, 8) ||
-      `${nowFallback.getFullYear()}-${String(nowFallback.getMonth() + 1).padStart(2, '0')}-`
+      `${fallbackYear}-${String(fallbackMonth).padStart(2, '0')}-`
     const fmtDayLabel = (d: number) => `${monthPrefix.slice(5)}${String(d).padStart(2, '0')}`
-    // 横坐标刻度：1 号 + 5 的倍数（距月末 < 3 天时不重复挤月末）+ 月末
+    // 横坐标刻度：1 号 + 5 的倍数（距月末 < 3 天时不重复挤月末）+ 月末（不额外印今日日期防重叠）
     const axisTickDays = new Set<number>([1, monthDays])
     for (let d = 5; d < monthDays; d += 5) {
       if (monthDays - d >= 3) axisTickDays.add(d)
     }
 
+    // 曲线与账单副行统一展示原账单走势（已出 + 月末预测），左上角大数字独立展示「预测本月实付」（扣除国际站免单）
     const useUsdAxis = !hasCNY && hasUSD && !convertUSD
     const axisPrefix = useUsdAxis ? '$' : '¥'
-    const pointVal = (cn: number, us: number) => (useUsdAxis ? us : cn + us * usdToCny)
+    const pointVal = (cn: number, usGross: number) => (useUsdAxis ? usGross : cn + usGross * usdToCny)
 
-    let points: {
+    type CurvePt = {
       day: number
       label: string
       cn: number
@@ -436,19 +523,34 @@ export default function DashboardView({
       totalVal: number
       isForecast: boolean
       showTick: boolean
-    }[] = []
+    }
+    let points: CurvePt[] = []
     if (rawCurve.length >= 2) {
+      // 保留 1 日 + 5 日断点 + 当天（若非断点）+ 月末；月末 31 日若有额外预测终点一并保留
       const sampleDays = new Set<number>(axisTickDays)
       sampleDays.add(todayDay)
       for (let d = 5; d <= monthDays; d += 5) sampleDays.add(d)
-      const byDay = new Map(rawCurve.map((p) => [p.day, p]))
-      const chosen = Array.from(sampleDays)
-        .filter((d) => byDay.has(d))
-        .sort((a, b) => a - b)
-        .map((d) => byDay.get(d)!)
-      points = (chosen.length >= 2 ? chosen : rawCurve).map((p) => {
+      const actualByDay = new Map<number, (typeof rawCurve)[number]>()
+      const forecastByDay = new Map<number, (typeof rawCurve)[number]>()
+      for (const p of rawCurve) {
+        if (p.is_forecast) forecastByDay.set(p.day, p)
+        else actualByDay.set(p.day, p)
+      }
+      const picked: (typeof rawCurve)[number][] = []
+      const sortedDays = Array.from(sampleDays).sort((a, b) => a - b)
+      for (const d of sortedDays) {
+        const actPt = actualByDay.get(d)
+        const fcPt = forecastByDay.get(d)
+        if (actPt) picked.push(actPt)
+        if (fcPt && (!actPt || d === monthDays)) picked.push(fcPt)
+      }
+      const list = picked.length >= 2 ? picked : rawCurve
+      const shownTickDays = new Set<number>()
+      points = list.map((p) => {
         const cn = p.by_currency.CNY ?? 0
         const us = p.by_currency.USD ?? 0
+        const tick = axisTickDays.has(p.day) && !shownTickDays.has(p.day)
+        if (tick) shownTickDays.add(p.day)
         return {
           day: p.day,
           label: p.date.slice(5),
@@ -456,7 +558,7 @@ export default function DashboardView({
           us,
           totalVal: pointVal(cn, us),
           isForecast: p.is_forecast,
-          showTick: axisTickDays.has(p.day),
+          showTick: tick,
         }
       })
     } else {
@@ -511,7 +613,7 @@ export default function DashboardView({
       splitIdx,
       maxCurve,
     }
-  }, [costSnap, servers, overview.month_days, usdToCny, convertUSD])
+  }, [costSnap, servers, overview.month_days, overview.today, usdToCny, convertUSD])
 
   const formatCostMix = (cn: number, us: number) => {
     if (convertUSD) return `¥${(cn + us * usdToCny).toFixed(2)}`
@@ -524,16 +626,23 @@ export default function DashboardView({
 
   // ---- 渲染左侧流量堆叠图 SVG ----
   const renderTrafficSvg = () => {
-    const { labels, n, layers, maxVal } = trafficChart
+    const { labels, days, showTick, n, layers, maxVal, isDelta } = trafficChart
     const W = 680
     const H = 122
     const padL = 38
-    const padR = 12
+    const padR = 18
     const padT = 10
     const padB = 20
     const plotW = W - padL - padR
     const plotH = H - padT - padB
-    const xPos = (i: number) => padL + (n <= 1 ? plotW / 2 : (i / (n - 1)) * plotW)
+    const hasDayScale = !isDelta && days.length === n && n >= 2 && days[n - 1] > days[0]
+    const minDay = hasDayScale ? days[0] : 0
+    const maxDay = hasDayScale ? days[n - 1] : Math.max(1, n - 1)
+    const xPos = (i: number) => {
+      if (n <= 1) return padL + plotW / 2
+      if (hasDayScale) return padL + ((days[i] - minDay) / Math.max(1, maxDay - minDay)) * plotW
+      return padL + (i / (n - 1)) * plotW
+    }
     const yPos = (v: number) => padT + plotH - (v / maxVal) * plotH
 
     // 从下往上堆叠：把排在后面的汇总/低用量层放底层，Top 1 放最顶层；
@@ -551,7 +660,6 @@ export default function DashboardView({
       return { ...l, topPts, botPts }
     })
 
-    const colW = plotW / Math.max(n - 1, 1)
     return (
       <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
         <defs>
@@ -606,20 +714,22 @@ export default function DashboardView({
             </g>
           )
         })}
-        {labels.map((lb, idx) => (
-          <text
-            key={idx}
-            x={xPos(idx)}
-            y={H - 4}
-            textAnchor="middle"
-            fill="var(--text-muted)"
-            fontSize={10.5}
-            className="mono"
-          >
-            {lb}
-          </text>
-        ))}
-        {trafficHover && (
+        {labels.map((lb, idx) =>
+          showTick[idx] ? (
+            <text
+              key={idx}
+              x={xPos(idx)}
+              y={H - 4}
+              textAnchor="middle"
+              fill="var(--text-muted)"
+              fontSize={10.5}
+              className="mono"
+            >
+              {lb}
+            </text>
+          ) : null,
+        )}
+        {trafficHover && trafficHover.idx < n && (
           <g pointerEvents="none">
             <line
               x1={trafficHover.svgX}
@@ -649,14 +759,14 @@ export default function DashboardView({
         )}
         {labels.map((_, idx) => {
           const cx = xPos(idx)
-          const rx = Math.max(padL, cx - colW / 2)
-          const rw = Math.min(W - padR - rx, idx === 0 || idx === n - 1 ? colW / 2 : colW)
+          const left = idx === 0 ? padL : (xPos(idx - 1) + cx) / 2
+          const right = idx === n - 1 ? W - padR : (cx + xPos(idx + 1)) / 2
           return (
             <rect
               key={idx}
-              x={rx}
+              x={left}
               y={padT}
-              width={Math.max(rw, 10)}
+              width={Math.max(right - left, 6)}
               height={plotH}
               fill="transparent"
               onMouseEnter={() => setTrafficHover({ idx, svgX: cx })}
@@ -716,6 +826,9 @@ export default function DashboardView({
     const endX = xPos(n - 1)
     const endY = yPos(points[n - 1].totalVal)
     const hasEndLabel = n - 1 > splitIdx
+    // 月末最后一天（如 31 日当天仍有剩余小时未出账）：已出点与月末预测点落在同一横坐标，
+    // 不把红黄两个圆点叠在一起，只留一枚精致的琥珀终点光晕，避免重影和悬停死区。
+    const sameEndX = hasEndLabel && Math.abs(endX - splitX) < 1
 
     return (
       <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
@@ -775,14 +888,16 @@ export default function DashboardView({
             )}
             <line
               x1={splitX}
-              y1={Math.min(padT + plotH, splitY + 3.5)}
+              y1={Math.min(padT + plotH, (sameEndX ? endY : splitY) + 3.5)}
               x2={splitX}
               y2={padT + plotH}
               stroke="var(--border-strong)"
               strokeDasharray="3 3"
               strokeWidth={1.1}
             />
-            <circle cx={splitX} cy={splitY} r={2.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={1.8} />
+            {!sameEndX && (
+              <circle cx={splitX} cy={splitY} r={2.8} fill="var(--bg-surface)" stroke={roseCol} strokeWidth={1.8} />
+            )}
             {hasEndLabel && (
               <>
                 <circle cx={endX} cy={endY} r={6.5} fill={amberCol} fillOpacity={0.18} />
@@ -794,20 +909,20 @@ export default function DashboardView({
         {points.map((p, idx) =>
           p.showTick ? (
             <text
-              key={p.day}
+              key={`${p.day}-${p.isForecast ? 'fc' : 'act'}`}
               x={xPos(idx)}
               y={H - 4}
               textAnchor="middle"
-              fill={idx === n - 1 ? roseCol : 'var(--text-muted)'}
+              fill={p.day === monthDays ? roseCol : 'var(--text-muted)'}
               fontSize={10}
-              fontWeight={idx === n - 1 ? 600 : 400}
+              fontWeight={p.day === monthDays ? 600 : 400}
               className="mono"
             >
               {p.day}日
             </text>
           ) : null,
         )}
-        {costHover && (
+        {costHover && costHover.idx < n && (
           <line
             x1={costHover.svgX}
             y1={padT}
@@ -819,12 +934,14 @@ export default function DashboardView({
           />
         )}
         {points.map((p, idx) => {
+          if (sameEndX && idx === splitIdx) return null
           const cx = xPos(idx)
-          const left = idx === 0 ? padL : (xPos(idx - 1) + cx) / 2
+          const prevIdx = sameEndX && idx === n - 1 ? splitIdx - 1 : idx - 1
+          const left = prevIdx < 0 ? padL : (xPos(prevIdx) + cx) / 2
           const right = idx === n - 1 ? W - padR : (cx + xPos(idx + 1)) / 2
           return (
             <rect
-              key={p.day}
+              key={`${p.day}-${p.isForecast ? 'fc' : 'act'}`}
               x={left}
               y={padT}
               width={Math.max(right - left, 4)}
@@ -1022,7 +1139,10 @@ export default function DashboardView({
                     role="tab"
                     aria-selected={chartRange === k}
                     className={`deck-seg-btn${chartRange === k ? ' active' : ''}`}
-                    onClick={() => setChartRange(k)}
+                    onClick={() => {
+                      setTrafficHover(null)
+                      setChartRange(k)
+                    }}
                   >
                     {label}
                   </button>
@@ -1044,13 +1164,19 @@ export default function DashboardView({
               </div>
             )}
             {renderTrafficSvg()}
-            {trafficHover && (() => {
+            {trafficHover && trafficHover.idx < trafficChart.n && (() => {
               const stageW = trafficStageRef.current?.clientWidth ?? 560
               const rawLeft =
                 trafficHover.svgX / 680 > 0.56
                   ? (trafficHover.svgX / 680) * stageW - 216
                   : (trafficHover.svgX / 680) * stageW + 12
               const clampedLeft = Math.min(Math.max(8, rawLeft), Math.max(8, stageW - 224))
+              const rows = trafficChart.layers.map((l) => ({
+                name: l.name,
+                color: l.color,
+                val: Math.round((l.data[trafficHover.idx] ?? 0) * 100) / 100,
+              }))
+              const sumVal = Math.round(rows.reduce((s, r) => s + r.val, 0) * 100) / 100
               return (
               <div
                 className="chart-tooltip"
@@ -1063,20 +1189,17 @@ export default function DashboardView({
                   </span>
                   <span className="mono" style={{ color: 'var(--accent)' }}>
                     {trafficChart.isDelta ? '+' : '合计 '}
-                    {trafficChart.layers
-                      .reduce((s, l) => s + (l.data[trafficHover.idx] ?? 0), 0)
-                      .toFixed(2)}{' '}
-                    GB
+                    {sumVal.toFixed(2)} GB
                   </span>
                 </div>
-                {trafficChart.layers.map((l, idx) => (
+                {rows.map((r, idx) => (
                   <div className="tooltip-row" key={idx}>
                     <span className="tooltip-name">
-                      <span className="chart-dot" style={{ background: l.color }} />
-                      {l.name}
+                      <span className="chart-dot" style={{ background: r.color }} />
+                      {r.name}
                     </span>
                     <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                      {(l.data[trafficHover.idx] ?? 0).toFixed(2)} GB
+                      {r.val.toFixed(2)} GB
                     </span>
                   </div>
                 ))}
@@ -1253,13 +1376,14 @@ export default function DashboardView({
               const endY = 10 + 92 - (endPt.totalVal / costData.maxCurve) * 92
               const bottomPx = Math.min(98, Math.max(28, Math.round(122 - endY + 10)))
               return (
-                <div className="cost-end-label mono" style={{ bottom: bottomPx }}>
-                  预测 {formatCostMix(endPt.cn, endPt.us)}
+                <div className="cost-end-label" style={{ bottom: bottomPx }}>
+                  预测 <span className="mono">{formatCostMix(endPt.cn, endPt.us)}</span>
                 </div>
               )
             })()}
             {renderCostSvg()}
             {costHover && costData.points[costHover.idx] && (() => {
+              const pt = costData.points[costHover.idx]
               const stageW = costStageRef.current?.clientWidth ?? 420
               const rawLeft =
                 costHover.svgX / 520 > 0.52
@@ -1273,11 +1397,10 @@ export default function DashboardView({
               >
                 <div className="tooltip-time">
                   <span>
-                    {costData.points[costHover.idx].label} ·{' '}
-                    {costData.points[costHover.idx].isForecast ? '月末预测' : '账单已出'}
+                    {pt.label} · {pt.isForecast ? '月末预测' : '账单已出'}
                   </span>
                   <span className="mono" style={{ color: 'var(--craft-rose)' }}>
-                    {formatCostMix(costData.points[costHover.idx].cn, costData.points[costHover.idx].us)}
+                    {formatCostMix(pt.cn, pt.us)}
                   </span>
                 </div>
                 {costData.hasCNY && (
@@ -1350,9 +1473,11 @@ export default function DashboardView({
                         : undefined
                     }
                   >
-                    {costData.cnyPrepaid > 1e-4
-                      ? `含预付 ¥${costData.cnyPrepaid.toFixed(2)}`
-                      : '按量实付'}
+                    {!costData.hasCNY
+                      ? '未接入'
+                      : costData.cnyPrepaid > 1e-4
+                        ? `含预付 ¥${costData.cnyPrepaid.toFixed(2)}`
+                        : '按量实付'}
                   </span>
                 </div>
               </button>
@@ -1403,8 +1528,10 @@ export default function DashboardView({
                     >
                       按量实付
                     </span>
-                  ) : (
+                  ) : costData.hasUSD ? (
                     <span className="cost-strip-act">按量实付</span>
+                  ) : (
+                    <span className="cost-strip-act">未接入</span>
                   )}
                 </div>
               </button>

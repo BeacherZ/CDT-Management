@@ -37,6 +37,7 @@ from . import (
     notify,
     owners,
     probe,
+    regions,
     repo,
     security,
     settings,
@@ -50,6 +51,7 @@ from .shift import (
     PHASE_SETTLED,
     PHASE_SWITCHING,
     TRANSIENT_STATUS,
+    _BILL_TZ,
     _hhmm_to_minutes,
     _timezone,
     active_members,
@@ -903,6 +905,14 @@ def _opt_gb(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _display_traffic_gb(server: dict[str, Any], now: float | None = None) -> float | None:
+    """只读展示层统一有效流量口径（与引擎 probe.merge 口径一致）：
+    探针新鲜时取 max(API, vnstat)，探针过期/跨月时实时舍弃探针并回退本月 API 读数。
+    """
+    stamp = now if now is not None else time.time()
+    return probe.merge(probe.api_side(server, stamp), probe.current(server, stamp))
+
+
 def server_summary(
     server: dict[str, Any],
     managed: dict[int, dict[str, Any]] | None = None,
@@ -910,7 +920,7 @@ def server_summary(
     eip_states: dict[tuple[str, str], dict[str, Any]] | None = None,
     projections: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    used = server.get("traffic_used")
+    used = _display_traffic_gb(server)
     quota_raw = server.get("quota_gb")
     quota = _finite_gb(quota_raw) or 1
     owner = (managed or {}).get(int(server.get("id") or 0))
@@ -1396,6 +1406,12 @@ def register(app: FastAPI) -> None:
             "now_label": now.strftime("%Y-%m-%d %H:%M"),
             "today": now.date().isoformat(),
             "month_days": calendar.monthrange(now.year, now.month)[1],
+            "bill_month_start_ts": int(
+                dt.datetime.now(_BILL_TZ)
+                .replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                .timestamp()
+            ),
+            "regions": regions.catalog(),
             "timezone": config.get("timezone"),
             "version": settings.VERSION,
             "channel": settings.CHANNEL,
@@ -1560,9 +1576,14 @@ def register(app: FastAPI) -> None:
         """总览页流量全景图：按 24h（3h增量）/ 7d（日增量）/ month（本月累计）返回真实多实例分桶曲线。"""
         cfg = repo.get_settings()
         tz = _timezone(cfg.get("timezone") or "Asia/Shanghai")
+        bill_tz = _BILL_TZ  # 阿里云 CDT 自然月按北京时间 UTC+8 清零
         now_dt = dt.datetime.now(tz)
+        bill_now = dt.datetime.now(bill_tz)
+        bill_month_start = bill_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        bill_month_start_ts = int(bill_month_start.timestamp())
         now_ts = int(now_dt.timestamp())
         kind = span_kind if span_kind in ("24h", "7d", "month") else "month"
+        day_nums: list[int] = []
         if kind == "24h":
             step_sec = 3 * 3600
             buckets = 8
@@ -1587,12 +1608,12 @@ def register(app: FastAPI) -> None:
             query_from = start_ts - 86400
             mode = "delta"
         else:
-            month_start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            start_ts = int(month_start.timestamp())
-            span = max(1, now_dt.day)
+            start_ts = bill_month_start_ts
+            span = max(1, bill_now.day)
             if span == 1:
                 # 每月 1 号补月初起点（00:00）与当前时刻两点，避免单点画不出曲线
                 edges = [start_ts, now_ts]
+                day_nums = [0, 1]
                 labels = ["00:00", "今日"]
             else:
                 if span <= 5:
@@ -1602,12 +1623,12 @@ def register(app: FastAPI) -> None:
                     day_nums = sorted({1, span} | set(range(5, span, 5)))
                 edges = [
                     now_ts
-                    if d == now_dt.day
-                    else int(now_dt.replace(day=d, hour=23, minute=59, second=59, microsecond=0).timestamp())
+                    if d == bill_now.day
+                    else int(bill_now.replace(day=d, hour=23, minute=59, second=59, microsecond=0).timestamp())
                     for d in day_nums
                 ]
                 labels = [
-                    "今日" if d == now_dt.day else f"{d}日"
+                    "今日" if d == bill_now.day else f"{d}日"
                     for d in day_nums
                 ]
             query_from = start_ts
@@ -1622,32 +1643,53 @@ def register(app: FastAPI) -> None:
         for r in rows:
             by_srv.setdefault(int(r["server_id"]), []).append((int(r["ts"]), float(r["used"] or 0.0)))
 
-        series: list[dict[str, Any]] = []
+        raw_series: list[dict[str, Any]] = []
         has_history = False
-        period_total = 0.0
         for s in servers:
             sid = int(s["id"])
-            current_used = float(s.get("traffic_used") or 0.0)
+            checked_at = int(s.get("traffic_checked_at") or 0)
+            probe_at = int(s.get("probe_last_at") or 0)
+            latest_ts = max(checked_at, probe_at)
+            # 与实例卡片（server_summary）共用同一只读有效流量口径：
+            # 探针新鲜取 max(API, vnstat)，探针过期/跨月实时回退本月 API，跨月停机旧值归零。
+            eff_used = _display_traffic_gb(s, float(now_ts))
+            is_fresh_month = eff_used is not None and (checked_at == 0 or latest_ts >= bill_month_start_ts)
+            current_used = float(eff_used) if (eff_used is not None and is_fresh_month) else 0.0
             pts = by_srv.get(sid) or []
             values = [0.0 for _ in edges]
             if mode == "cumulative":
-                # 本月累计：严格仅取本月样本（ts >= month_start），不拿上月值污染，不伪造线性斜坡
-                if pts:
+                # 本月累计：严格仅取本月样本（ts >= bill_month_start_ts），不拿上月值污染，不伪造线性斜坡；
+                # 若阿里云 CDT 在 1 号 00:00–00:30 延迟归零导致前几条样本留有上月大值、随后陡降归零，自动跳过归零前的滞后点；
+                # 终点「今日」严格锚定为与实例卡片一致的 current_used，并压齐历史桶上限以防过期探针旧峰值把曲线顶高。
+                clean_pts = pts
+                if len(pts) >= 2:
+                    lag_cut = 0
+                    for pi in range(1, len(pts)):
+                        t_cur, v_cur = pts[pi]
+                        t_prev, v_prev = pts[pi - 1]
+                        if (
+                            t_prev < bill_month_start_ts + 1800
+                            and v_prev > 1.0
+                            and v_cur < v_prev * 0.5
+                        ):
+                            lag_cut = pi
+                    if lag_cut > 0:
+                        clean_pts = pts[lag_cut:]
+                if clean_pts:
                     has_history = True
                     idx = 0
                     last_val = 0.0
                     for bi, edge in enumerate(edges):
-                        while idx < len(pts) and pts[idx][0] <= edge:
-                            last_val = max(last_val, pts[idx][1])
+                        while idx < len(clean_pts) and clean_pts[idx][0] <= edge:
+                            last_val = max(last_val, clean_pts[idx][1])
                             idx += 1
-                        values[bi] = round(last_val, 3)
+                        values[bi] = round(min(last_val, current_used), 3)
                     if values:
-                        values[-1] = round(max(values[-1], current_used), 3)
+                        values[-1] = round(current_used, 6)
                 elif values:
-                    values[-1] = round(current_used, 3)
-                period_total += values[-1] if values else 0.0
+                    values[-1] = round(current_used, 6)
             else:
-                # 24h / 7d 真实区间增量：基于相邻真实采样点累增，正确处理跨月清零，绝不对首点做 val-0 假峰值
+                # 24h / 7d 真实区间增量：基于相邻真实采样点累增，按北京时间 UTC+8 正确处理跨月清零
                 if len(pts) >= 2:
                     anchor_ts: int | None = None
                     anchor_val: float | None = None
@@ -1656,7 +1698,7 @@ def register(app: FastAPI) -> None:
                         if t <= start_ts:
                             anchor_ts = t
                             anchor_val = v
-                            d = dt.datetime.fromtimestamp(t, tz)
+                            d = dt.datetime.fromtimestamp(t, bill_tz)
                             anchor_month = (d.year, d.month)
                         else:
                             break
@@ -1669,7 +1711,7 @@ def register(app: FastAPI) -> None:
                             bi += 1
                         if bi >= len(edges):
                             break
-                        cur_dt = dt.datetime.fromtimestamp(t, tz)
+                        cur_dt = dt.datetime.fromtimestamp(t, bill_tz)
                         cur_month = (cur_dt.year, cur_dt.month)
                         if anchor_val is None:
                             # 窗口内首次观测作为基准点，避免把历史累计当成瞬间增量
@@ -1682,9 +1724,20 @@ def register(app: FastAPI) -> None:
                             delta = v - anchor_val
                             anchor_val = v
                             anchor_ts = t
-                            anchor_month = cur_month
+                            # 跨月 00:00–00:15 若 CDT 接口尚未清零且读数与上月锚点持平，保留上月 anchor_month，
+                            # 避免 2 分钟后真实归零时因同月被误吞成探针回摆导致后续整周增量归零。
+                            is_midnight_lag = (
+                                anchor_month is not None
+                                and cur_month != anchor_month
+                                and cur_dt.day == 1
+                                and cur_dt.hour == 0
+                                and cur_dt.minute < 15
+                                and abs(delta) < 0.05
+                            )
+                            if not is_midnight_lag:
+                                anchor_month = cur_month
                         elif anchor_month is not None and cur_month != anchor_month:
-                            # 跨月 CDT 计数器归零
+                            # 跨月 CDT 计数器归零（北京时间 UTC+8）
                             delta = v
                             anchor_val = v
                             anchor_ts = t
@@ -1693,18 +1746,72 @@ def register(app: FastAPI) -> None:
                             # 探针与 API 小幅回摆不计负值，也不下调基准防止重复计数
                             delta = 0.0
                         values[bi] = round(values[bi] + delta, 3)
-                    # 把最新实时 traffic_used 相对末尾采样的增量补齐到最后一桶
-                    if anchor_val is not None and current_used > anchor_val:
+                    # 把最新实时有效流量相对末尾采样的增量补齐到最后一桶（仅限同账期且更新时间不早于末尾采样）
+                    if (
+                        anchor_val is not None
+                        and is_fresh_month
+                        and latest_ts >= (anchor_ts or 0)
+                        and anchor_month == (bill_now.year, bill_now.month)
+                        and current_used > anchor_val
+                    ):
                         values[-1] = round(values[-1] + (current_used - anchor_val), 3)
                     if sample_pairs > 0 or (anchor_ts is not None and any(v > 0 for v in values)):
                         has_history = True
-                period_total += sum(values)
-            series.append(
+            ak_id = str(s.get("access_key_id") or "").strip()
+            pool_key = (
+                f"{repo.normalize_site(s.get('site'))}:{ak_id}:{aliyun.pool_of(s.get('region_id'))}"
+                if ak_id
+                else f"sid:{sid}"
+            )
+            raw_series.append(
                 {
+                    "pool_key": pool_key,
                     "server_id": sid,
                     "label": s.get("label") or f"#{sid}",
-                    "used_gb": round(current_used, 3),
+                    "used_gb": round(current_used, 6),
                     "values": values,
+                }
+            )
+        # 同账号同 CDT 池多实例去重合并（与首页顶部总流量口径一致，避免堆叠图重复叠加成 2 倍）
+        pooled: dict[str, dict[str, Any]] = {}
+        pool_order: list[str] = []
+        for item in raw_series:
+            pk = item["pool_key"]
+            cur = pooled.get(pk)
+            if cur is None:
+                pooled[pk] = {
+                    "server_id": item["server_id"],
+                    "label": item["label"],
+                    "used_gb": item["used_gb"],
+                    "values": list(item["values"]),
+                    "count": 1,
+                }
+                pool_order.append(pk)
+            else:
+                cur["count"] += 1
+                if item["used_gb"] > cur["used_gb"]:
+                    cur["used_gb"] = item["used_gb"]
+                    cur["label"] = item["label"]
+                cur["values"] = [
+                    round(max(a, b), 6) for a, b in zip(cur["values"], item["values"])
+                ]
+        series: list[dict[str, Any]] = []
+        period_total = 0.0
+        for pk in pool_order:
+            item = pooled[pk]
+            lbl = (
+                f"{item['label']} 等 {item['count']} 台（同池）"
+                if item["count"] > 1
+                else item["label"]
+            )
+            vals = item["values"]
+            period_total += (vals[-1] if vals else 0.0) if mode == "cumulative" else sum(vals)
+            series.append(
+                {
+                    "server_id": item["server_id"],
+                    "label": lbl,
+                    "used_gb": item["used_gb"],
+                    "values": vals,
                 }
             )
         return {
@@ -1713,6 +1820,8 @@ def register(app: FastAPI) -> None:
             "has_history": has_history,
             "period_total_gb": round(period_total, 3),
             "labels": labels,
+            "days": day_nums,
+            "today_day": bill_now.day,
             "series": series,
         }
 

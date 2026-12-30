@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, cost, ddns, dns, eip, messages, notify, repo, settings
+from . import aliyun, balance, billing, cost, ddns, dns, eip, messages, netprobe, notify, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-management.scheduler")
@@ -561,6 +561,10 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 event_id,
                 f"当前 {info.status}{suffix}，等待到位",
             )
+    try:
+        netprobe.expire_pending_eip_events(now_ts=now)
+    except Exception:  # noqa: BLE001
+        log.exception("清理超时换 IP 探针复核事件失败")
 
 
 def _status_reached(info, pending: str) -> bool:

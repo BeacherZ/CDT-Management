@@ -251,7 +251,7 @@ def _reason_text(reason: str) -> str:
         "new": "首次指派",
         "traffic": "当班流量到阈值",
         "stall": "当班多次拉起未成功",
-        "netprobe": "当班三网阻断",
+        "netprobe": "当班探活阻断",
         "manual": "手动均衡",
         "flow": "当班用量领先",
         "restart": "当班掉线后重新拉起",
@@ -282,7 +282,7 @@ def _settle_note(
     if reason == "stall":
         return f"当班多次拉起未成功，改由 {label} 接班（{used_target:.2f} GB）"
     if reason == "netprobe":
-        return f"当班三网阻断，故障转移至 {label}（{used_target:.2f} GB）"
+        return f"当班探活阻断，故障转移至 {label}（{used_target:.2f} GB）"
     if reason == "restart":
         return f"当班掉线，已重新拉起 {label}（{used_target:.2f} GB）"
     used_prev = _used(prev) if prev is not None else 0.0
@@ -1029,11 +1029,11 @@ def _finish_switch(
     new_group = reason == "new"
     if failover:
         # 换班的故障转移标题把原因写在结论里（「当班超限，故障转移」/「当班未就绪，
-        # 故障转移」/「当班三网阻断，故障转移」）：标题末尾的括号固定留给对象。
+        # 故障转移」/「当班探活阻断，故障转移」）：标题末尾的括号固定留给对象。
         if reason == "stall":
             cause = "当班未就绪"
         elif reason == "netprobe":
-            cause = "当班三网阻断"
+            cause = "当班探活阻断"
         else:
             cause = "当班超限"
         title = messages.ev(f"{cause}，故障转移", messages.obj_balance(str(group.get("name") or "")))
@@ -1635,7 +1635,7 @@ def _open_event(group: dict[str, Any], pick: dict[str, Any], reason: str) -> int
         detail = "等待运行到位"
         kind = "balance_recover"
     elif reason == "netprobe":
-        title = messages.ev("当班三网阻断，故障转移中", messages.obj_balance(name))
+        title = messages.ev("当班探活阻断，故障转移中", messages.obj_balance(name))
         detail = f"等待当班 {label} 到位"
         kind = "balance_failover"
     else:

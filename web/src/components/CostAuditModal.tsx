@@ -58,7 +58,7 @@ function consoleLinkOf(item: CostAuditItem): { url: string; label: string } {
     case 'billed_orphan':
       return {
         url: intl
-          ? 'https://usercenter2-intl.aliyun.com/finance/bill-manage/bill-overview'
+          ? 'https://billing-cost.console.alibabacloud.com/'
           : 'https://usercenter2.aliyun.com/finance/bill-manage/bill-overview',
         label: '查看账单明细',
       }
@@ -69,7 +69,7 @@ function consoleLinkOf(item: CostAuditItem): { url: string; label: string } {
     case 'orphan_snapshot':
       return { url: `https://ecs.console.${root}/storage/snapshots/region/${region}`, label: '快照控制台' }
     case 'keep_charging':
-      return { url: `https://ecs.console.${root}/server/${region}/detail`, label: 'ECS 控制台' }
+      return { url: `https://ecs.console.${root}/server/region/${region}`, label: 'ECS 控制台' }
     default:
       return { url: `https://home.console.${root}/`, label: '阿里云控制台' }
   }

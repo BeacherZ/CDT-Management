@@ -597,7 +597,7 @@ function ServerTable({
                       <MapPin size={11} />
                       {/* 地域名长度不一（中国香港 / 日本（东京）），列一窄就会顶到右边的公网 IP 上，
                           这里交给省略号收尾，完整名字放 title */}
-                      <span className="server-table-cell-text" title={regionLabel(server.region_id)}>
+                      <span className="server-table-cell-text" title={server.region_id}>
                         {regionLabel(server.region_id)}
                       </span>
                     </span>

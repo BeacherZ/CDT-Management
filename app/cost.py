@@ -1299,6 +1299,20 @@ def refresh_all(
             _step(
                 f"已同步实时汇率：1 USD = ¥{fx_res['usd_cny']:.2f}（{fx_res['source']}）"
             )
+        try:
+            from . import regions as _regions
+
+            reg_res = _regions.refresh_all()
+            if reg_res.get("ok"):
+                parts = []
+                if "china" in reg_res["counts"]:
+                    parts.append(f"中国站 {reg_res['counts']['china']} 个")
+                if "international" in reg_res["counts"]:
+                    parts.append(f"国际站 {reg_res['counts']['international']} 个")
+                if parts:
+                    _step(f"已同步阿里云地域对照表（{' · '.join(parts)}）")
+        except Exception:  # noqa: BLE001 - 地域同步失败绝不影响费用主流程
+            log.exception("同步阿里云地域对照表异常")
         _step("分析中…")
         try:
             snapshot()
@@ -2840,12 +2854,19 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
     items.sort(key=lambda it: server_pos.get(int(it["server_id"]), 1 << 30))
     last_refresh_at = max((int(acct.get("updated_at") or 0) for acct in account_items), default=0)
 
-    # 聚合当月按日累计曲线（按币种）：1..today 用真实账单累计，today+1..month_days 按预测线性递进到月末预测
+    # 聚合当月按日累计曲线（按币种）：
+    # - by_currency：原账单毛消费（供悬停明细与纯国际站免单监控用）；
+    # - payable_by_currency：扣除国际站免单账号按量消费后的实付曲线（供首页与「预测本月实付」严格对齐）。
     daily_by_cur: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    daily_pay_by_cur: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     for ident, bucket in buckets.items():
-        if ident not in summary_by_ident:
+        acct_sum = summary_by_ident.get(ident)
+        if acct_sum is None:
             continue
         cur = str(bucket.get("currency") or "CNY")
+        acct_payg_waived = (
+            acct_sum.get("waiver_threshold") is not None and bool(acct_sum.get("payg_waived"))
+        )
         for row in bucket.get("rows") or []:
             day_s = str(row.get("billing_date") or "")
             if not day_s.startswith(cycle) or day_s > today.isoformat():
@@ -2854,42 +2875,83 @@ def snapshot(now_ts: float | None = None) -> dict[str, Any]:
                 dnum = int(day_s[8:10])
             except ValueError:
                 continue
-            daily_by_cur[cur][dnum] += _f(row.get("pretax_amount"))
+            amt = _f(row.get("pretax_amount"))
+            daily_by_cur[cur][dnum] += amt
+            if (not acct_payg_waived) or is_subscription_row(row) or is_subscription_refund_row(row):
+                daily_pay_by_cur[cur][dnum] += amt
     cur_mtd: dict[str, float] = defaultdict(float)
     cur_proj: dict[str, float] = defaultdict(float)
+    cur_pay_mtd: dict[str, float] = defaultdict(float)
+    cur_pay_proj: dict[str, float] = defaultdict(float)
     for acct in account_items:
         cur = str(acct.get("currency") or "CNY")
-        if acct.get("month_to_date") is not None:
-            cur_mtd[cur] += float(acct["month_to_date"])
-        if acct.get("projected_month") is not None:
-            cur_proj[cur] += float(acct["projected_month"])
+        acct_mtd = float(acct["month_to_date"]) if acct.get("month_to_date") is not None else None
+        acct_proj = float(acct["projected_month"]) if acct.get("projected_month") is not None else None
+        acct_prepaid = float(acct.get("prepaid_month_to_date") or 0.0)
+        acct_waived = acct.get("waiver_threshold") is not None and bool(acct.get("payg_waived"))
+        if acct_mtd is not None:
+            cur_mtd[cur] += acct_mtd
+            cur_pay_mtd[cur] += acct_prepaid if acct_waived else acct_mtd
+        if acct_proj is not None:
+            cur_proj[cur] += acct_proj
+            pay_proj = (
+                float(acct["projected_payable"])
+                if acct.get("projected_payable") is not None
+                else (acct_prepaid if acct_waived else acct_proj)
+            )
+            cur_pay_proj[cur] += pay_proj
     all_curs = sorted(set(daily_by_cur) | set(cur_mtd) | set(cur_proj))
     cum_cur: dict[str, float] = {c: 0.0 for c in all_curs}
+    cum_pay_cur: dict[str, float] = {c: 0.0 for c in all_curs}
     daily_curve: list[dict[str, Any]] = []
     future_span = max(1, month_days - today.day)
     for dnum in range(1, month_days + 1):
         is_fc = dnum > today.day
         vals: dict[str, float] = {}
+        pay_vals: dict[str, float] = {}
         for c in all_curs:
             if not is_fc:
                 if dnum == today.day:
                     cum_cur[c] = cur_mtd.get(c, cum_cur[c] + daily_by_cur[c].get(dnum, 0.0))
+                    cum_pay_cur[c] = cur_pay_mtd.get(c, cum_pay_cur[c] + daily_pay_by_cur[c].get(dnum, 0.0))
                 else:
                     cum_cur[c] += daily_by_cur[c].get(dnum, 0.0)
+                    cum_pay_cur[c] += daily_pay_by_cur[c].get(dnum, 0.0)
                     if c in cur_mtd:
                         cum_cur[c] = min(cum_cur[c], cur_mtd[c])
-                vals[c] = round(cum_cur[c], 4)
+                    if c in cur_pay_mtd:
+                        cum_pay_cur[c] = min(cum_pay_cur[c], cur_pay_mtd[c])
+                vals[c] = round(max(0.0, cum_cur[c]), 4)
+                pay_vals[c] = round(max(0.0, cum_pay_cur[c]), 4)
             else:
                 ratio = (dnum - today.day) / future_span
                 base_v = cur_mtd.get(c, cum_cur[c])
                 end_v = cur_proj.get(c, base_v)
-                vals[c] = round(base_v + (end_v - base_v) * ratio, 4)
+                vals[c] = round(max(0.0, base_v + (end_v - base_v) * ratio), 4)
+                pay_base = cur_pay_mtd.get(c, cum_pay_cur[c])
+                pay_end = cur_pay_proj.get(c, pay_base)
+                pay_vals[c] = round(max(0.0, pay_base + (pay_end - pay_base) * ratio), 4)
         daily_curve.append(
             {
                 "day": dnum,
                 "date": f"{cycle}-{dnum:02d}",
                 "is_forecast": is_fc,
                 "by_currency": vals,
+                "payable_by_currency": pay_vals,
+            }
+        )
+    # 月末最后一天 24 点前整月账单尚未真正结清（阿里云 T+1 / 小时出账滞后），
+    # 无论实付是否已追平或反超预测，当天全天保留月末预测终点与标签，过零点切新月。
+    if today.day >= month_days:
+        daily_curve.append(
+            {
+                "day": month_days,
+                "date": today.isoformat(),
+                "is_forecast": True,
+                "by_currency": {c: round(max(0.0, cur_proj.get(c, cur_mtd.get(c, 0.0))), 4) for c in all_curs},
+                "payable_by_currency": {
+                    c: round(max(0.0, cur_pay_proj.get(c, cur_pay_mtd.get(c, 0.0))), 4) for c in all_curs
+                },
             }
         )
 

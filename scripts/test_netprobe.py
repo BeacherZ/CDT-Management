@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""反向三网探活模块回归测试（dry-run，不联网）。
+"""反向探针模块回归测试（dry-run，不联网）。
 
 覆盖：
 1. 默认配置为上海电信/联通/移动 3 个 Zstatic CDN 节点，默认关闭且默认策略为仅告警；
-2. 单网异常（1/3 不通）标为 degraded，不叠加连续阻断计数、不触发告警与换 IP；
-3. 海外基准不通（intl_ok=false）判为 local_down，绝不误判为 IP 被墙；
+2. 单节点异常（1/3 不通）标为 degraded，不叠加连续阻断计数、不触发告警与换 IP；
+3. 海外基准不通（intl_ok=false）判为 local_down，绝不误判为 IP 阻断；
 4. 逐级确认：40 秒内重复上报不叠加轮数，跨 3 轮全断才升级为 blocked 并生成与超限停机同版式的通知；
 5. 自动换 IP 护栏：目标 < 2 个拒绝、未开本机开关拒绝、达每日上限熔断、冷却期内不重复触发；
-6. 线路恢复后自动清零 fail_streak 并推送三网恢复报告。
+6. 线路恢复后自动清零 fail_streak 并推送反向探针恢复报告。
 
 跑法：python scripts/test_netprobe.py
 """
@@ -38,6 +38,7 @@ class NetProbeTest(unittest.TestCase):
             db.execute(f"DELETE FROM {table}")
         self.sent: list[notify.Message] = []
         self._orig_send_all = notify.send_all
+        self._orig_mock_delay = None
         notify.send_all = lambda cfg, msg: (self.sent.append(msg) or {"telegram": "ok"})  # type: ignore[assignment]
         netprobe.save_config(
             {
@@ -52,6 +53,9 @@ class NetProbeTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send_all
+        if self._orig_mock_delay is not None:
+            from app import settings
+            settings.MOCK_OP_DELAY = self._orig_mock_delay
 
     def _add_running_server(self, *, enable_probe: bool = True) -> dict:
         sid = repo.upsert_server(
@@ -140,11 +144,11 @@ class NetProbeTest(unittest.TestCase):
         self.assertEqual(r3["state"], "blocked")
         self.assertEqual(len(self.sent), 1)
         msg = self.sent[0]
-        self.assertIn("CDT 三网阻断报告（单机保活）", msg.title)
+        self.assertIn("CDT 反向探针阻断报告（单机保活）", msg.title)
         self.assertIn("┃ 📦 实例：", msg.html)
         self.assertIn("┃ 🌐 ＩＰ：47.243.66.88", msg.html)
         self.assertIn("┃ 📍 地域：中国香港", msg.html)
-        self.assertIn("┃ 📡 三网：", msg.html)
+        self.assertIn("┃ 📡 探测：", msg.html)
         self.assertIn("┃ 🧭 处置：", msg.html)
         self.assertIn(messages.SEP, msg.html)
 
@@ -157,7 +161,7 @@ class NetProbeTest(unittest.TestCase):
         self.assertEqual(rec["state"], "ok")
         self.assertEqual(rec["fail_streak"], 0)
         self.assertEqual(len(self.sent), 2)
-        self.assertIn("CDT 三网恢复报告（单机保活）", self.sent[1].title)
+        self.assertIn("CDT 反向探针恢复报告（单机保活）", self.sent[1].title)
 
     def test_auto_replace_eip_daily_cap_and_min_targets_guard(self) -> None:
         from app import aliyun
@@ -213,6 +217,163 @@ class NetProbeTest(unittest.TestCase):
         st_new = netprobe.describe_server(srv, now_ts=now + 10)
         self.assertFalse(st_new["upgrade_needed"])
         self.assertEqual(st_new["state"], "pending")
+
+    def _prepare_running_eip_server(
+        self,
+        *,
+        enable_probe: bool = True,
+        start_mock: bool = True,
+        reported_ago: int | None = 30,
+    ) -> int:
+        from app import aliyun, eip, probe, settings
+        import time as _time
+
+        if self._orig_mock_delay is None:
+            self._orig_mock_delay = settings.MOCK_OP_DELAY
+        settings.MOCK_OP_DELAY = 0.0
+        eip.clear_caches()
+
+        srv = self._add_running_server(enable_probe=enable_probe)
+        sid = int(srv["id"])
+        raw, hashed = probe.make_token()
+        repo.set_probe_token(sid, hashed, raw)
+        if reported_ago is not None:
+            repo.record_probe(sid, 1.5, int(_time.time()) - reported_ago)
+        account = repo.get_server(sid, decrypt_secret=True)
+        if start_mock:
+            aliyun.start_instance(account)
+        else:
+            aliyun.stop_instance(account)
+        info = aliyun.get_instance(account)
+        repo.update_server_runtime(sid, status=info.status, public_ip=info.public_ip)
+        return sid
+
+    def test_eip_replace_event_waits_for_first_heartbeat_ok(self) -> None:
+        from app import eip
+        import uuid
+
+        sid = self._prepare_running_eip_server(enable_probe=True, start_mock=True)
+
+        prev = eip.preview(sid, force=True)
+        eip.enqueue(sid, uuid.uuid4().hex, prev["old_ip"], prev["confirmation"], keep_old=False)
+        self.assertTrue(eip.process_one())
+
+        # 换 IP 任务本身必须立刻结束（不阻塞弹窗与自动化），但事件保持 running 等首次心跳
+        op = eip.status(sid)
+        self.assertIsNotNone(op)
+        self.assertFalse(op["pending"])
+        self.assertTrue(op["awaiting_netprobe"])
+        self.assertEqual(eip.pending_ids(), set())
+        ev = op["event"]
+        self.assertEqual(ev["status"], "running")
+        self.assertEqual(ev["pending_kind"], "eip_netprobe")
+        self.assertEqual(ev["pending_status"], "")
+        self.assertIn("反向探针复核中", ev["detail"])
+        self.assertEqual(repo.list_pending_events(), [])
+
+        base = int(ev["pending_ts"] or ev["ts"])
+        srv = repo.get_server(sid)
+        # 切换后未超过「绑定后单轮探测上界（timeout+4=7s）」的心跳视为可能旧 IP 发起，先不收尾
+        netprobe.ingest(srv, {"targets": self._targets((True, True, True)), "intl_ok": True}, now_ts=base + 5)
+        self.assertEqual(repo.get_event(ev["id"])["status"], "running")
+
+        # 绑定后下次真实心跳（+10s >= 7s）→ 立刻收尾事件为 done，文案与反向探针模块一致（连通正常）
+        netprobe.ingest(srv, {"targets": self._targets((True, True, True)), "intl_ok": True}, now_ts=base + 10)
+        done_ev = repo.get_event(ev["id"])
+        self.assertEqual(done_ev["status"], "done")
+        self.assertIn("反向探针：连通正常", done_ev["detail"])
+        self.assertNotIn("反向探针复核中", done_ev["detail"])
+        self.assertTrue(any("反向探针复核：连通正常" in p["text"] for p in done_ev["progress"]))
+
+    def test_eip_replace_event_settles_on_first_blocked_round_without_waiting_3_rounds(self) -> None:
+        from app import eip
+        import uuid
+
+        sid = self._prepare_running_eip_server(enable_probe=True, start_mock=True)
+
+        prev = eip.preview(sid, force=True)
+        eip.enqueue(sid, uuid.uuid4().hex, prev["old_ip"], prev["confirmation"], keep_old=True)
+        self.assertTrue(eip.process_one())
+        ev = eip.status(sid)["event"]
+        base = int(ev["pending_ts"] or ev["ts"])
+        srv = repo.get_server(sid)
+
+        # +10s 抵达的在途失败心跳被护栏跳过（< 3*timeout+8=17s，可能是旧 IP 时期发起的 Stage-1 复核）
+        netprobe.ingest(
+            srv,
+            {"targets": self._targets((False, False, False)), "intl_ok": True, "rechecked": True},
+            now_ts=base + 10,
+        )
+        self.assertEqual(repo.get_event(ev["id"])["status"], "running")
+
+        # +20s（>= 17s）首次绑定后真实失败心跳 → 不等 3 轮确认，立刻收尾事件并标 warning；探针自身仍保持第 1 轮 suspected
+        res = netprobe.ingest(
+            srv,
+            {"targets": self._targets((False, False, False)), "intl_ok": True, "rechecked": True},
+            now_ts=base + 20,
+        )
+        self.assertEqual(res["state"], "suspected")
+        done_ev = repo.get_event(ev["id"])
+        self.assertEqual(done_ev["status"], "done")
+        self.assertEqual(done_ev["level"], "warning")
+        self.assertIn("全部探活节点不通", done_ev["detail"])
+
+    def test_eip_replace_event_expires_when_no_heartbeat_arrives(self) -> None:
+        from app import eip
+        import uuid
+
+        sid = self._prepare_running_eip_server(enable_probe=True, start_mock=True)
+
+        prev = eip.preview(sid, force=True)
+        eip.enqueue(sid, uuid.uuid4().hex, prev["old_ip"], prev["confirmation"], keep_old=False)
+        self.assertTrue(eip.process_one())
+        ev = eip.status(sid)["event"]
+        base = int(ev["pending_ts"] or ev["ts"])
+
+        # 未超时不关闭
+        self.assertEqual(netprobe.expire_pending_eip_events(now_ts=base + 120), 0)
+        self.assertEqual(repo.get_event(ev["id"])["status"], "running")
+
+        # 满 180s 超时自动收尾，绝不永久转圈
+        self.assertEqual(netprobe.expire_pending_eip_events(now_ts=base + 180), 1)
+        done_ev = repo.get_event(ev["id"])
+        self.assertEqual(done_ev["status"], "done")
+        self.assertIn("反向探针：上报超时", done_ev["detail"])
+
+    def test_eip_replace_on_stopped_server_does_not_wait_for_netprobe(self) -> None:
+        from app import eip
+        import uuid
+
+        sid = self._prepare_running_eip_server(enable_probe=True, start_mock=False)
+        prev = eip.preview(sid, force=True)
+        eip.enqueue(sid, uuid.uuid4().hex, prev["old_ip"], prev["confirmation"], keep_old=False)
+        self.assertTrue(eip.process_one())
+        op = eip.status(sid)
+        self.assertFalse(op["pending"])
+        self.assertFalse(op["awaiting_netprobe"])
+        self.assertEqual(op["event"]["status"], "done")
+
+    def test_eip_replace_skips_wait_when_probe_never_reported_or_long_offline(self) -> None:
+        from app import eip
+        import uuid
+
+        # 仅生成令牌并打开开关，但从未实际在 VPS 安装运行过（probe_last_at==0）→ 不转圈空等
+        sid_never = self._prepare_running_eip_server(enable_probe=True, start_mock=True, reported_ago=None)
+        prev = eip.preview(sid_never, force=True)
+        eip.enqueue(sid_never, uuid.uuid4().hex, prev["old_ip"], prev["confirmation"], keep_old=False)
+        self.assertTrue(eip.process_one())
+        op_never = eip.status(sid_never)
+        self.assertFalse(op_never["awaiting_netprobe"])
+        self.assertEqual(op_never["event"]["status"], "done")
+
+        # 脚本已失联超过 24 小时 → 不转圈空等
+        sid_old = self._prepare_running_eip_server(enable_probe=True, start_mock=True, reported_ago=25 * 3600)
+        prev2 = eip.preview(sid_old, force=True)
+        eip.enqueue(sid_old, uuid.uuid4().hex, prev2["old_ip"], prev2["confirmation"], keep_old=False)
+        self.assertTrue(eip.process_one())
+        op_old = eip.status(sid_old)
+        self.assertFalse(op_old["awaiting_netprobe"])
+        self.assertEqual(op_old["event"]["status"], "done")
 
 
 def tearDownModule() -> None:

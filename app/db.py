@@ -431,7 +431,9 @@ DEFAULTS: dict[str, str] = {
     "cost_price_days": "7",
     # 内部记录：上一次自动重新分析的本地日期（YYYY-MM-DD），保证每天只跑一次
     "cost_last_auto_day": "",
-    # 反向三网探活：总开关默认开启（单台实例默认关闭，按需勾选），默认上海三网节点（Zstatic CDN），默认仅告警不自动换 IP
+    # 阿里云动态地域对照表缓存（跟随费用分析定时与手动刷新自动更新）
+    "region_catalog_json": "",
+    # 反向探针：总开关默认开启（单台实例默认关闭，按需勾选），默认 3 个 Zstatic CDN 探活节点（支持自定义），默认仅告警不自动换 IP
     "netprobe_enabled": "1",
     "netprobe_targets": (
         '[{"id":"sh-ct","label":"上海电信","host":"sh-ct-v4.ip.zstaticcdn.com","port":80},'

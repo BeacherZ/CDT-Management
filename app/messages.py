@@ -32,7 +32,7 @@ import html as html_lib
 import re
 from typing import Any
 
-from . import aliyun, notify
+from . import aliyun, notify, regions
 
 SEP = "━━━━━━━━━━━━━━━"
 
@@ -373,7 +373,7 @@ def eip_replace(
     if instance_id:
         lines.append(f"┃ 📦 实例：<code>{esc(instance_id)}</code>")
     if region_id:
-        lines.append(f"┃ 📍 地域：{esc(REGION_LABELS.get(region_id, region_id))}")
+        lines.append(f"┃ 📍 地域：{esc(regions.label_of(region_id))}")
     if not success and from_ip:
         lines.append(f"┃ 🌐 当前 IP：{esc(from_ip)}")
     elif success and ip:
@@ -397,62 +397,19 @@ def eip_replace(
 # 块
 # --------------------------------------------------------------------------
 
-REGION_LABELS = {
-    # -- 中国内地 --
-    "cn-qingdao": "华北 1（青岛）",
-    "cn-beijing": "华北 2（北京）",
-    "cn-zhangjiakou": "华北 3（张家口）",
-    "cn-huhehaote": "华北 5（呼和浩特）",
-    "cn-wulanchabu": "华北 6（乌兰察布）",
-    "cn-hangzhou": "华东 1（杭州）",
-    "cn-shanghai": "华东 2（上海）",
-    "cn-nanjing": "华东 5（南京-本地地域）",
-    "cn-fuzhou": "华东 6（福州-本地地域）",
-    "cn-shenzhen": "华南 1（深圳）",
-    "cn-heyuan": "华南 2（河源）",
-    "cn-guangzhou": "华南 3（广州）",
-    "cn-chengdu": "西南 1（成都）",
-    "cn-wuhan-lr": "华中 1（武汉-本地地域）",
-    # -- 中国港澳台 --
-    "cn-hongkong": "中国香港",
-    "cn-macau": "中国澳门",
-    # -- 亚太 --
-    "ap-southeast-1": "新加坡",
-    "ap-southeast-2": "澳大利亚（悉尼）",
-    "ap-southeast-3": "马来西亚（吉隆坡）",
-    "ap-southeast-5": "印度尼西亚（雅加达）",
-    "ap-southeast-6": "菲律宾（马尼拉）",
-    "ap-southeast-7": "泰国（曼谷）",
-    "ap-southeast-8": "马来西亚（柔佛）",
-    "ap-northeast-1": "日本（东京）",
-    "ap-northeast-2": "韩国（首尔）",
-    "ap-south-1": "印度（孟买）",
-    # -- 欧洲 --
-    "eu-central-1": "德国（法兰克福）",
-    "eu-west-1": "英国（伦敦）",
-    # -- 美洲 --
-    "us-west-1": "美国（硅谷）",
-    "us-east-1": "美国（弗吉尼亚）",
-    "na-south-1": "墨西哥",
-    "sa-east-1": "巴西（圣保罗）",
-    # -- 中东 --
-    "me-east-1": "阿联酋（迪拜）",
-    "me-central-1": "沙特阿拉伯（利雅得）",
-}
+REGION_LABELS = dict(regions._BASELINE_LABELS)
 
 
 def _region(server: dict[str, Any]) -> str:
     """地域：ECS DescribeInstances 返回的 RegionId 翻成中文名，没读到给「-」。
 
-    RegionId 本身是 API 原值（cn-hongkong / ap-northeast-1 这种代码），
-    直接摆进通知用户看不懂，这里翻译成人话，清单外的代码原样返回、不猜。
-    表里是阿里云全局地域（含已关停的本地地域，仅用于翻译老旧机器）；
-    创建服务器时的可选列表是 web/src/regions.ts，那边只管能买到的地域。
+    优先读动态同步的阿里云地域中文对照表（app/regions.py），再回退内置基线表；
+    清单外的代码原样返回、不猜。
     """
     raw = str(server.get("region_id") or "").strip()
     if not raw:
         return "-"
-    return REGION_LABELS.get(raw, raw)
+    return regions.label_of(raw)
 
 
 def running_block(
@@ -566,7 +523,7 @@ def shift_failover(
         cause = "当班实例疑被抢占，保活超时"
         taken_label = "离线账号"
     elif reason == "netprobe":
-        cause = "当班实例三网阻断"
+        cause = "当班实例反向探针阻断"
         taken_label = "阻断账号"
     else:
         cause = "当班实例流量超限"
@@ -669,7 +626,7 @@ def balance_failover(
         cause = "当班实例疑被抢占，多次拉起未成功"
         taken_label = "离线账号"
     elif reason == "netprobe":
-        cause = "当班实例三网阻断"
+        cause = "当班实例反向探针阻断"
         taken_label = "阻断账号"
     else:
         cause = "当班实例流量超限"
@@ -917,7 +874,7 @@ def over_limit(server: dict[str, Any], scope: str, mode: str | None = None) -> n
 
 
 def _netprobe_targets_text(targets: list[dict[str, Any]]) -> str:
-    """把三网探测明细拼成一行：`上海电信 38ms · 上海联通 42ms · 上海移动 ✗`。"""
+    """把探活节点明细拼成一行：`上海电信 38ms · 上海联通 42ms · 上海移动 ✗`。"""
     parts: list[str] = []
     for item in targets or []:
         name = html_lib.escape(str(item.get("label") or item.get("host") or "节点"))
@@ -939,9 +896,9 @@ def netprobe_blocked(
     scope: str = SCOPE_IDLE,
     ddns_status: str = "",
 ) -> notify.Message:
-    """🚨 三网阻断报告：版式、图标行与超限停机 / 抢占恢复逐行对齐。"""
+    """🚨 反向探针阻断报告：版式、图标行与超限停机 / 抢占恢复逐行对齐。"""
     total = len(targets)
-    headline = f"连续 {streak} 轮全部 {total} 个国内节点 TCP 不可达（海外基准正常），{action_note}。"
+    headline = f"连续 {streak} 轮全部 {total} 个探活节点 TCP 不可达（海外基准正常），{action_note}。"
     lines = [
         headline,
         "如有需要，可在管理后台「模块 → 反向探针」查看详情或手动处置。",
@@ -955,7 +912,7 @@ def netprobe_blocked(
     lines += [
         f"┃ 📍 地域：{_region(server)}",
         _used_line(server),
-        f"┃ 📡 三网：{_netprobe_targets_text(targets)}",
+        f"┃ 📡 探测：{_netprobe_targets_text(targets)}",
         f"┃ 🧭 处置：{html_lib.escape(action_note)}",
         f"┃ {_state_icon(server)} 状态：{_status(server)}",
         SEP,
@@ -963,7 +920,7 @@ def netprobe_blocked(
     return _titled(
         "netprobe_blocked",
         "🚨",
-        title_of("三网阻断", group_name, scope=scope),
+        title_of("反向探针阻断", group_name, scope=scope),
         "\n".join(lines),
     )
 
@@ -976,9 +933,9 @@ def netprobe_recovered(
     scope: str = SCOPE_IDLE,
     ddns_status: str = "",
 ) -> notify.Message:
-    """🟢 三网恢复报告：与抢占恢复 / 超限停机同一套图标行版式。"""
+    """🟢 反向探针恢复报告：与抢占恢复 / 超限停机同一套图标行版式。"""
     lines = [
-        "国内三网节点已恢复联通，连续阻断计数已自动清零。",
+        "探活节点已恢复连通，连续阻断计数已自动清零。",
         "",
         f"🖥 {_label(server)}",
         f"┃ 📦 实例：<code>{_instance(server)}</code>",
@@ -989,14 +946,14 @@ def netprobe_recovered(
     lines += [
         f"┃ 📍 地域：{_region(server)}",
         _used_line(server),
-        f"┃ 📡 三网：{_netprobe_targets_text(targets)}",
+        f"┃ 📡 探测：{_netprobe_targets_text(targets)}",
         f"┃ {_state_icon(server)} 状态：{_status(server)}",
         SEP,
     ]
     return _titled(
         "netprobe_recovered",
         "🟢",
-        title_of("三网恢复", group_name, scope=scope),
+        title_of("反向探针恢复", group_name, scope=scope),
         "\n".join(lines),
     )
 

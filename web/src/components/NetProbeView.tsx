@@ -294,7 +294,7 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
         <div>
           <h1>反向探针</h1>
           <p>
-            复用流量探针每分钟向国内三网发起轻量 TCP 握手探测，第一时间发现公网 IP 阻断或线路异常；连续确认阻断且海外基准正常时，自动推送告警、故障转移或更换 EIP。
+            复用流量探针每分钟向指定探活节点发起轻量 TCP 握手探测，第一时间发现公网 IP 阻断或线路异常；连续确认阻断且海外基准正常时，自动推送告警、故障转移或更换 EIP。
           </p>
         </div>
       </div>
@@ -325,7 +325,7 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
               </div>
               <div className="dns-provider-bar-right">
                 <div className="dns-provider-chips">
-                  <span className="dns-provider-chip">{cfg.targets.length} 个国内节点</span>
+                  <span className="dns-provider-chip">{cfg.targets.length} 个探活节点</span>
                   <span className="dns-provider-chip">连续 {cfg.confirm_rounds} 轮确认</span>
                   <span className="dns-provider-chip">策略：{ACTION_LABELS[cfg.action]}</span>
                 </div>
@@ -336,6 +336,7 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
                 <button
                   type="button"
                   className="btn primary"
+                  title="刷新面板已收到的最新探针心跳"
                   onClick={() => void load(true)}
                   disabled={loading || refreshing}
                 >
@@ -561,14 +562,14 @@ export default function NetProbeView({ onChanged }: { onChanged?: () => void } =
             )}
             <div className="field">
               <div className="np-cfg-label-row">
-                <label>国内 TCP 探活目标（默认上海电信 / 联通 / 移动）</label>
+                <label>TCP 探活目标（默认上海电信 / 联通 / 移动，支持自定义）</label>
                 <a
                   href="https://www.zstaticcdn.com/"
                   target="_blank"
                   rel="noreferrer"
                   className="np-ext-link"
                 >
-                  Zstatic 三网节点目录 <ExternalLink size={11} />
+                  Zstatic 节点目录 <ExternalLink size={11} />
                 </a>
               </div>
               <div className="np-target-list">

@@ -79,7 +79,7 @@ export default function CommandPalette({
       { id: 'nav-dns', group: '导航', label: '模块 · DDNS', sub: `${overview.dns.records.length} 条记录`, icon: Globe2, run: () => onNavigate('modules', undefined, 'ddns') },
       { id: 'nav-notify', group: '导航', label: '模块 · 事件报告', sub: '事件列表、通知渠道与推送类别', icon: BellRing, run: () => onNavigate('modules', undefined, 'notify') },
       { id: 'nav-cost', group: '导航', label: '模块 · 费用分析', sub: '月账单预测与费用排雷', icon: Wallet, run: () => onNavigate('modules', undefined, 'cost') },
-      { id: 'nav-netprobe', group: '导航', label: '模块 · 反向探针', sub: '国内三网反向 TCP 探活与处置', icon: Radio, run: () => onNavigate('modules', undefined, 'netprobe') },
+      { id: 'nav-netprobe', group: '导航', label: '模块 · 反向探针', sub: '反向 TCP 探活与阻断处置', icon: Radio, run: () => onNavigate('modules', undefined, 'netprobe') },
       { id: 'nav-settings', group: '导航', label: '系统设置', sub: '常规 / 安全 / 备份 / 关于', icon: SettingsIcon, run: () => onNavigate('settings') },
       { id: 'act-sync', group: '快捷操作', label: '立即触发一轮同步', sub: 'Reconcile', icon: RefreshCw, run: onReconcile },
       {

@@ -2503,7 +2503,7 @@ class Engine:
                 elif failover_reason == "traffic":
                     label = "当班超限，故障转移"
                 elif failover_reason == "netprobe":
-                    label = "当班三网阻断，故障转移"
+                    label = "当班探活阻断，故障转移"
                 else:
                     label = "故障转移"
                 kind = "shift_failover"
@@ -3516,7 +3516,7 @@ class Engine:
     def failover_switch(
         self, group_id: int, server_id: int, *, reason: str = "netprobe"
     ) -> dict[str, Any]:
-        """由外部健康检测（如反向探针确认三网阻断）触发组内故障转移。
+        """由外部健康检测（如反向探针确认阻断）触发组内故障转移。
 
         走正式的 failover 状态机（failover=1 / failover_from / failover_reason），
         切换落位后按 notify_on_failover 推送标准「CDT 故障转移报告」，而非手动换班报告。
@@ -3576,13 +3576,13 @@ class Engine:
             for stale in repo.running_events(group_id, _GROUP_EVENT_KINDS):
                 stale_id = int(stale["id"])
                 repo.add_event_progress(
-                    stale_id, f"已被三网阻断故障转移取代（改由 {to_label} 接班）"
+                    stale_id, f"已被探活阻断故障转移取代（改由 {to_label} 接班）"
                 )
                 repo.finish_event(stale_id, "done")
 
             event_id = repo.add_event(
                 "shift_failover",
-                messages.ev("当班三网阻断，故障转移中", messages.obj_group(name)),
+                messages.ev("当班探活阻断，故障转移中", messages.obj_group(name)),
                 f"等待接管到位（{to_label}，原当班 {from_label}）",
                 level="warning",
                 group_id=group_id,
@@ -3590,7 +3590,7 @@ class Engine:
                 status="running",
             )
             repo.add_event_progress(
-                event_id, f"反向探针确认 {from_label} 三网阻断，触发组内故障转移 → {to_label}"
+                event_id, f"反向探针确认 {from_label} 阻断，触发组内故障转移 → {to_label}"
             )
             repo.upsert_run(
                 group_id,

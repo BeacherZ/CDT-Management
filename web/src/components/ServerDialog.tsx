@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Globe2, Info, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
-import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
+import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionLabel, regionsFor } from '../regions'
 import type { Server as ServerType, SiteType, StopMode } from '../types'
 import { Modal, Segmented } from './ui'
 import ConfirmDialog from './ConfirmDialog'
@@ -246,6 +246,7 @@ export default function ServerDialog({
           <select
             id="region"
             className="select"
+            title={form.region_id}
             value={form.region_id}
             onChange={(event) =>
               setForm((current) => withPoolQuota(current, event.target.value))
@@ -260,7 +261,13 @@ export default function ServerDialog({
                 ))}
               </optgroup>
             ))}
-            {!regionKnown && <option value={form.region_id}>{form.region_id}（不在当前站点列表）</option>}
+            {!regionKnown && (
+              <option value={form.region_id}>
+                {regionLabel(form.region_id) === form.region_id
+                  ? `${form.region_id}（不在当前站点列表）`
+                  : `${regionLabel(form.region_id)}（${form.region_id} · 不在当前站点列表）`}
+              </option>
+            )}
           </select>
         </div>
       </div>

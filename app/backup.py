@@ -724,13 +724,14 @@ def restore_encrypted(content: str | dict[str, Any], passphrase: str) -> dict[st
         raise
 
     # 清掉进程内全部运行态缓存（含 EIP 预览、换班加速窗口、时区、日报日期等），避免恢复后读到旧宿主机内存态
-    from . import eip, scheduler, shift
+    from . import eip, regions, scheduler, shift
 
     aliyun.clear_caches()
     probe.clear_caches()
     ddns.clear_zone_cache()
     cost_audit.clear_cache()
     eip.clear_caches()
+    regions.clear_caches()
     shift.engine.clear_caches()
     scheduler.clear_caches()
 

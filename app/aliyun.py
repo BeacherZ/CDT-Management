@@ -1528,6 +1528,43 @@ def _ecs_common_request(
         raise AliyunError(f"ECS 接口 {action} 调用失败：{brief_error(exc)}", kind=classify_error(exc)) from exc
 
 
+def describe_regions(account: dict, *, accept_language: str = "zh-CN") -> list[dict[str, str]]:
+    """查询该账号对应站点可用的 ECS 地域列表及官方本地化名称（默认简体中文）。"""
+    if settings.DRY_RUN:
+        from . import regions as _regions
+
+        site = str(account.get("site") or "china")
+        return [
+            {"region_id": it["value"], "local_name": it["label"]}
+            for it in _regions.BASELINE_REGIONS
+            if site in it["sites"]
+        ]
+    region = str(account.get("region_id") or "").strip() or CDT_REGION
+    payload = _ecs_common_request(
+        account,
+        region,
+        "DescribeRegions",
+        AcceptLanguage=accept_language,
+        timeout=10,
+    )
+    rows = (payload.get("Regions") or {}).get("Region") or []
+    out: list[dict[str, str]] = []
+    if isinstance(rows, list):
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("RegionId") or "").strip()
+            if not rid:
+                continue
+            out.append(
+                {
+                    "region_id": rid,
+                    "local_name": str(item.get("LocalName") or "").strip(),
+                }
+            )
+    return out
+
+
 def list_region_instances(account: dict, region: str) -> list[dict[str, Any]]:
     """按地域拉取账号下全部 ECS 实例（供隐形扣费体检识别 KeepCharging 普通停机）。"""
     if settings.DRY_RUN:
