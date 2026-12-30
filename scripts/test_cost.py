@@ -759,8 +759,8 @@ class CostTest(unittest.TestCase):
         a = _server("A", "international", "i-a", ak="LTAI5tRichDisk")
         rows = [
             _raw(day, "i-a", "云服务器配置", 12 * 3600, 0.0084),
-            # 每天 $0.20 盘费：即使只算已出 + 到月底剩余，也超过 $0.50 免单线
-            _raw(day, "i-a", "系统盘大小", 86400, 0.20),
+            # 每天 $0.60 盘费：哪怕在 1 号或月末最后一天，仅保底盘费也必然超过 $0.50 免单线
+            _raw(day, "i-a", "系统盘大小", 86400, 0.60),
         ]
         _seed_account(repo.get_server(a), rows, site="international", currency="USD")
         rec = cost.recommend([a])
@@ -1101,6 +1101,85 @@ class CostTest(unittest.TestCase):
         self.assertEqual(curve["unbilled_gap_days"], 2)
         self.assertEqual(curve["ledger_status"], "stale_gap")
         self.assertAlmostEqual(curve["forecast"][-1]["value"], item["projected_month"], places=5)
+
+    def test_cost_over_alerts_dual_tier_dedup_recovery_and_switch(self) -> None:
+        """费用目标超限：预测预警 → 已出破线兜底 → 重复不刷屏 → 回落复位 → 开关关闭仅记事件。"""
+        from unittest.mock import patch
+        from app import notify
+
+        sid = _server("HK-Budget", "international", "i-budget-1", ak="LTAI5tBudget1")
+        sent: list = []
+
+        def fake_send(_cfg, msg):
+            sent.append(msg)
+            return {"Telegram": "ok"}
+
+        def make_snap(payg_mtd: float, payg_proj: float, *, cycle: str = "2026-12", prepaid: float = 0.0) -> dict:
+            return {
+                "cycle": cycle,
+                "items": [
+                    {
+                        "server_id": sid,
+                        "label": "HK-Budget",
+                        "site": "international",
+                        "currency": "USD",
+                        "account_key": "international:LTAI5tBudget1",
+                        "target_source": "instance",
+                        "target_line": 0.45,
+                        "payg_month_to_date": payg_mtd,
+                        "payg_projected_month": payg_proj,
+                        "prepaid_month_to_date": prepaid,
+                    }
+                ],
+                "accounts": [],
+            }
+
+        cfg_on = {"billing_enabled": "1", "notify_enabled": "1", "notify_on_cost_over": "1"}
+        with patch.object(notify, "send_all", side_effect=fake_send):
+            # 0. 微小浮点尾差（0.450002 vs 上限 0.45）两位小数同为 $0.45 → 不应触发「超额 $0.00」误报
+            r0 = cost.check_cost_over_alerts(make_snap(0.30, 0.450002), cfg_on)
+            self.assertEqual(r0, {"triggered": 0, "recovered": 0})
+            self.assertEqual(len(sent), 0)
+
+            # 1. 预测超限（0.58 > 0.45），已出未超（0.30 <= 0.45）→ 发 1 次预警
+            r1 = cost.check_cost_over_alerts(make_snap(0.30, 0.58), cfg_on)
+            self.assertEqual(r1, {"triggered": 1, "recovered": 0})
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0].title, "CDT 费用超限预警报告（实例：HK-Budget）")
+            self.assertNotIn("DDNS", sent[0].html)
+
+            # 2. 同账期再次巡检仍预测超限 → 去重不重复发
+            r2 = cost.check_cost_over_alerts(make_snap(0.35, 0.60), cfg_on)
+            self.assertEqual(r2, {"triggered": 0, "recovered": 0})
+            self.assertEqual(len(sent), 1)
+
+            # 3. 已出也破线（0.48 > 0.45）→ 补发 1 次已超限提醒
+            r3 = cost.check_cost_over_alerts(make_snap(0.48, 0.62), cfg_on)
+            self.assertEqual(r3, {"triggered": 1, "recovered": 0})
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1].title, "CDT 费用已超限报告（实例：HK-Budget）")
+
+            # 4. 再次巡检已出仍破线 → 去重不重复发
+            r4 = cost.check_cost_over_alerts(make_snap(0.51, 0.65), cfg_on)
+            self.assertEqual(r4, {"triggered": 0, "recovered": 0})
+            self.assertEqual(len(sent), 2)
+
+            # 5. 调排班回落至目标内 → 记恢复事件并复位标记（不推打扰通知）
+            r5 = cost.check_cost_over_alerts(make_snap(0.20, 0.40), cfg_on)
+            self.assertEqual(r5, {"triggered": 0, "recovered": 1})
+            self.assertEqual(len(sent), 2)
+
+            # 6. 首次直接已出破线（跨月新账期）→ 合并只发 1 条已超限，不发两条
+            r6 = cost.check_cost_over_alerts(make_snap(0.50, 0.70, cycle="2027-01"), cfg_on)
+            self.assertEqual(r6, {"triggered": 1, "recovered": 0})
+            self.assertEqual(len(sent), 3)
+            self.assertEqual(sent[2].title, "CDT 费用已超限报告（实例：HK-Budget）")
+
+            # 7. 关闭 notify_on_cost_over → 仍记事件但不推送渠道
+            cfg_off = {"billing_enabled": "1", "notify_enabled": "1", "notify_on_cost_over": "0"}
+            r7 = cost.check_cost_over_alerts(make_snap(0.30, 0.58, cycle="2027-02"), cfg_off)
+            self.assertEqual(r7, {"triggered": 1, "recovered": 0})
+            self.assertEqual(len(sent), 3)
 
 
 if __name__ == "__main__":

@@ -707,28 +707,6 @@ def _scope_for(server_id: int) -> tuple[str, str]:
     return messages.SCOPE_IDLE, ""
 
 
-def _ddns_for_server(server_id: int) -> str:
-    """查出这台实例（或其所属换班组 / 均衡组）绑定的 DDNS 域名，供通知 IP 行下方展示。"""
-    try:
-        owner = owners.managed_map().get(server_id)
-        recs: list[str] = []
-        for row in repo.list_dns_records():
-            tk = str(row.get("target_kind") or "")
-            tid = int(row.get("target_id") or 0)
-            rec = str(row.get("record") or "").strip()
-            if not rec:
-                continue
-            if tk == "server" and tid == server_id:
-                recs.append(rec)
-            elif owner and tk == "group" and owner.get("kind") == "group" and tid == int(owner.get("group_id") or 0):
-                recs.append(rec)
-            elif owner and tk == "balance" and owner.get("kind") == "balance" and tid == int(owner.get("group_id") or 0):
-                recs.append(rec)
-        return "、".join(dict.fromkeys(recs))
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def _notify_block(
     config: dict[str, str],
     server: dict[str, Any],
@@ -783,14 +761,13 @@ def _notify_block(
         config.get("notify_on_limit_stop", "1") == "1" or config.get("notify_on_error", "1") == "1"
     ):
         try:
-            ddns_text = _ddns_for_server(server_id)
+            # 反向探针阻断/恢复告警不涉及 DDNS 同步，不展示 DDNS 行（避免裸域名触发 TG 自动链接）
             msg = (
                 messages.netprobe_recovered(
                     server,
                     targets,
                     group_name=group_name,
                     scope=scope,
-                    ddns_status=ddns_text,
                 )
                 if recovered
                 else messages.netprobe_blocked(
@@ -800,7 +777,6 @@ def _notify_block(
                     action_note=action_note or summary,
                     group_name=group_name,
                     scope=scope,
-                    ddns_status=ddns_text,
                 )
             )
             results = notify.send_all(config, msg)

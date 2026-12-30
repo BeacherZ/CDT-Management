@@ -990,10 +990,93 @@ def low_balance(
         f"┃ {_state_icon(server)} 状态：{_status(server)}",
         SEP,
     ]
+    srv_label = str(server.get("label") or "").strip() or str(server.get("instance_id") or "—")
     return _titled(
         "low_balance",
         "💰",
-        f"CDT 余额预警报告（{site_label}）",
+        f"CDT 余额预警报告（实例：{srv_label}）",
+        "\n".join(lines),
+    )
+
+
+def cost_over(
+    servers: list[dict[str, Any]],
+    *,
+    payg_mtd: float,
+    payg_projected: float,
+    target_line: float,
+    currency: str,
+    site: str,
+    cycle: str = "",
+    mode: str = "projected",
+    target_source: str = "global",
+    prepaid_mtd: float = 0.0,
+) -> notify.Message:
+    """💸/🔴 费用目标超限预警 / 已超限报告：标题严格按对象格式，实例块对齐 over_limit（不带 DDNS 行）。"""
+    sign = {"CNY": "¥", "USD": "$", "HKD": "HK$", "JPY": "JP¥", "EUR": "€", "GBP": "£"}.get(
+        currency, f"{currency} "
+    )
+    site_label = "国际站" if site == "international" else "中国站"
+    mtd_txt = f"{sign}{payg_mtd:.2f}"
+    proj_txt = f"{sign}{payg_projected:.2f}"
+    thr_txt = f"{sign}{target_line:.2f}"
+    is_actual = mode == "actual"
+    over_val = max(0.0, (payg_mtd if is_actual else payg_projected) - target_line)
+    over_txt = f"{sign}{over_val:.2f}"
+    scope_desc = "实例目标上限" if target_source == "instance" else f"{site_label}全局目标上限"
+    cycle_prefix = f"{cycle} " if cycle else ""
+
+    if is_actual:
+        icon = "🔴"
+        event_name = "费用已超限"
+        headline = (
+            f"{cycle_prefix}本月已出按量消费 {mtd_txt} 已超出{scope_desc} {thr_txt}"
+            f"（超额 {over_txt}，预计整月按量 {proj_txt}）。"
+        )
+        tip = "请尽快前往「费用分析」核对消费明细或调整实例托管排班，控制后续支出。"
+    else:
+        icon = "💸"
+        event_name = "费用超限预警"
+        headline = (
+            f"{cycle_prefix}按当前托管配置，预计整月按量消费 {proj_txt} 将超出{scope_desc} {thr_txt}"
+            f"（超额 {over_txt}，当前已出按量 {mtd_txt}）。"
+        )
+        if site == "international" and target_line <= 0.5:
+            tip = "可前往「费用分析 → 组队推荐」适当缩短开机时长，尽量保持在 $0.50 免单线以内。"
+        else:
+            tip = "可前往「费用分析 → 组队推荐」查看建议开机时长，提前调整排班控制预算。"
+
+    lines: list[str] = [headline, tip]
+    if prepaid_mtd > 1e-4:
+        lines.append(f"注：本月另有包年包月预付 {sign}{prepaid_mtd:.2f}（不计入按量目标比对）。")
+    lines.append("")
+
+    primary = servers[0] if servers else {}
+    primary_label = str(primary.get("label") or "").strip() or str(primary.get("instance_id") or "—")
+    if len(servers) <= 1:
+        obj_tag = f"实例：{primary_label}"
+    else:
+        obj_tag = f"{site_label}账号：{primary_label} 等 {len(servers)} 台"
+
+    cost_line = f"┃ 📊 费用：已出 {mtd_txt} · 预测 {proj_txt}（上限 {thr_txt}）"
+    for idx, srv in enumerate(servers):
+        if idx > 0:
+            lines.append("")
+        lines += [
+            f"🖥 {_label(srv)}",
+            f"┃ 📦 实例：<code>{_instance(srv)}</code>",
+            f"┃ 🌐 ＩＰ：{_ip(srv)}",
+            f"┃ 📍 地域：{_region(srv)}",
+        ]
+        if idx == 0:
+            lines.append(cost_line)
+        lines.append(f"┃ {_state_icon(srv)} 状态：{_status(srv)}")
+    lines.append(SEP)
+
+    return _titled(
+        "cost_over",
+        icon,
+        f"CDT {event_name}报告（{obj_tag}）",
         "\n".join(lines),
     )
 

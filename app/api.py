@@ -177,6 +177,7 @@ SETTING_LABELS = {
     "notify_on_limit_stop": "超限停机通知（单台）",
     "notify_on_error": "异常通知",
     "notify_on_keepalive": "保活通知",
+    "notify_on_cost_over": "费用目标超限通知",
     "notify_on_login": "异常登录通知",
     "ddns_enabled": "DDNS 开关",
     "ddns_provider": "DDNS 服务商",
@@ -426,6 +427,7 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         "notify_on_limit_stop",
         "notify_on_error",
         "notify_on_keepalive",
+        "notify_on_cost_over",
     ):
         put_bool(key, payload.get(key))
 
@@ -2518,6 +2520,7 @@ def register(app: FastAPI) -> None:
             "notify_on_limit_stop": config.get("notify_on_limit_stop") == "1",
             "notify_on_error": config.get("notify_on_error") == "1",
             "notify_on_keepalive": config.get("notify_on_keepalive") == "1",
+            "notify_on_cost_over": config.get("notify_on_cost_over", "1") == "1",
             "notify_on_login": config.get("notify_on_login", "1") == "1",
             "totp_enabled": config.get("totp_enabled") == "1",
             "totp_recovery_remaining": len(_parse_recovery_hashes(config.get("totp_recovery_codes") or "[]")),
@@ -2655,6 +2658,7 @@ def register(app: FastAPI) -> None:
             "notify_on_limit_stop",
             "notify_on_error",
             "notify_on_keepalive",
+            "notify_on_cost_over",
             "notify_on_login",
         ):
             put_bool(key, payload.get(key))

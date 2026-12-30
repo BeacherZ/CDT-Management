@@ -693,6 +693,51 @@ class OtherReports(unittest.TestCase):
         )
         self.assertEqual(message.html, expected)
 
+    def test_cost_over_and_low_balance_titles_and_no_ddns(self):
+        """费用超限与低余额预警标题按对象格式，且不涉及 DDNS 同步时绝不输出 DDNS 行。"""
+        msg_pred = messages.cost_over(
+            [A],
+            payg_mtd=0.32,
+            payg_projected=0.58,
+            target_line=0.45,
+            currency="USD",
+            site="international",
+            cycle="2026-12",
+            mode="projected",
+            target_source="instance",
+        )
+        self.assertEqual(msg_pred.title, "CDT 费用超限预警报告（实例：AliCloud-CDT-AM）")
+        self.assertIn("💸 <b>CDT 费用超限预警报告（实例：AliCloud-CDT-AM）</b>", msg_pred.html)
+        self.assertIn("┃ 📊 费用：已出 $0.32 · 预测 $0.58（上限 $0.45）", msg_pred.html)
+        self.assertNotIn("DDNS", msg_pred.html)
+
+        msg_multi = messages.cost_over(
+            [A, B],
+            payg_mtd=0.52,
+            payg_projected=0.75,
+            target_line=0.45,
+            currency="USD",
+            site="international",
+            cycle="2026-12",
+            mode="actual",
+            target_source="global",
+            prepaid_mtd=10.0,
+        )
+        self.assertEqual(msg_multi.title, "CDT 费用已超限报告（国际站账号：AliCloud-CDT-AM 等 2 台）")
+        self.assertIn("AliCloud-CDT-PM", msg_multi.html)
+        self.assertIn("包年包月预付 $10.00", msg_multi.html)
+        self.assertNotIn("DDNS", msg_multi.html)
+
+        msg_bal = messages.low_balance(
+            A,
+            balance=8.5,
+            threshold=20.0,
+            currency="CNY",
+            site="china",
+        )
+        self.assertEqual(msg_bal.title, "CDT 余额预警报告（实例：AliCloud-CDT-AM）")
+        self.assertNotIn("DDNS", msg_bal.html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

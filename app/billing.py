@@ -249,33 +249,13 @@ def _check_low_balance(
         )
         if config.get("notify_enabled", "1") == "1" and config.get("notify_on_error", "1") == "1":
             try:
-                ddns_text = ""
-                try:
-                    sid = int(server["id"])
-                    owner = owners.managed_map().get(sid)
-                    recs = [
-                        str(r.get("record") or "").strip()
-                        for r in repo.list_dns_records()
-                        if str(r.get("record") or "").strip()
-                        and (
-                            (r.get("target_kind") == "server" and int(r.get("target_id") or 0) == sid)
-                            or (
-                                owner
-                                and r.get("target_kind") == owner.get("kind")
-                                and int(r.get("target_id") or 0) == int(owner.get("group_id") or 0)
-                            )
-                        )
-                    ]
-                    ddns_text = "、".join(dict.fromkeys(recs))
-                except Exception:  # noqa: BLE001
-                    ddns_text = ""
+                # 余额预警不涉及 DDNS 解析同步，不展示 DDNS 行（避免裸域名触发 TG 自动链接）
                 msg = messages.low_balance(
                     server,
                     balance=balance,
                     threshold=threshold,
                     currency=currency,
                     site=site,
-                    ddns_status=ddns_text,
                 )
                 results = notify.send_all(config, msg)
                 notify.note_notify(event_id, results)
@@ -368,6 +348,13 @@ def refresh_due(now_ts: float | None = None) -> int:
         except Exception:  # noqa: BLE001
             log.exception("刷新费用快照失败 server=%s", server.get("id"))
     close_orphan_billing_errors({int(s["id"]) for s in servers})
+    if refreshed > 0:
+        try:
+            from . import cost as cost_mod
+
+            cost_mod.check_cost_over_alerts(config=config)
+        except Exception:  # noqa: BLE001 - 费用超限提醒异常绝不影响账单主循环
+            log.exception("检查费用目标超限提醒异常")
     return refreshed
 
 

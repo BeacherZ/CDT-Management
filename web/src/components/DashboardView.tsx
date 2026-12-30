@@ -314,16 +314,15 @@ export default function DashboardView({
           : []
     const todayDayNum =
       matchedSummary?.today_day ?? (rawDays.length ? rawDays[rawDays.length - 1] : nowDt.getDate())
-    // 本月横坐标刻度：保留 1 日与 5 日断点，当天若非 5 的倍数且紧贴最近断点（< 3 天），不打印「今日」刻度以防重叠，但曲线照常画到今日点
+    // 本月横坐标刻度：与右卡「费用预测」同一套两端锚定规则——永远保留 1 日与最右端「今日」，
+    // 距今日 < 3 天的 5 日断点（如 31 日时的 30 日、26–27 日时的 25 日）自动避让隐藏，曲线点与悬停照常保留
     const showTick = labels.map((lb, idx) => {
       if (isDelta || rawDays.length !== n) return true
       if (todayDayNum <= 5) return true
+      if (idx === n - 1 && lb === '今日') return true
       const d = rawDays[idx]
-      if (idx === n - 1 && lb === '今日') {
-        const last5 = Math.floor((todayDayNum - 1) / 5) * 5
-        return todayDayNum % 5 === 0 || todayDayNum - last5 >= 3
-      }
-      return d === 1 || d % 5 === 0
+      if (d === 1) return true
+      return d % 5 === 0 && todayDayNum - d >= 3
     })
     const rawSeries =
       matchedSummary?.series?.length

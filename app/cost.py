@@ -1069,6 +1069,7 @@ def refresh_due(now_ts: float | None = None) -> int:
 
 
 _refresh_lock = threading.Lock()
+_cost_over_lock = threading.Lock()
 # 重新分析的内存进度：只在费用页「重新分析」弹窗里轮询展示给用户看，
 # 不写入事件列表 —— 手动点「重新分析」与每日定时都不在总览事件里留痕。
 _refresh_state: dict[str, Any] = {
@@ -1314,17 +1315,26 @@ def refresh_all(
         except Exception:  # noqa: BLE001 - 地域同步失败绝不影响费用主流程
             log.exception("同步阿里云地域对照表异常")
         _step("分析中…")
+        snap_data: dict[str, Any] | None = None
         try:
-            snapshot()
+            snap_data = snapshot(now_ts=now_ts)
         except Exception:  # noqa: BLE001
             log.exception("费用画像分析失败")
             errors.append("画像分析失败")
             result = {
-            "accounts": len(accounts),
-            "failed_accounts": len(errors),
-            "fetched_days": fetched_days,
-            "errors": errors[:3],
-        }
+                "accounts": len(accounts),
+                "failed_accounts": len(errors),
+                "fetched_days": fetched_days,
+                "errors": errors[:3],
+            }
+        if snap_data is not None:
+            try:
+                alert_res = check_cost_over_alerts(snap_data, cfg)
+                triggered = int(alert_res.get("triggered") or 0)
+                if triggered > 0:
+                    _step(f"检测到 {triggered} 项费用超出目标上限，已记录告警事件")
+            except Exception:  # noqa: BLE001 - 费用超限提醒失败绝不影响费用主流程
+                log.exception("检查费用目标超限提醒异常")
         _step("分析完毕")
         if errors:
             _step(f"失败 {len(errors)} 个账号：{errors[0]}")
@@ -2365,6 +2375,7 @@ def _account_summary(
         "instance_count": len(unique_instances),
         "month_to_date": round(mtd, 6) if has_acct_base else None,
         "prepaid_month_to_date": round(prepaid_mtd, 6),
+        "global_pool_prepaid_mtd": round(pool_prepaid_mtd, 6),
         "payg_month_to_date": round(payg_mtd, 6) if payg_mtd is not None else None,
         "global_pool_payg_mtd": round(payg_pool_mtd, 6) if payg_pool_mtd is not None else None,
         "analysis_month_to_date": round(analysis_mtd, 6) if has_acct_base else None,
@@ -2636,6 +2647,252 @@ def item_curve(server_id: int) -> dict[str, Any]:
         "actual": actual,
         "forecast": forecast,
     }
+
+
+def check_cost_over_alerts(
+    snap: dict[str, Any] | None = None,
+    config: dict[str, str] | None = None,
+) -> dict[str, int]:
+    """费用目标超限双档检查（预测预警 + 已出兜底，按账期去重、回落自动复位）。
+
+    口径与费用分析页严格一致：
+    - 仅比对按量部分（已扣除包年包月一次性预付），不被续费大单误报；
+    - 实例单独设了目标上限按实例判定，其余跟随站点全局目标按账号预算池汇总判定；
+    - 同一账期同一对象：首次直接已出超限时合并仅发「已超限」一条；
+      先预测超限发「预警」、后续已出也破线再补发「已超限」；调排班回落至目标内记恢复事件并复位。
+    """
+    cfg = config if config is not None else repo.get_settings()
+    if not billing.enabled(cfg):
+        return {"triggered": 0, "recovered": 0}
+    data = snap if snap is not None else snapshot()
+    cycle = str(data.get("cycle") or "").strip()
+    if not cycle:
+        return {"triggered": 0, "recovered": 0}
+
+    with _cost_over_lock:
+        return _check_cost_over_alerts_locked(data, cfg, cycle)
+
+
+def _check_cost_over_alerts_locked(
+    data: dict[str, Any],
+    cfg: dict[str, str],
+    cycle: str,
+) -> dict[str, int]:
+    from . import messages, notify
+
+    servers_by_id = {int(s["id"]): s for s in repo.list_servers()}
+    items = list(data.get("items") or [])
+    accounts = list(data.get("accounts") or [])
+    can_notify = (
+        cfg.get("notify_enabled", "1") == "1" and cfg.get("notify_on_cost_over", "1") == "1"
+    )
+
+    checks: list[dict[str, Any]] = []
+    # 1. 实例级目标上限：每台独立判定
+    for it in items:
+        if it.get("target_source") != "instance" or it.get("target_line") is None:
+            continue
+        sid = int(it.get("server_id") or 0)
+        srv = servers_by_id.get(sid)
+        if not srv:
+            continue
+        checks.append(
+            {
+                "scope_key": f"inst:{sid}",
+                "target_source": "instance",
+                "target_line": float(it["target_line"]),
+                "payg_mtd": it.get("payg_month_to_date"),
+                "payg_proj": it.get("payg_projected_month"),
+                "prepaid_mtd": float(it.get("prepaid_month_to_date") or 0.0),
+                "currency": str(it.get("currency") or "CNY"),
+                "site": str(it.get("site") or "china"),
+                "servers": [srv],
+            }
+        )
+
+    # 2. 站点全局目标上限：按账号预算池汇总判定（仅包含未覆盖实例目标的成员）
+    items_by_acct_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in items:
+        if it.get("target_source") == "global":
+            items_by_acct_key[str(it.get("account_key") or "")].append(it)
+
+    for acct in accounts:
+        if acct.get("target_line") is None:
+            continue
+        acct_keys = sorted({str(k) for k in (acct.get("keys") or [acct.get("key") or ""]) if str(k)})
+        member_items: list[dict[str, Any]] = []
+        seen_sids: set[int] = set()
+        for k in acct_keys:
+            for it in items_by_acct_key.get(k, []):
+                sid = int(it.get("server_id") or 0)
+                if sid and sid not in seen_sids:
+                    seen_sids.add(sid)
+                    member_items.append(it)
+        member_servers = [
+            servers_by_id[int(it["server_id"])]
+            for it in member_items
+            if int(it.get("server_id") or 0) in servers_by_id
+        ]
+        if not member_servers:
+            continue
+        stable_ident = f"{acct.get('site') or 'china'}:{'|'.join(acct_keys)}"
+        acct_fp = hashlib.sha256(stable_ident.encode("utf-8")).hexdigest()[:16]
+        pool_prepaid = acct.get("global_pool_prepaid_mtd")
+        if pool_prepaid is None:
+            pool_prepaid = acct.get("prepaid_month_to_date") or 0.0
+        checks.append(
+            {
+                "scope_key": f"acct:{acct_fp}",
+                "target_source": "global",
+                "target_line": float(acct["target_line"]),
+                "payg_mtd": acct.get("global_pool_payg_mtd"),
+                "payg_proj": acct.get("global_pool_projected"),
+                "prepaid_mtd": float(pool_prepaid or 0.0),
+                "currency": str(acct.get("currency") or "CNY"),
+                "site": str(acct.get("site") or "china"),
+                "servers": member_servers,
+            }
+        )
+
+    triggered = 0
+    recovered = 0
+    for chk in checks:
+        target_line = float(chk["target_line"])
+        if target_line <= 0:
+            continue
+        raw_mtd = chk["payg_mtd"]
+        raw_proj = chk["payg_proj"]
+        if raw_mtd is None and raw_proj is None:
+            continue
+        payg_mtd = max(0.0, float(raw_mtd)) if raw_mtd is not None else 0.0
+        payg_proj = max(0.0, float(raw_proj)) if raw_proj is not None else payg_mtd
+        # 按界面两位小数分位比对：避免 0.450002 触发「超出上限 $0.45（超额 $0.00）」的尴尬通知
+        thr_2 = round(target_line, 2)
+        mtd_2 = round(payg_mtd, 2)
+        proj_2 = round(payg_proj, 2)
+        actual_over = raw_mtd is not None and mtd_2 > thr_2
+        proj_over = raw_proj is not None and proj_2 > thr_2
+
+        scope_key = str(chk["scope_key"])
+        flag_pred = f"cost_over:{cycle}:{scope_key}:pred"
+        flag_mtd = f"cost_over:{cycle}:{scope_key}:mtd"
+        currency = str(chk["currency"])
+        site = str(chk["site"])
+        site_label = "国际站" if site == "international" else "中国站"
+        sign = _CURRENCY_SIGN.get(currency, f"{currency} ")
+        mtd_txt = f"{sign}{payg_mtd:.2f}"
+        proj_txt = f"{sign}{payg_proj:.2f}"
+        thr_txt = f"{sign}{target_line:.2f}"
+        srvs: list[dict[str, Any]] = chk["servers"]
+        primary = srvs[0]
+        primary_sid = int(primary["id"])
+        primary_label = str(primary.get("label") or f"#{primary_sid}")
+        if len(srvs) <= 1:
+            ev_obj = messages.obj_server(primary_label)
+        else:
+            ev_obj = f"{site_label}账号：{primary_label} 等 {len(srvs)} 台"
+        scope_desc = "实例目标上限" if chk["target_source"] == "instance" else f"{site_label}全局目标上限"
+        prepaid_mtd = float(chk["prepaid_mtd"] or 0.0)
+
+        if actual_over:
+            if repo.get_flag(flag_mtd):
+                continue
+            repo.set_flag(flag_mtd)
+            repo.set_flag(flag_pred)
+            triggered += 1
+            over_txt = f"{sign}{max(0.0, payg_mtd - target_line):.2f}"
+            event_id = repo.add_event(
+                "cost",
+                messages.ev("本月费用已超目标上限", ev_obj),
+                f"已超限 / 已出按量 {mtd_txt} > 上限 {thr_txt}（预计 {proj_txt}）",
+                server_id=primary_sid,
+                level="warning",
+            )
+            step_line = (
+                f"{cycle} 按量已出 {mtd_txt}，已超出{scope_desc} {thr_txt}（超额 {over_txt}，"
+                f"预计整月按量 {proj_txt}）"
+            )
+            if prepaid_mtd > 1e-4:
+                step_line += f"；另含包年预付 {sign}{prepaid_mtd:.2f}（不计入目标比对）"
+            repo.add_event_progress(event_id, step_line)
+            if can_notify:
+                try:
+                    msg = messages.cost_over(
+                        srvs,
+                        payg_mtd=payg_mtd,
+                        payg_projected=payg_proj,
+                        target_line=target_line,
+                        currency=currency,
+                        site=site,
+                        cycle=cycle,
+                        mode="actual",
+                        target_source=str(chk["target_source"]),
+                        prepaid_mtd=prepaid_mtd,
+                    )
+                    results = notify.send_all(cfg, msg)
+                    notify.note_notify(event_id, results)
+                except Exception:  # noqa: BLE001
+                    log.exception("费用已超限通知发送失败 scope=%s", scope_key)
+            repo.finish_event(event_id, "done")
+        elif proj_over:
+            if repo.get_flag(flag_pred):
+                continue
+            repo.set_flag(flag_pred)
+            triggered += 1
+            over_txt = f"{sign}{max(0.0, payg_proj - target_line):.2f}"
+            event_id = repo.add_event(
+                "cost",
+                messages.ev("费用预测超出目标上限", ev_obj),
+                f"已预警 / 预计按量 {proj_txt} > 上限 {thr_txt}（已出 {mtd_txt}）",
+                server_id=primary_sid,
+                level="warning",
+            )
+            step_line = (
+                f"{cycle} 预计整月按量 {proj_txt}，超出{scope_desc} {thr_txt}（超额 {over_txt}，"
+                f"当前已出按量 {mtd_txt}）"
+            )
+            if prepaid_mtd > 1e-4:
+                step_line += f"；另含包年预付 {sign}{prepaid_mtd:.2f}（不计入目标比对）"
+            repo.add_event_progress(event_id, step_line)
+            if can_notify:
+                try:
+                    msg = messages.cost_over(
+                        srvs,
+                        payg_mtd=payg_mtd,
+                        payg_projected=payg_proj,
+                        target_line=target_line,
+                        currency=currency,
+                        site=site,
+                        cycle=cycle,
+                        mode="projected",
+                        target_source=str(chk["target_source"]),
+                        prepaid_mtd=prepaid_mtd,
+                    )
+                    results = notify.send_all(cfg, msg)
+                    notify.note_notify(event_id, results)
+                except Exception:  # noqa: BLE001
+                    log.exception("费用超限预警通知发送失败 scope=%s", scope_key)
+            repo.finish_event(event_id, "done")
+        else:
+            had_flag = bool(repo.get_flag(flag_pred) or repo.get_flag(flag_mtd))
+            if had_flag:
+                repo.clear_flag(flag_pred)
+                repo.clear_flag(flag_mtd)
+                recovered += 1
+                ev_id = repo.add_event(
+                    "cost",
+                    messages.ev("费用预测已回落至目标内", ev_obj),
+                    f"已回落 / 预计按量 {proj_txt} ≤ 上限 {thr_txt}（已出 {mtd_txt}）",
+                    server_id=primary_sid,
+                    level="info",
+                )
+                repo.add_event_progress(
+                    ev_id,
+                    f"{cycle} 按量预计已回落至{scope_desc} {thr_txt} 以内（当前已出 {mtd_txt} · 预计 {proj_txt}），后续再次超限时将重新提醒",
+                )
+                repo.finish_event(ev_id, "done")
+
+    return {"triggered": triggered, "recovered": recovered}
 
 
 def snapshot(now_ts: float | None = None) -> dict[str, Any]:

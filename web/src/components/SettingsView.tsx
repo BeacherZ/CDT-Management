@@ -251,6 +251,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
         notify_on_limit_stop: form.notify_on_limit_stop,
         notify_on_error: form.notify_on_error,
         notify_on_keepalive: form.notify_on_keepalive,
+        notify_on_cost_over: form.notify_on_cost_over ?? true,
         notify_on_login: form.notify_on_login ?? true,
         telegram: {
           enabled: form.telegram.enabled,
@@ -916,6 +917,14 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
                               draft.notify_on_limit_stop = value
                               draft.notify_on_breaker = value
                             })
+                          }
+                        />
+                        <NotifyRow
+                          label="费用目标超限"
+                          hint="按量预测或本月已出费用超出设定的目标上限时推送提醒"
+                          checked={form.notify_on_cost_over ?? true}
+                          onChange={(value) =>
+                            patch((draft) => (draft.notify_on_cost_over = value))
                           }
                         />
                       </div>

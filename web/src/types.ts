@@ -426,6 +426,7 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_cost_over?: boolean
   notify_on_login?: boolean
   totp_enabled?: boolean
   totp_recovery_remaining?: number
