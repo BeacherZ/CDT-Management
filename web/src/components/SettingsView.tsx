@@ -335,7 +335,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange, standal
       balance: 0,
       limit: 0,
       instance: 0,
-      api: 0,
+      dns: 0,
       system: 0,
     }
     for (const ev of events) {

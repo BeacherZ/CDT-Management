@@ -1070,8 +1070,8 @@ def refresh_due(now_ts: float | None = None) -> int:
 
 _refresh_lock = threading.Lock()
 _cost_over_lock = threading.Lock()
-# 重新分析的内存进度：只在费用页「重新分析」弹窗里轮询展示给用户看，
-# 不写入事件列表 —— 手动点「重新分析」与每日定时都不在总览事件里留痕。
+# 重新分析的内存进度：供费用页「重新分析」弹窗实时轮询展示；
+# 手动点「重新分析」仅走弹窗不落事件，每日定时自动分析会同步写入一条完整步骤事件。
 _refresh_state: dict[str, Any] = {
     "pending": False,
     "steps": [],
@@ -1229,13 +1229,34 @@ def refresh_all(
 ) -> dict[str, Any]:
     """重新分析入口：强制立即补拉所有有凭据账号的缺失日期。
 
-    不写事件列表：手动「重新分析」只弹进度弹窗（步骤记在内存 _refresh_state），
-    每日定时（source="auto"）静默执行，不弹窗也不进事件。
-    source: manual = 费用分析页点「重新分析」；auto = 每日定时自动跑。
+    - 手动「重新分析」（source="manual"）：只弹实时进度弹窗（步骤记在内存 _refresh_state），不刷事件列表；
+    - 每日定时分析（source="auto"）：静默执行，同时写入一条「每日费用自动分析」事件，
+      展开后的步骤进度与手动「重新分析」弹窗逐行一致，方便事后回看每日拉账、汇率与地域同步记录。
     """
-    # 无论手动还是定时都写入内存进度，避免定时执行期间用户点「重新分析」看到空白弹窗
+    from . import messages
+
+    is_auto = source == "auto"
+    auto_event_id = 0
+    if is_auto:
+        try:
+            auto_event_id = repo.add_event(
+                "cost",
+                messages.ev("每日费用自动分析中"),
+                "正在增量拉取账号账单并刷新预测…",
+                status="running",
+            )
+        except Exception:  # noqa: BLE001 - 事件落库失败绝不阻断定时费用分析
+            auto_event_id = 0
+
+    # 无论手动还是定时都写入内存进度，避免定时执行期间用户点「重新分析」看到空白弹窗；
+    # 定时模式同步写入事件进度时间线，与手动弹窗展示完全一致。
     def _step(text: str) -> None:
         _progress(text)
+        if auto_event_id:
+            try:
+                repo.add_event_progress(auto_event_id, text)
+            except Exception:  # noqa: BLE001
+                pass
 
     cfg = repo.get_settings()
     if not billing.enabled(cfg):
@@ -1244,13 +1265,16 @@ def refresh_all(
             _refresh_state.update(
                 {"detail": "费用分析已关闭", "error": True, "done": True, "pending": False}
             )
+        if auto_event_id:
+            repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析已跳过"), level="info")
+            repo.finish_event(auto_event_id, "done", "已跳过 / 费用分析总开关已关闭")
         return {
             "accounts": 0,
             "failed_accounts": 0,
             "fetched_days": 0,
             "errors": ["费用分析已关闭"],
             "skipped": "billing_disabled",
-            "event_id": 0,
+            "event_id": auto_event_id,
         }
 
     accounts = _accounts_by_key(repo.list_servers())
@@ -1355,16 +1379,44 @@ def refresh_all(
             _refresh_state.update(
                 {"detail": "\n".join(lines), "error": all_failed, "done": True}
             )
+        if auto_event_id:
+            if all_failed:
+                repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析失败"), level="error")
+                repo.finish_event(auto_event_id, "error", f"失败 / {errors[0] if errors else '账单拉取失败'}")
+            elif errors:
+                repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析完成（部分失败）"), level="warning")
+                repo.finish_event(
+                    auto_event_id,
+                    "done",
+                    f"已完成 / {ok_accounts}/{len(accounts)} 账号成功 · 增量拉取 {fetched_days} 天（近 {price_days} 天单价）",
+                )
+            elif not accounts:
+                repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析完成"), level="info")
+                repo.finish_event(auto_event_id, "done", "已完成 / 还没有已配置凭据的实例")
+            else:
+                repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析完成"), level="info")
+                repo.finish_event(
+                    auto_event_id,
+                    "done",
+                    f"已完成 / {len(accounts)} 个账号 · 增量拉取 {fetched_days} 天（近 {price_days} 天单价）",
+                )
     except Exception:  # noqa: BLE001 - 进度/分析失败不能影响接口返回
         log.exception("费用重新分析异常")
         with _refresh_lock:
             _refresh_state.update(
                 {"detail": "重新分析异常，请查看日志", "error": True, "done": True}
             )
+        if auto_event_id:
+            try:
+                repo.add_event_progress(auto_event_id, "重新分析异常，请查看日志")
+                repo.update_event(auto_event_id, title=messages.ev("每日费用自动分析失败"), level="error")
+                repo.finish_event(auto_event_id, "error", "失败 / 重新分析异常，请查看日志")
+            except Exception:  # noqa: BLE001
+                pass
     finally:
         with _refresh_lock:
             _refresh_state["pending"] = False
-    result["event_id"] = 0
+    result["event_id"] = auto_event_id
     return result
 
 
@@ -2802,7 +2854,7 @@ def _check_cost_over_alerts_locked(
             triggered += 1
             over_txt = f"{sign}{max(0.0, payg_mtd - target_line):.2f}"
             event_id = repo.add_event(
-                "cost",
+                "cost_over",
                 messages.ev("本月费用已超目标上限", ev_obj),
                 f"已超限 / 已出按量 {mtd_txt} > 上限 {thr_txt}（预计 {proj_txt}）",
                 server_id=primary_sid,
@@ -2841,7 +2893,7 @@ def _check_cost_over_alerts_locked(
             triggered += 1
             over_txt = f"{sign}{max(0.0, payg_proj - target_line):.2f}"
             event_id = repo.add_event(
-                "cost",
+                "cost_over",
                 messages.ev("费用预测超出目标上限", ev_obj),
                 f"已预警 / 预计按量 {proj_txt} > 上限 {thr_txt}（已出 {mtd_txt}）",
                 server_id=primary_sid,
@@ -2880,7 +2932,7 @@ def _check_cost_over_alerts_locked(
                 repo.clear_flag(flag_mtd)
                 recovered += 1
                 ev_id = repo.add_event(
-                    "cost",
+                    "cost_over",
                     messages.ev("费用预测已回落至目标内", ev_obj),
                     f"已回落 / 预计按量 {proj_txt} ≤ 上限 {thr_txt}（已出 {mtd_txt}）",
                     server_id=primary_sid,

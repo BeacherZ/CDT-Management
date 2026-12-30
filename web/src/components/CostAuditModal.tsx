@@ -54,20 +54,18 @@ function consoleLinkOf(item: CostAuditItem): { url: string; label: string } {
   const region = encodeURIComponent(item.region_id || 'cn-hongkong')
   switch (item.kind) {
     case 'oss_billing':
-      return { url: `https://oss.console.${root}/buckets`, label: '打开 OSS 控制台' }
+      return { url: `https://oss.console.${root}/bucket`, label: '打开 OSS 控制台' }
     case 'billed_orphan':
       return {
-        url: intl
-          ? 'https://billing-cost.console.alibabacloud.com/'
-          : 'https://usercenter2.aliyun.com/finance/bill-manage/bill-overview',
+        url: `https://billing-cost.console.${root}/home`,
         label: '查看账单明细',
       }
     case 'idle_eip':
       return { url: `https://vpc.console.${root}/eip/${region}/eips`, label: 'EIP 控制台' }
     case 'unattached_disk':
-      return { url: `https://ecs.console.${root}/storage/disks/region/${region}`, label: '云盘控制台' }
+      return { url: `https://ecs.console.${root}/disk/region/${region}`, label: '云盘控制台' }
     case 'orphan_snapshot':
-      return { url: `https://ecs.console.${root}/storage/snapshots/region/${region}`, label: '快照控制台' }
+      return { url: `https://ecs.console.${root}/snapshot/region/${region}`, label: '快照控制台' }
     case 'keep_charging':
       return { url: `https://ecs.console.${root}/server/region/${region}`, label: 'ECS 控制台' }
     default:

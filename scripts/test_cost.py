@@ -1175,11 +1175,34 @@ class CostTest(unittest.TestCase):
             self.assertEqual(len(sent), 3)
             self.assertEqual(sent[2].title, "CDT 费用已超限报告（实例：HK-Budget）")
 
-            # 7. 关闭 notify_on_cost_over → 仍记事件但不推送渠道
+            # 7. 关闭 notify_on_cost_over → 仍记事件但不推送渠道，且事件归类为 cost_over（超限）
             cfg_off = {"billing_enabled": "1", "notify_enabled": "1", "notify_on_cost_over": "0"}
             r7 = cost.check_cost_over_alerts(make_snap(0.30, 0.58, cycle="2027-02"), cfg_off)
             self.assertEqual(r7, {"triggered": 1, "recovered": 0})
             self.assertEqual(len(sent), 3)
+            ev_kinds = [e["kind"] for e in repo.list_events(limit=20) if "费用" in e["title"]]
+            self.assertTrue(ev_kinds and all(k == "cost_over" for k in ev_kinds))
+
+    def test_refresh_all_event_only_for_auto_with_modal_steps(self) -> None:
+        """每日定时自动分析写入事件且带完整进度步骤；手动重新分析仅走弹窗不落事件。"""
+        _server("AutoEv", "international", "i-autoev", ak="LTAI5tAutoEv")
+        before = len(repo.list_events(limit=50))
+        res_manual = cost.refresh_all(force=True, source="manual")
+        self.assertEqual(res_manual.get("event_id"), 0)
+        self.assertEqual(len(repo.list_events(limit=50)), before)
+
+        res_auto = cost.refresh_all(force=True, source="auto")
+        ev_id = int(res_auto.get("event_id") or 0)
+        self.assertGreater(ev_id, 0)
+        evs = [e for e in repo.list_events(limit=50) if e["id"] == ev_id]
+        self.assertEqual(len(evs), 1)
+        ev = evs[0]
+        self.assertEqual(ev["kind"], "cost")
+        self.assertEqual(ev["status"], "done")
+        self.assertIn("每日费用自动分析完成", ev["title"])
+        step_texts = [s["text"] for s in (ev.get("progress") or [])]
+        self.assertTrue(any("增量拉取" in t for t in step_texts))
+        self.assertTrue(any("分析完毕" in t for t in step_texts))
 
 
 if __name__ == "__main__":

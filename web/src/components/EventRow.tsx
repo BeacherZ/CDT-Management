@@ -57,6 +57,7 @@ export const EVENT_ICON: Record<string, typeof Info> = {
   keepalive_quiet: Cloud,
   keepalive_rest_error: AlertTriangle,
   cost: Wallet,
+  cost_over: Wallet,
   cost_audit: ShieldCheck,
   billing: Wallet,
   dns: Globe2,
@@ -66,29 +67,61 @@ export const EVENT_ICON: Record<string, typeof Info> = {
   warning: AlertTriangle,
 }
 
-export type EventCategory = 'all' | 'shift' | 'balance' | 'limit' | 'instance' | 'api' | 'system'
+export type EventCategory =
+  | 'all'
+  | 'shift'
+  | 'balance'
+  | 'limit'
+  | 'instance'
+  | 'dns'
+  | 'system'
 
 export const EVENT_CATEGORIES: { key: EventCategory; label: string }[] = [
   { key: 'all', label: '全部' },
   { key: 'shift', label: '换班' },
   { key: 'balance', label: '均衡' },
   { key: 'limit', label: '超限' },
-  { key: 'instance', label: '保活实例' },
-  { key: 'api', label: 'API 查询' },
+  { key: 'instance', label: '运维' },
+  { key: 'dns', label: 'DDNS' },
   { key: 'system', label: '系统' },
 ]
 
 export function classifyEvent(event: EventItem): Exclude<EventCategory, 'all'> {
   const k = (event.kind || '').toLowerCase()
-  if (k === 'breaker' || k === 'limit_stop' || k === 'balance_limit' || k === 'balance_breaker') {
+  const title = event.title || ''
+  // 1. 超限与熔断（流量超限 / 全局熔断 / 费用目标超限）
+  if (
+    k === 'breaker' ||
+    k === 'limit_stop' ||
+    k === 'balance_limit' ||
+    k === 'balance_breaker' ||
+    k === 'cost_over' ||
+    /超限|熔断/.test(title)
+  ) {
     return 'limit'
   }
-  if (k.startsWith('shift') || k.startsWith('group') || k === 'failover' || (k === 'manual' && event.group_id > 0)) {
+  // 2. 联合换班（含换班组级异常/超时/成员启停失败）
+  if (
+    k.startsWith('shift') ||
+    k.startsWith('group') ||
+    k === 'failover' ||
+    (k === 'manual' && event.group_id > 0)
+  ) {
     return 'shift'
   }
+  // 3. 流量均衡
   if (k.startsWith('balance')) {
     return 'balance'
   }
+  // 4. DDNS 解析（增删改绑同步及解析失败）
+  if (k === 'dns') {
+    return 'dns'
+  }
+  // 5. 费用与账单合并进系统（自动分析 / 排雷 / 余额预警 / 站点纠正）
+  if (k === 'cost' || k === 'cost_audit' || k === 'billing') {
+    return 'system'
+  }
+  // 6. 实例运维（单机保活 / 启停 / 换 IP / 反向探针）
   if (
     k.startsWith('keepalive') ||
     k === 'recovery' ||
@@ -100,23 +133,29 @@ export function classifyEvent(event: EventItem): Exclude<EventCategory, 'all'> {
   ) {
     return 'instance'
   }
-  if (
-    k === 'cost' ||
-    k === 'cost_audit' ||
-    k === 'billing' ||
-    k === 'dns' ||
-    k === 'warning' ||
-    k === 'error'
-  ) {
-    return 'api'
+  // 7. 通用 warning / error 按真实业务来源细归位
+  if (k === 'warning' || k === 'error') {
+    if (/DNS|解析|域名|同步失败/.test(title) && !/换班/.test(title)) {
+      return 'dns'
+    }
+    if (/费用|账单|余额|排雷|站点/.test(title)) {
+      return 'system'
+    }
+    if (/均衡/.test(title)) {
+      return 'balance'
+    }
+    if (/换班|当班|非当班/.test(title) || event.group_id > 0) {
+      return 'shift'
+    }
+    if (/保活|巡检|流量|探针|实例|开机|停机/.test(title) || event.server_id > 0) {
+      return 'instance'
+    }
+    return 'system'
   }
   if (k === 'system' || k === 'daily_report') {
     return 'system'
   }
-  const title = event.title || ''
-  if (/账单|余额|费用|API|查询|解析|DNS|体检/.test(title)) {
-    return 'api'
-  }
+  if (/DNS|解析/.test(title)) return 'dns'
   return 'system'
 }
 
